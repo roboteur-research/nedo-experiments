@@ -17,7 +17,6 @@ from .kernels import (
     physical_energy,
     physical_values,
     plastic_update,
-    stick_clear,
     stick_fill,
     stick_swap,
     vertex_gradient,
@@ -162,7 +161,7 @@ class Energy:
         # Static friction state; None/empty = upstream's friction on the displacement of one step.
         # Colliders: `body_slip` (N, collider components, 3), the stored slip against each component
         # (`body_slip_update` in kernels.py). Cloth on cloth: a stick point per contact pair, `stick` (`StickTable`
-        # in kernels.py) over the tensors `stick_keys`, `stick_coords`, `stick_claim`, `stick_state`.
+        # in kernels.py) over the tensors `stick_keys`, `stick_coords`, `stick_stamp`, `stick_state`.
         # All are only ever written in place: a captured step graph holds their pointers.
         self.body_slip = None
         self.body_slip_wp = self._empty_planes
@@ -176,14 +175,14 @@ class Energy:
     def _stick_table(self, capacity: int) -> StickTable:
         """A `StickTable` with `capacity` slots (a power of two; 0 = none) over new tensors."""
         device = self.model.rest.device
-        self.stick_keys = torch.full((2, capacity, 2), -1, dtype=torch.int32, device=device)
+        self.stick_keys = torch.zeros((2, capacity, 2), dtype=torch.int32, device=device)
         self.stick_coords = torch.zeros((2, capacity, 4), device=device)
-        self.stick_claim = torch.zeros((2, capacity), dtype=torch.int32, device=device)
-        self.stick_state = torch.zeros(2 if capacity else 0, dtype=torch.int32, device=device)
+        self.stick_stamp = torch.full((2, capacity), -1, dtype=torch.int32, device=device)
+        self.stick_state = torch.zeros(3 if capacity else 0, dtype=torch.int32, device=device)
         table = StickTable()
         table.keys = from_torch(self.stick_keys, dtype=wp.vec2i)
         table.coords = from_torch(self.stick_coords, dtype=wp.vec4)
-        table.claim = from_torch(self.stick_claim)
+        table.stamp = from_torch(self.stick_stamp)
         table.state = from_torch(self.stick_state)
         if capacity:
             # Per edge, the third vertex of one of its faces: with the edge, the frame its stick points live in.
@@ -207,13 +206,26 @@ class Energy:
         rest = self.model.rest
         self.body_slip = rest.new_zeros((len(rest) if components else 0, components, 3))
         self.body_slip_wp = from_torch(self.body_slip, dtype=wp.vec3)
-        # Dense stacks have ~4 loaded pairs per face (2 vertex-triangle and 6.5 edge-edge per vertex): load <= 1/2.
-        self.stick = self._stick_table(max(1024, 1 << (8 * len(self.model.faces) - 1).bit_length()))
+        # Loaded pairs per face, measured: ~4 in a dense stack, 20 if its grids lie exactly vertex on vertex.
+        # The size only costs memory (56 bytes a slot): nothing walks the table.
+        self.stick = self._stick_table(max(4096, 1 << (32 * len(self.model.faces) - 1).bit_length()))
 
     def disable_stick(self):
         self.body_slip = None
         self.body_slip_wp = self._empty_planes
         self.stick = self._no_stick = self._stick_table(0)
+
+    def clear_stick_points(self):
+        """Forget the cloth-cloth stick points (in place): every contact pair starts as a new one."""
+        self.stick_stamp.fill_(-1)
+        self.stick_state.zero_()
+
+    def stick_points(self) -> tuple[int, int]:
+        """(cloth-cloth pairs with a stick point, pairs the last commit had no slot for); syncs with the GPU."""
+        if not self.stick_state.numel():
+            return 0, 0
+        commit, dropped, _ = self.stick_state.tolist()
+        return int((self.stick_stamp[commit & 1] == commit).sum()), dropped
 
     @torch.no_grad()
     def stick_commit(self, positions, current, body_contact, pairs, *, pair_counts=None, gate=None):
@@ -231,8 +243,6 @@ class Energy:
                 self.launcher.launch(body_slip_commit, len(positions), inputs=[
                     x, start, *self._body_arrays(body_contact), float(config.body_contact_radius),
                     self.body_slip_wp, length, gate])
-            capacity = self.stick_keys.shape[1]
-            self.launcher.launch(stick_clear, capacity, inputs=[self.stick, gate], device=str(positions.device))
             size = 0 if pairs is None else len(pairs.vertex_ids) + len(pairs.edge_a)
             if size and config.cloth_contact_stiffness != 0.0:
                 stride = min(size, self.contact_launch_size)

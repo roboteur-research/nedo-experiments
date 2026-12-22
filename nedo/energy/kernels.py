@@ -401,19 +401,20 @@ class StickTable:
     border of a face, parallel edges); friction takes the tangential part as before.
 
     Storage: an open-addressing hash table over the pairs (linear probing, at most `STICK_PROBES`), in two
-    buffers. Gradients read buffer `state[0]`; the commit at the end of a step (`stick_pair_update`) fills the
-    other one from the step's contact pairs, then they swap. So the table holds exactly the pairs that were in
-    contact at the end of the last step: an opened contact loses its entry, and a pair without entry (new, or the
-    table was full: `state[1]` counts those of the last commit) gets the friction of upstream, on the displacement
-    over the step. Empty arrays = no static friction."""
-    keys: wp.array2d[wp.vec2i]  # [2, capacity]: (vertex, face) | (-2 - lower edge, higher edge) | (-1, -1) empty
+    buffers. Commit number c (`state[0]`, one per time step) writes buffer c & 1 and stamps its slots with c;
+    a slot with another stamp is empty, so nothing is ever cleared. Gradients read the buffer of the last commit;
+    the commit at the end of a step (`stick_pair_update`) fills the other one from the step's contact pairs. So
+    the table holds exactly the pairs that were in contact at the end of the last step: an opened contact loses
+    its entry, and a pair without entry (new, or the table was full: `state[1]` counts those of the last commit)
+    gets the friction of upstream, on the displacement over the step. Empty arrays = no static friction."""
+    keys: wp.array2d[wp.vec2i]  # [2, capacity]: (vertex, face) | (-2 - lower edge, higher edge)
     coords: wp.array2d[wp.vec4]  # [2, capacity]: (b1, b2, h, s)
-    claim: wp.array2d[wp.int32]  # [2, capacity]: slot taken (insertion only)
-    state: wp.array[wp.int32]  # (live buffer, pairs dropped by the last commit)
+    stamp: wp.array2d[wp.int32]  # [2, capacity]: the commit that wrote the slot (-1 = never)
+    state: wp.array[wp.int32]  # (commits, pairs the last commit had no slot for, the same of the one under way)
     edge_frame: wp.array[wp.int32]  # per edge: the vertex opposite to it in one adjacent face, -1 = none
 
 
-STICK_PROBES = wp.constant(32)
+STICK_PROBES = wp.constant(64)
 
 
 @wp.func
@@ -425,17 +426,20 @@ def _stick_slot(key: wp.vec2i, capacity: int):
 
 
 @wp.func
-def _stick_find(table: StickTable, buffer: int, key: wp.vec2i):
+def _stick_find(table: StickTable, key: wp.vec2i):
+    """Whether the pair has a stick point, and its coordinates."""
+    commit = table.state[0]
+    buffer = commit & 1
     capacity = table.keys.shape[1]
     slot = _stick_slot(key, capacity)
     for _ in range(STICK_PROBES):
+        if table.stamp[buffer, slot] != commit:
+            return False, wp.vec4(0.0)
         stored = table.keys[buffer, slot]
         if stored[0] == key[0] and stored[1] == key[1]:
-            return slot
-        if stored[0] == -1:
-            return -1
+            return True, table.coords[buffer, slot]
         slot = (slot + 1) & (capacity - 1)
-    return -1
+    return False, wp.vec4(0.0)
 
 
 @wp.func
@@ -485,10 +489,9 @@ def _step_slip(ids: wp.vec4i, weights: wp.vec4, x: wp.array[wp.vec3], current: w
 def _pair_slip(ids: wp.vec4i, weights: wp.vec4, x: wp.array[wp.vec3], current: wp.array[wp.vec3],
                table: StickTable, key: wp.vec2i, flip: bool):
     if table.state.shape[0] > 0:
-        live = table.state[0]
-        slot = _stick_find(table, live, key)
-        if slot >= 0:
-            return _stick_slip(table, key, flip, table.coords[live, slot], ids, x)
+        found, coords = _stick_find(table, key)
+        if found:
+            return _stick_slip(table, key, flip, coords, ids, x)
     return _step_slip(ids, weights, x, current)
 
 
@@ -609,12 +612,9 @@ def stick_pair_update(
     if key[0] < 0:
         if table.edge_frame[key[1]] < 0:
             return
-    live = table.state[0]
-    slot = _stick_find(table, live, key)
-    coords = wp.vec4(0.0)
+    found, coords = _stick_find(table, key)
     slip = wp.vec3(0.0)
-    if slot >= 0:
-        coords = table.coords[live, slot]
+    if found:
         slip = _stick_slip(table, key, flip, coords, ids, x)
     else:
         slip = _step_slip(ids, weights, x, current)
@@ -622,7 +622,7 @@ def stick_pair_update(
     size = wp.length(slip)
     if not wp.isfinite(size):
         return
-    if slot < 0 or size > length:
+    if not found or size > length:
         if size > length:
             slip *= length / size
         parameter = float(0.0)
@@ -636,30 +636,17 @@ def stick_pair_update(
         if not ok:
             return
         coords = wp.vec4(frame[0], frame[1], frame[2], parameter)
-    target = 1 - live
+    commit = table.state[0] + 1
+    buffer = commit & 1
     capacity = table.keys.shape[1]
     slot = _stick_slot(key, capacity)
     for _ in range(STICK_PROBES):
-        if wp.atomic_add(table.claim, target, slot, 1) == 0:
-            table.keys[target, slot] = key
-            table.coords[target, slot] = coords
+        if wp.atomic_max(table.stamp, buffer, slot, commit) < commit:  # the slot was free, now it is this pair's
+            table.keys[buffer, slot] = key
+            table.coords[buffer, slot] = coords
             return
         slot = (slot + 1) & (capacity - 1)
-    wp.atomic_add(table.state, 1, 1)
-
-
-@wp.kernel
-def stick_clear(table: StickTable, gate: wp.array[int]):
-    """First of the three launches of the cloth-cloth commit: empty the table's other buffer.
-    `gate` as in `body_slip_commit`."""
-    if gate.shape[0] > 0 and gate[0] == 0:
-        return
-    slot = wp.tid()
-    target = 1 - table.state[0]
-    table.keys[target, slot] = wp.vec2i(-1, -1)
-    table.claim[target, slot] = 0
-    if slot == 0:
-        table.state[1] = 0
+    wp.atomic_add(table.state, 2, 1)
 
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
@@ -670,7 +657,8 @@ def stick_fill(
     radius: float, edge_epsilon: float, length: float, pair_counts: wp.array[int],
     stride: int, table: StickTable, gate: wp.array[int],
 ):
-    """Second: `stick_pair_update` for every pair of the lists (their first `pair_counts`, if given)."""
+    """The cloth-cloth commit: `stick_pair_update` for every pair of the lists (their first `pair_counts`, if
+    given), then `stick_swap`. `gate` as in `body_slip_commit`."""
     if gate.shape[0] > 0 and gate[0] == 0:
         return
     vertex_count, edge_count = vertices.shape[0], first_edges.shape[0]
@@ -685,10 +673,12 @@ def stick_fill(
 
 @wp.kernel
 def stick_swap(table: StickTable, gate: wp.array[int]):
-    """Third: the filled buffer goes live."""
+    """The buffer filled by `stick_fill` goes live."""
     if gate.shape[0] > 0 and gate[0] == 0:
         return
-    table.state[0] = 1 - table.state[0]
+    table.state[0] += 1
+    table.state[1] = table.state[2]
+    table.state[2] = 0
 
 
 @wp.func

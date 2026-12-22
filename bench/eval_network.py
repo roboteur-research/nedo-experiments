@@ -136,14 +136,18 @@ def free_speed(sim):
 
 # ---------------------------------------------------------------- state bank
 
+STICK_TABLE = ("stick_keys", "stick_coords", "stick_stamp", "stick_state")  # `Energy` tensors of the cloth-cloth stick points
+
 def snapshot(sim):
     """Everything a restart needs: kinematic state plus the material state kept in the energy
-    (plastic bending state, static-friction anchors and stored slip). The network history is not kept."""
+    (plastic bending state, static friction: stored collider slip and the table of cloth-cloth stick points).
+    The network history is not kept."""
     energy, state = sim.solver.base_energy, sim.state
     clone = lambda t: None if t is None else t.detach().cpu().clone()
     return {"frame": state.frame, "positions": clone(state.positions), "velocity": clone(state.velocity),
             "previous_velocity": clone(state.previous_velocity), "bending_state": clone(energy.bending_state),
-            "anchor": clone(energy.anchor), "body_slip": clone(energy.body_slip), "rest": clone(sim.model.rest)}
+            "body_slip": clone(energy.body_slip), "rest": clone(sim.model.rest),
+            **{name: clone(getattr(energy, name)) for name in STICK_TABLE}}
 
 
 def restore(sim, snap):
@@ -153,13 +157,16 @@ def restore(sim, snap):
     if not torch.equal(sim.model.rest.cpu(), snap["rest"]):
         raise RuntimeError("scene rebuilt differently from the bank (rest shape / vertex order)")
     energy = sim.solver.base_energy
-    for name in ("bending_state", "anchor", "body_slip"):
+    for name in ("bending_state", "body_slip"):
         if (getattr(energy, name) is None) != (snap[name] is None):
             raise RuntimeError(f"energy state {name} present in only one of bank / scene")
         if snap[name] is not None:
             getattr(energy, name).copy_(snap[name])
-    if energy.anchor is not None:
-        energy.stick_started = True  # else the first step resets the anchors to the positions
+    if "stick_keys" in snap:
+        for name in STICK_TABLE:
+            getattr(energy, name).copy_(snap[name])
+    else:  # a bank from before the per-pair stick points (per-vertex anchors): cloth-cloth contacts start unstuck
+        energy.clear_stick_points()
     sim.state = State(snap["positions"].to(DEV), snap["velocity"].to(DEV),
                       previous_velocity=snap["previous_velocity"].to(DEV), frame=snap["frame"])
     sim.body = sim._scheduled_body = sim.scene.body_at(snap["frame"] * sim.dt)

@@ -70,7 +70,8 @@ class PhysicsConfig:
     friction_eps: float = 0.01  # slip speed [m/s] below which friction is smoothed
     # Static friction: friction acts on the slip accumulated since a contact last stuck (kept within
     # friction_eps * dt) instead of on the slip of one step, so loaded contacts can hold still. Against colliders
-    # in the collider's frame; cloth on cloth only where both are at rest in the world. Plain solver only.
+    # a stored slip per vertex; cloth on cloth a stick point per contact pair in material coordinates (so it holds
+    # in moving and rotating frames and in stacks of any depth). Plain solver only.
     friction_stick: bool = False
     # Time integrator: "euler" (implicit Euler, first order, damps oscillations by ~1 - exp(-4 pi^2 f dt) per
     # period) or "bdf2" (second order, BDF2 with an implicit-Euler first step; plain solver only, not training).
