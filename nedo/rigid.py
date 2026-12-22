@@ -98,3 +98,6 @@ class RigidWorld:
         applied[:, 3:] -= np.cross(self.data.xipos, applied[:, :3])  # MuJoCo wants torque about the centre of mass
         applied[0] = 0.0  # the world body takes no force
         mujoco.mj_step(self.model, self.data)
+        # On a diverged state MuJoCo only logs a warning and resets to the initial state; that must not pass silently.
+        if self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
+            raise RuntimeError(f"MuJoCo went unstable at t = {self.data.time:.4f} s (bad accelerations)")

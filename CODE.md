@@ -94,6 +94,8 @@ The MJCF is run y-up with the solver's dt and gravity; a geom is one collider co
   just produced). The plain one-step-late version gains energy at every contact (a sphere dropped from 0.45 m
   rebounded to 0.52, 0.61, 0.72 m); with the corrector rebounds decay for 10 g … 1 kg spheres and settled bodies
   carry 0.99–1.01 × their weight.
+- A diverged MuJoCo state raises (MuJoCo itself would only log to `MUJOCO_LOG.TXT` and reset to the initial
+  state — seen once, with the one-step-late coupling).
 - Consequences: one host round trip and GPU sync per step (no multi-step graph batches), so a rigid scene runs
   slower than its deformable part alone (rigid-trampoline 1.1× real time vs trampoline 1.4×).
 - Limits: body contact is deformable-vertex against collider-triangle only, so a sharp rigid corner can pass
