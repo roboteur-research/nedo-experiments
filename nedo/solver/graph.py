@@ -16,7 +16,7 @@ import warp as wp
 
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
-from ..energy.kernels import plastic_flow, stick_update
+from ..energy.kernels import plastic_flow
 from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 from ..warp_utils import from_torch, stream_from_torch
@@ -82,14 +82,9 @@ def _maybe_plastic_flow(candidate: wp.array[wp.vec3], hinges: wp.array2d[wp.int3
 
 
 @wp.kernel(enable_backward=False)
-def _maybe_stick_commit(status: wp.array[int], finish_flag: wp.array[int], total_iters: int,
-                        candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3], anchor: wp.array[wp.vec3],
-                        points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3],
-                        normals: wp.array2d[wp.vec3], body_radius: float, slip: wp.array2d[wp.vec3], length: float):
-    # Same gate as `_maybe_finish`, and it must run before it: it reads the start-of-step `positions`.
-    if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
-        return
-    stick_update(wp.tid(), candidate, positions, anchor, points, body_displacement, normals, body_radius, slip, length)
+def _finish_gate(status: wp.array[int], finish_flag: wp.array[int], total_iters: int, gate: wp.array[int]):
+    """gate[0] = the gate of `_maybe_finish`, for the kernels of `Energy.stick_commit`."""
+    gate[0] = wp.int32(finish_flag[0] != 0 and status[ITER_INDEX] == total_iters and status[_REFRESH] == 0)
 
 
 @wp.kernel
@@ -268,6 +263,7 @@ class IterationGraph:
         self.safe = torch.ones_like(self.condition)
         self.prepare_pending = torch.zeros_like(self.condition)
         self.finish_flag = torch.zeros_like(self.condition)
+        self.stick_gate = torch.zeros_like(self.condition)
 
         # Early exit (`_accept`): tolerance, then what the fused network leaves behind, then this graph's memory.
         tolerance = float(solver.config.tolerance)
@@ -367,10 +363,12 @@ class IterationGraph:
                     int(self.solver.config.iterations),
                 ],
             )
-        if base.anchor is not None:
-            gate = [self.status_wp, self.finish_flag_wp, int(self.solver.config.iterations)]
-            wp.launch(_maybe_stick_commit, len(state.positions),
-                      inputs=gate + base.stick_inputs(state.candidate, state.positions, self.body))
+        if base.body_slip is not None:
+            # Must run before `_maybe_finish`: it reads the start-of-step `positions`.
+            wp.launch(_finish_gate, 1, inputs=[self.status_wp, self.finish_flag_wp,
+                                               int(self.solver.config.iterations), wp.from_torch(self.stick_gate)])
+            base.stick_commit(state.candidate, state.positions, self.body, self.pairs,
+                              pair_counts=self.pair_counts, gate=self.stick_gate)
         wp.launch(
             _maybe_finish,
             len(state.positions),

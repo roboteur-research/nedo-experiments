@@ -148,7 +148,6 @@ def cache_episode_trajectory(episode):
         state.body_contact, state.collision_snapshot.contacts, 0.0, 0.0)
     trajectory.inertial = from_torch(inertial, dtype=wp.vec3)
     trajectory.current = from_torch(current, dtype=wp.vec3)
-    trajectory.anchor = trajectory.current  # no static friction in training: cloth friction relative to `current`
     cache.trajectory_ct = trajectory.__ctype__()
     cache.bins = episode.solver.energy.bins
     cache.pair_count = len(trajectory.vertices) + len(trajectory.first_edges)
@@ -252,7 +251,6 @@ class BatchedEnergy:
                     _patch_vec3_1d(ct.inertial, in_ptr + byte_off, size)
                 if cur_ptr is not None:
                     _patch_vec3_1d(ct.current, cur_ptr + byte_off, size)
-                    _patch_vec3_1d(ct.anchor, cur_ptr + byte_off, size)
                 if val_ptr is not None:
                     _patch_f32_2d(ct.values, val_ptr + row * val_row_bytes, 1, _TOTAL_ENERGY_BINS)
                 _patch_vec3_1d(ct.summed_gradient, grad_ptr + byte_off, size)

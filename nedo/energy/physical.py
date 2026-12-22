@@ -6,6 +6,8 @@ from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
     EnergyTrajectory,
+    StickTable,
+    body_slip_commit,
     body_wrench_kernel,
     build_primitive_boxes,
     cloth_ee_gradient,
@@ -15,7 +17,9 @@ from .kernels import (
     physical_energy,
     physical_values,
     plastic_update,
-    stick_commit,
+    stick_clear,
+    stick_fill,
+    stick_swap,
     vertex_gradient,
     weighted_gradients,
 )
@@ -48,7 +52,6 @@ def set_trajectory_state(trajectory, candidate, inertial, current, values, gradi
     trajectory.x = from_torch(candidate, dtype=wp.vec3)
     trajectory.inertial = from_torch(inertial, dtype=wp.vec3)
     trajectory.current = from_torch(current, dtype=wp.vec3)
-    trajectory.anchor = trajectory.current
     trajectory.values = from_torch(values)
     trajectory.gradients = from_torch(gradients, dtype=wp.vec3)
     if summed_gradient is not None:
@@ -156,49 +159,88 @@ class Energy:
             self.bending_state = state.contiguous()
             self.bending_state_wp = from_torch(self.bending_state, dtype=wp.vec3)
 
-        # Static friction state (see `stick_update` in kernels.py); None/empty = plain rate friction.
-        self.anchor = None  # (N, 3) friction reference of each vertex for cloth-cloth contact
-        self.body_slip = None  # (N, collider components, 3) stored slip against each collider component
+        # Static friction state; None/empty = upstream's friction on the displacement of one step.
+        # Colliders: `body_slip` (N, collider components, 3), the stored slip against each component
+        # (`body_slip_update` in kernels.py). Cloth on cloth: a stick point per contact pair, `stick` (`StickTable`
+        # in kernels.py) over the tensors `stick_keys`, `stick_coords`, `stick_claim`, `stick_state`.
+        # All are only ever written in place: a captured step graph holds their pointers.
+        self.body_slip = None
         self.body_slip_wp = self._empty_planes
-        self.stick_started = False
+        self._no_stick = self._stick_table(0)
+        self.stick = self._no_stick
 
         # The inertia term is |x - inertial|^2_M / (2 inertia_dt^2): dt for implicit Euler, sqrt(4/9) dt for a BDF2
         # step. Set by the solver per step (`Solver.prepare`); a captured graph keeps the value it was captured with.
         self.inertia_dt = model.config.dt
 
+    def _stick_table(self, capacity: int) -> StickTable:
+        """A `StickTable` with `capacity` slots (a power of two; 0 = none) over new tensors."""
+        device = self.model.rest.device
+        self.stick_keys = torch.full((2, capacity, 2), -1, dtype=torch.int32, device=device)
+        self.stick_coords = torch.zeros((2, capacity, 4), device=device)
+        self.stick_claim = torch.zeros((2, capacity), dtype=torch.int32, device=device)
+        self.stick_state = torch.zeros(2 if capacity else 0, dtype=torch.int32, device=device)
+        table = StickTable()
+        table.keys = from_torch(self.stick_keys, dtype=wp.vec2i)
+        table.coords = from_torch(self.stick_coords, dtype=wp.vec4)
+        table.claim = from_torch(self.stick_claim)
+        table.state = from_torch(self.stick_state)
+        if capacity:
+            # Per edge, the third vertex of one of its faces: with the edge, the frame its stick points live in.
+            model = self.model
+            count = len(model.rest)
+            faces = model.faces.long()
+            corners = torch.cat((faces, faces[:, [1, 2, 0]], faces[:, [2, 0, 1]]))  # edge (0, 1), opposite 2
+            face_keys = corners[:, :2].amin(1) * count + corners[:, :2].amax(1)
+            order = face_keys.argsort()
+            edge_keys = model.edges.amin(1) * count + model.edges.amax(1)
+            at = torch.searchsorted(face_keys[order], edge_keys).clamp_max(len(order) - 1)
+            found = face_keys[order[at]] == edge_keys
+            self._edge_frame = torch.where(found, corners[order[at], 2], -1).int().contiguous()
+        else:
+            self._edge_frame = torch.empty(0, dtype=torch.int32, device=device)
+        table.edge_frame = from_torch(self._edge_frame)
+        return table
+
     def enable_stick(self, components: int):
-        """Turn on static friction. The owner must then call `start_stick` before the first gradient and
-        `stick_commit` at the end of every step."""
+        """Turn on static friction. The owner must then call `stick_commit` at the end of every step."""
         rest = self.model.rest
-        self.anchor = torch.zeros_like(rest)
         self.body_slip = rest.new_zeros((len(rest) if components else 0, components, 3))
         self.body_slip_wp = from_torch(self.body_slip, dtype=wp.vec3)
-        self.stick_started = False
+        # Dense stacks have ~4 loaded pairs per face (2 vertex-triangle and 6.5 edge-edge per vertex): load <= 1/2.
+        self.stick = self._stick_table(max(1024, 1 << (8 * len(self.model.faces) - 1).bit_length()))
 
     def disable_stick(self):
-        self.anchor = self.body_slip = None
+        self.body_slip = None
         self.body_slip_wp = self._empty_planes
-
-    def start_stick(self, positions):
-        if self.anchor is not None and not self.stick_started:
-            self.anchor.copy_(positions)
-            self.stick_started = True
-
-    def stick_inputs(self, positions, current, body_contact):
-        """Inputs of the commit (`stick_commit` / `stick_update`) at the converged end-of-step `positions`;
-        `current` is the start of the step and `body_contact` the planes the step used."""
-        config = self.model.config
-        return [from_torch(positions, dtype=wp.vec3), from_torch(current, dtype=wp.vec3),
-                from_torch(self.anchor, dtype=wp.vec3), *self._body_arrays(body_contact),
-                float(config.body_contact_radius), self.body_slip_wp, float(config.friction_eps * config.dt)]
+        self.stick = self._no_stick = self._stick_table(0)
 
     @torch.no_grad()
-    def stick_commit(self, positions, current, body_contact):
-        if self.anchor is None:
+    def stick_commit(self, positions, current, body_contact, pairs, *, pair_counts=None, gate=None):
+        """Commit the static-friction state at the converged end-of-step `positions`. `current` is the start of the
+        step, `body_contact` the planes and `pairs` the cloth contact pairs the step used (the first `pair_counts`
+        of each list, if given). `gate` (an int tensor, for the captured graph): do it only if gate[0] != 0."""
+        if self.body_slip is None:
             return
+        config = self.model.config
+        length = float(config.friction_eps * config.dt)
+        gate = self._empty_counts if gate is None else gate
+        x, start = (positions, wp.vec3), (current, wp.vec3)
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
-            self.launcher.launch(stick_commit, len(positions),
-                                 inputs=self.stick_inputs(positions, current, body_contact))
+            if self.body_slip.shape[1]:
+                self.launcher.launch(body_slip_commit, len(positions), inputs=[
+                    x, start, *self._body_arrays(body_contact), float(config.body_contact_radius),
+                    self.body_slip_wp, length, gate])
+            capacity = self.stick_keys.shape[1]
+            self.launcher.launch(stick_clear, capacity, inputs=[self.stick, gate], device=str(positions.device))
+            size = 0 if pairs is None else len(pairs.vertex_ids) + len(pairs.edge_a)
+            if size and config.cloth_contact_stiffness != 0.0:
+                stride = min(size, self.contact_launch_size)
+                self.launcher.launch(stick_fill, stride, inputs=[
+                    x, start, self.static[1], self.static[6], *self._pair_arrays(pairs),
+                    float(config.cloth_contact_radius), float(self.solver_config.edge_eps), length,
+                    self._empty_counts if pair_counts is None else pair_counts, stride, self.stick, gate])
+            self.launcher.launch(stick_swap, 1, inputs=[self.stick, gate], device=str(positions.device))
 
     @torch.no_grad()
     def plastic_flow(self, positions):
@@ -251,6 +293,7 @@ class Energy:
         traj.bending_state = self.bending_state_wp
         traj.points, traj.body_displacement, traj.normals = self._body_arrays(contact)
         traj.body_slip = self.body_slip_wp
+        traj.stick = self.stick
         traj.vertices, traj.face_ids, traj.first_edges, traj.second_edges = self._pair_arrays(pairs)
         traj.summed_gradient = self._empty_grad_1d
         traj.dt = self.inertia_dt
@@ -280,8 +323,6 @@ class Energy:
         else:
             gradients = self._empty_grad_table
         set_trajectory_state(traj, candidate, inertial, current, values, gradients)
-        if self.anchor is not None:
-            traj.anchor = from_torch(self.anchor, dtype=wp.vec3)
         kernel = physical_energy if compute_gradients else physical_values
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(kernel, traj.count, [traj], device=str(candidate.device))
@@ -313,7 +354,6 @@ class Energy:
         x = (candidate, wp.vec3)
         inertia = (inertial, wp.vec3)
         previous = (current, wp.vec3)
-        anchor = previous if self.anchor is None else (self.anchor, wp.vec3)  # cloth-cloth friction reference
         grad_arg = (gradient, wp.vec3)
         if body_contact is None:
             body = [self._empty_planes, self._empty_planes, self._empty_planes]
@@ -387,10 +427,10 @@ class Energy:
                         cloth_vt_gradient,
                         stride,
                         inputs=[
-                            x, anchor, faces, vhx_wp, vhyz_wp, fhx_wp, fhyz_wp,
+                            x, previous, faces, vhx_wp, vhyz_wp, fhx_wp, fhyz_wp,
                             cloth_pairs.vertex_ids, cloth_pairs.face_ids,
                             config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            counts, self._drift_stats_wp, b_ends, b_rad, stride, grad_arg,
+                            counts, self._drift_stats_wp, b_ends, b_rad, stride, self.stick, grad_arg,
                         ],
                     )
                 if ee_cap:
@@ -399,11 +439,11 @@ class Energy:
                         cloth_ee_gradient,
                         stride,
                         inputs=[
-                            x, anchor, edges, ehx_wp, ehyz_wp,
+                            x, previous, edges, ehx_wp, ehyz_wp,
                             cloth_pairs.edge_a, cloth_pairs.edge_b,
                             config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
                             self.solver_config.edge_eps, counts, self._drift_stats_wp, b_ends, b_rad,
-                            stride, grad_arg,
+                            stride, self.stick, grad_arg,
                         ],
                     )
         return gradient

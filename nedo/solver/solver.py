@@ -230,7 +230,6 @@ class Solver:
             self.energy.targets = control.attachment_targets
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
-        self.base_energy.start_stick(state.positions)
         if self.body_query is not None:
             state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
         else:
@@ -342,12 +341,15 @@ class Solver:
         return (end - start) / dt
 
     @torch.no_grad()
-    def finish(self, state: State, *, velocity: torch.Tensor | None = None):
+    def finish(self, state: State, *, velocity: torch.Tensor | None = None, pairs=None):
+        """`pairs`: the cloth contact pairs the step ended with, if not those of `state.collision_snapshot`."""
         if velocity is None:
             velocity = self.end_velocity(state.candidate, state.positions, state.previous_positions)
         self.last_body_contact = state.body_contact
         self.base_energy.plastic_flow(state.candidate)
-        self.base_energy.stick_commit(state.candidate, state.positions, state.body_contact)
+        if pairs is None and state.collision_snapshot is not None:
+            pairs = state.collision_snapshot.contacts
+        self.base_energy.stick_commit(state.candidate, state.positions, state.body_contact, pairs)
         state.previous_positions = state.positions.detach()
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
@@ -432,7 +434,7 @@ class Solver:
             terms = scalar_terms(raw_terms)
             g = graph.state
             self.base_energy.plastic_flow(g.candidate)
-            self.base_energy.stick_commit(g.candidate, g.positions, graph.body)
+            self.base_energy.stick_commit(g.candidate, g.positions, graph.body, graph.active_pairs())
             g.previous_velocity.copy_(g.velocity)
             g.velocity.copy_(self.end_velocity(g.candidate, g.positions, g.previous_positions))
             g.previous_positions.copy_(g.positions)
@@ -514,6 +516,7 @@ class Solver:
         key = (body_stiffness, cloth_stiffness)
         graph = self.iteration_graph
         loaded = False
+        pairs = None  # the cloth contact pairs the step ends with, if not those of the host snapshot
         while state.iteration < self.config.iterations:
             if graph is None or graph.key != key or not graph.fits(state.collision_snapshot):
                 if loaded:
@@ -532,8 +535,11 @@ class Solver:
                 graph.load_snapshot(state.collision_snapshot)
             state.iteration, refresh = graph.run()
             state.candidate = graph.state.candidate
+            # The graph re-detects contacts without telling the host, unless it has to ask the host to do it.
+            pairs = graph.active_pairs()
             if refresh:
                 state.collision_snapshot = self.detect(state.candidate)
+                pairs = None
 
         materialize = compute_energy or not graph.prepare_in_graph
         graph.store(state, materialize_snapshot=materialize)
@@ -549,7 +555,7 @@ class Solver:
                 body_stiffness=body_stiffness,
                 cloth_stiffness=cloth_stiffness,
             )
-        self.finish(state)
+        self.finish(state, pairs=pairs)
         if can_reside:
             if not materialize:
                 state.collision_snapshot = None

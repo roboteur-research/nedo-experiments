@@ -216,25 +216,20 @@ def _leash(offset: wp.vec3, length: float):
 
 
 @wp.func
-def stick_update(
-    i: int, x: wp.array[wp.vec3], current: wp.array[wp.vec3], anchor: wp.array[wp.vec3],
+def body_slip_update(
+    i: int, x: wp.array[wp.vec3], current: wp.array[wp.vec3],
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, slip: wp.array2d[wp.vec3], length: float,
 ):
-    """Commit the static-friction state of vertex i at the converged positions `x` (end of a time step).
+    """Commit the static-friction state of vertex i against the colliders at the converged positions `x` (end of a
+    time step).
 
     Friction acts on the tangential displacement of a contact since it last stuck, not on this step's alone, so a
     loaded contact can hold still. That displacement is kept within `length`, the friction smoothing length
     (beyond it friction is saturated anyway): a sliding contact drags its reference along.
-    - Cloth-cloth: `anchor[i]` follows the vertex on a leash, and the friction kernels read it where they used to
-      read the start-of-step positions (a pair's displacement is sum_c w_c (x_c - anchor_c)). So cloth sticks to
-      cloth only where both sides are slower than `length` per step in the world frame. Contacts that move
-      together, however slowly, trail equal offsets, which cancel: there it is the rate friction, as before.
-      (Anchors fixed in the world would stick in a translating frame too, but under rotation they accumulate
-      separation * angle on every pair: measured, a stack on a turntable slides apart.)
-    - Collider: `slip[i, shape]` is the vertex's displacement relative to collider component `shape`, tangential,
-      and is dropped when the contact opens. It is added to this step's relative displacement."""
-    anchor[i] = x[i] - _leash(x[i] - anchor[i], length)
+    `slip[i, shape]` is the vertex's displacement relative to collider component `shape`, tangential, and is
+    dropped when the contact opens. It is added to this step's relative displacement.
+    (Cloth-cloth contact keeps a stick point per pair instead: `StickTable`.)"""
     for shape in range(slip.shape[1]):
         normal = normals[i, shape]
         stored = wp.vec3(0.0)
@@ -245,12 +240,15 @@ def stick_update(
 
 
 @wp.kernel
-def stick_commit(
-    x: wp.array[wp.vec3], current: wp.array[wp.vec3], anchor: wp.array[wp.vec3],
+def body_slip_commit(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
-    body_radius: float, slip: wp.array2d[wp.vec3], length: float,
+    body_radius: float, slip: wp.array2d[wp.vec3], length: float, gate: wp.array[int],
 ):
-    stick_update(wp.tid(), x, current, anchor, points, body_displacement, normals, body_radius, slip, length)
+    """`gate` (empty = always): run only if gate[0] != 0 (the captured graph's "this step is finishing")."""
+    if gate.shape[0] > 0 and gate[0] == 0:
+        return
+    body_slip_update(wp.tid(), x, current, points, body_displacement, normals, body_radius, slip, length)
 
 
 @wp.kernel
@@ -389,27 +387,155 @@ def _ee_cull_and_closest(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, radius:
     return True, separation, wp.vec2(s, t)
 
 
+@wp.struct
+class StickTable:
+    """Static friction state of cloth-cloth contact: one stick point per loaded contact pair, in material
+    coordinates, so that it is carried along by any rigid motion and pairs do not share a frame.
+
+    The slip of a pair since it stuck is u = reference point - stick point. The reference point is the pair's
+    vertex (vertex-triangle) or the point at parameter s on its lower-numbered edge (edge-edge). The stick point is
+    where the reference point was when the contact stuck, carried by the frame of a triangle (a, b, c) of the other
+    side: a + b1 (b - a) + b2 (c - a) + h n, n the triangle's unit normal. The triangle is the pair's face, or the
+    pair's higher-numbered edge with the vertex opposite to it in one of its faces (`edge_frame`).
+    Height included, the three numbers give u in full, whatever the contact normal (closest points clamped to the
+    border of a face, parallel edges); friction takes the tangential part as before.
+
+    Storage: an open-addressing hash table over the pairs (linear probing, at most `STICK_PROBES`), in two
+    buffers. Gradients read buffer `state[0]`; the commit at the end of a step (`stick_pair_update`) fills the
+    other one from the step's contact pairs, then they swap. So the table holds exactly the pairs that were in
+    contact at the end of the last step: an opened contact loses its entry, and a pair without entry (new, or the
+    table was full: `state[1]` counts those of the last commit) gets the friction of upstream, on the displacement
+    over the step. Empty arrays = no static friction."""
+    keys: wp.array2d[wp.vec2i]  # [2, capacity]: (vertex, face) | (-2 - lower edge, higher edge) | (-1, -1) empty
+    coords: wp.array2d[wp.vec4]  # [2, capacity]: (b1, b2, h, s)
+    claim: wp.array2d[wp.int32]  # [2, capacity]: slot taken (insertion only)
+    state: wp.array[wp.int32]  # (live buffer, pairs dropped by the last commit)
+    edge_frame: wp.array[wp.int32]  # per edge: the vertex opposite to it in one adjacent face, -1 = none
+
+
+STICK_PROBES = wp.constant(32)
+
+
 @wp.func
-def _cloth_contact_terms(
-    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
-    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
-    radius: float, stiffness: float, friction: float, epsilon: float,
-):
+def _stick_slot(key: wp.vec2i, capacity: int):
+    h = wp.uint32(key[0]) * wp.uint32(2654435761) + wp.uint32(key[1]) * wp.uint32(2246822519)
+    h = (h ^ (h >> wp.uint32(15))) * wp.uint32(739982445)
+    h = h ^ (h >> wp.uint32(13))
+    return int(h & wp.uint32(capacity - 1))
+
+
+@wp.func
+def _stick_find(table: StickTable, buffer: int, key: wp.vec2i):
+    capacity = table.keys.shape[1]
+    slot = _stick_slot(key, capacity)
+    for _ in range(STICK_PROBES):
+        stored = table.keys[buffer, slot]
+        if stored[0] == key[0] and stored[1] == key[1]:
+            return slot
+        if stored[0] == -1:
+            return -1
+        slot = (slot + 1) & (capacity - 1)
+    return -1
+
+
+@wp.func
+def _edge_pair_key(first: int, second: int):
+    """Key of an edge-edge pair, and whether the pair lists it higher edge first (lists are unordered)."""
+    return wp.vec2i(-2 - wp.min(first, second), wp.max(first, second)), first > second
+
+
+@wp.func
+def _stick_frame(table: StickTable, key: wp.vec2i, flip: bool, parameter: float, ids: wp.vec4i,
+                 x: wp.array[wp.vec3]):
+    """Reference point of a pair (an edge pair's at `parameter` on its lower edge) and its frame triangle, as
+    corner and two edge vectors. An edge pair must have `edge_frame` >= 0."""
+    p0, p1, p2, p3 = x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]]
+    if key[0] >= 0:
+        return p0, p1, p2 - p1, p3 - p1
+    opposite = x[table.edge_frame[key[1]]]
+    if flip:
+        return p2 + parameter * (p3 - p2), p0, p1 - p0, opposite - p0
+    return p0 + parameter * (p1 - p0), p2, p3 - p2, opposite - p2
+
+
+@wp.func
+def _stick_slip(table: StickTable, key: wp.vec2i, flip: bool, coords: wp.vec4, ids: wp.vec4i, x: wp.array[wp.vec3]):
+    """Slip since the pair stuck, of its first side against its second (as `_step_slip`), see `StickTable`."""
+    reference, a, e1, e2 = _stick_frame(table, key, flip, coords[3], ids, x)
+    slip = (reference - a) - coords[0] * e1 - coords[1] * e2
+    normal = wp.cross(e1, e2)
+    area = wp.length(normal)
+    if area > 0.0:
+        slip -= (coords[2] / area) * normal
+    if flip:
+        return -slip
+    return slip
+
+
+@wp.func
+def _step_slip(ids: wp.vec4i, weights: wp.vec4, x: wp.array[wp.vec3], current: wp.array[wp.vec3]):
+    """Displacement over the step of the pair's first side against its second, at the closest points."""
+    relative = wp.vec3(0.0)
+    for corner in range(4):
+        relative += weights[corner] * (x[ids[corner]] - current[ids[corner]])
+    return relative
+
+
+@wp.func
+def _pair_slip(ids: wp.vec4i, weights: wp.vec4, x: wp.array[wp.vec3], current: wp.array[wp.vec3],
+               table: StickTable, key: wp.vec2i, flip: bool):
+    if table.state.shape[0] > 0:
+        live = table.state[0]
+        slot = _stick_find(table, live, key)
+        if slot >= 0:
+            return _stick_slip(table, key, flip, table.coords[live, slot], ids, x)
+    return _step_slip(ids, weights, x, current)
+
+
+@wp.func
+def _contact_load(separation: wp.vec3, radius: float, stiffness: float):
+    """active, value (the non-finite distance if inactive for that reason), load, normal"""
     distance = wp.length(separation)
     if not wp.isfinite(distance):
-        return False, distance, float(0.0), wp.vec3(0.0), wp.vec3(0.0)
+        return False, distance, float(0.0), wp.vec3(0.0)
     if distance >= radius:
-        return False, float(0.0), float(0.0), wp.vec3(0.0), wp.vec3(0.0)
+        return False, float(0.0), float(0.0), wp.vec3(0.0)
     value, load = contact_potential(distance, radius, stiffness)
     normal = wp.vec3(0.0)
     if distance > 0.0:
         normal = separation / distance
     else:
         load = 0.0
-    relative = wp.vec3(0.0)
-    for corner in range(4):
-        relative += weights[corner] * (x[ids[corner]] - current[ids[corner]])
-    work, slip_gradient = friction_work(relative, normal, friction * load, epsilon)
+    return True, value, load, normal
+
+
+@wp.func
+def _cloth_contact_terms(
+    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
+    radius: float, stiffness: float, friction: float, epsilon: float,
+):
+    """Contact with upstream's friction, on the displacement over the step (co-simulated bodies)."""
+    active, value, load, normal = _contact_load(separation, radius, stiffness)
+    if not active:
+        return False, value, float(0.0), wp.vec3(0.0), wp.vec3(0.0)
+    work, slip_gradient = friction_work(_step_slip(ids, weights, x, current), normal, friction * load, epsilon)
+    return True, value, work, -load * normal, slip_gradient
+
+
+@wp.func
+def _cloth_stick_terms(
+    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
+    radius: float, stiffness: float, friction: float, epsilon: float,
+    table: StickTable, key: wp.vec2i, flip: bool,
+):
+    """As `_cloth_contact_terms`, with friction on the slip since the pair stuck where `table` has it."""
+    active, value, load, normal = _contact_load(separation, radius, stiffness)
+    if not active:
+        return False, value, float(0.0), wp.vec3(0.0), wp.vec3(0.0)
+    slip = _pair_slip(ids, weights, x, current, table, key, flip)
+    work, slip_gradient = friction_work(slip, normal, friction * load, epsilon)
     return True, value, work, -load * normal, slip_gradient
 
 
@@ -434,12 +560,144 @@ def _resolve_cloth_pair(
 
 
 @wp.func
+def _pair_key(
+    pair: int, vertex_count: int, vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
+):
+    """`StickTable` key of a pair of the lists (indexed as in `_resolve_cloth_pair`), and whether it is flipped."""
+    if pair < vertex_count:
+        return wp.vec2i(vertices[pair], face_ids[pair]), False
+    row = pair - vertex_count
+    key, flip = _edge_pair_key(first_edges[row], second_edges[row])
+    return key, flip
+
+
+@wp.func
+def _stick_encode(d: wp.vec3, e1: wp.vec3, e2: wp.vec3):
+    """Coordinates (b1, b2, h) of a point, `d` from the corner of a frame triangle with edge vectors `e1`, `e2`;
+    False if the triangle is degenerate."""
+    normal = wp.cross(e1, e2)
+    square = wp.dot(normal, normal)
+    if not square > 1.0e-10 * wp.dot(e1, e1) * wp.dot(e2, e2):
+        return False, wp.vec3(0.0)
+    return True, wp.vec3(wp.dot(wp.cross(d, e2), normal) / square, wp.dot(wp.cross(e1, d), normal) / square,
+                         wp.dot(d, normal) / wp.sqrt(square))
+
+
+@wp.func
+def stick_pair_update(
+    pair: int, vertex_count: int,
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
+    radius: float, edge_epsilon: float, length: float, table: StickTable,
+):
+    """Commit the stick point of a cloth-cloth pair at the converged positions `x` (end of a time step) into the
+    table's other buffer. Only pairs in contact get an entry. The slip (since the pair stuck, or over this step if
+    it had no entry) is kept within `length`, the friction smoothing length: a sliding contact drags its stick
+    point along, a new one starts with this step's slip. An entry within `length` is copied bit for bit, so a
+    contact at rest keeps its stick point exactly."""
+    hit, separation, ids, weights = _resolve_cloth_pair(
+        pair, vertex_count, x, faces, edges, vertices, face_ids, first_edges, second_edges, radius, edge_epsilon)
+    if not hit:
+        return
+    distance = wp.length(separation)
+    if not (distance > 0.0 and distance < radius):
+        return
+    normal = separation / distance
+    key, flip = _pair_key(pair, vertex_count, vertices, face_ids, first_edges, second_edges)
+    if key[0] < 0:
+        if table.edge_frame[key[1]] < 0:
+            return
+    live = table.state[0]
+    slot = _stick_find(table, live, key)
+    coords = wp.vec4(0.0)
+    slip = wp.vec3(0.0)
+    if slot >= 0:
+        coords = table.coords[live, slot]
+        slip = _stick_slip(table, key, flip, coords, ids, x)
+    else:
+        slip = _step_slip(ids, weights, x, current)
+    slip -= wp.dot(slip, normal) * normal
+    size = wp.length(slip)
+    if not wp.isfinite(size):
+        return
+    if slot < 0 or size > length:
+        if size > length:
+            slip *= length / size
+        parameter = float(0.0)
+        if key[0] < 0:
+            parameter = weights[1]
+            if flip:  # the lower edge is the pair's second: the reference is on it, and the slip is its
+                parameter = -weights[3]
+                slip = -slip
+        reference, a, e1, e2 = _stick_frame(table, key, flip, parameter, ids, x)
+        ok, frame = _stick_encode(reference - slip - a, e1, e2)
+        if not ok:
+            return
+        coords = wp.vec4(frame[0], frame[1], frame[2], parameter)
+    target = 1 - live
+    capacity = table.keys.shape[1]
+    slot = _stick_slot(key, capacity)
+    for _ in range(STICK_PROBES):
+        if wp.atomic_add(table.claim, target, slot, 1) == 0:
+            table.keys[target, slot] = key
+            table.coords[target, slot] = coords
+            return
+        slot = (slot + 1) & (capacity - 1)
+    wp.atomic_add(table.state, 1, 1)
+
+
+@wp.kernel
+def stick_clear(table: StickTable, gate: wp.array[int]):
+    """First of the three launches of the cloth-cloth commit: empty the table's other buffer.
+    `gate` as in `body_slip_commit`."""
+    if gate.shape[0] > 0 and gate[0] == 0:
+        return
+    slot = wp.tid()
+    target = 1 - table.state[0]
+    table.keys[target, slot] = wp.vec2i(-1, -1)
+    table.claim[target, slot] = 0
+    if slot == 0:
+        table.state[1] = 0
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def stick_fill(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
+    radius: float, edge_epsilon: float, length: float, pair_counts: wp.array[int],
+    stride: int, table: StickTable, gate: wp.array[int],
+):
+    """Second: `stick_pair_update` for every pair of the lists (their first `pair_counts`, if given)."""
+    if gate.shape[0] > 0 and gate[0] == 0:
+        return
+    vertex_count, edge_count = vertices.shape[0], first_edges.shape[0]
+    if pair_counts.shape[0] > 0:
+        vertex_count, edge_count = int(pair_counts[0]), int(pair_counts[1])
+    pair = wp.tid()
+    while pair < vertex_count + edge_count:
+        stick_pair_update(pair, vertex_count, x, current, faces, edges, vertices, face_ids,
+                          first_edges, second_edges, radius, edge_epsilon, length, table)
+        pair += stride
+
+
+@wp.kernel
+def stick_swap(table: StickTable, gate: wp.array[int]):
+    """Third: the filled buffer goes live."""
+    if gate.shape[0] > 0 and gate[0] == 0:
+        return
+    table.state[0] = 1 - table.state[0]
+
+
+@wp.func
 def cloth_energy(
     pair: int, vertex_count: int,
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
-    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float, table: StickTable,
     values: wp.array2d[float], gradients: wp.array2d[wp.vec3],
     compute_gradients: bool,
 ):
@@ -447,8 +705,9 @@ def cloth_energy(
         pair, vertex_count, x, faces, edges, vertices, face_ids, first_edges, second_edges, radius, edge_epsilon)
     if not hit:
         return
-    active, value, work, contact_force, slip_gradient = _cloth_contact_terms(
-        separation, ids, weights, x, current, radius, stiffness, friction, epsilon)
+    key, flip = _pair_key(pair, vertex_count, vertices, face_ids, first_edges, second_edges)
+    active, value, work, contact_force, slip_gradient = _cloth_stick_terms(
+        separation, ids, weights, x, current, radius, stiffness, friction, epsilon, table, key, flip)
     if not active:
         if not wp.isfinite(value):
             wp.atomic_add(values, _CLOTH_CONTACT, pair % values.shape[1], value)
@@ -745,6 +1004,22 @@ def _scatter_contact_gradient(
             wp.atomic_add(gradient, ids[corner], weights[corner] * force)
 
 
+@wp.func
+def _scatter_stick_gradient(
+    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
+    radius: float, stiffness: float, friction: float, epsilon: float,
+    table: StickTable, key: wp.vec2i, flip: bool,
+    gradient: wp.array[wp.vec3],
+):
+    active, _, _, contact_force, slip_gradient = _cloth_stick_terms(
+        separation, ids, weights, x, current, radius, stiffness, friction, epsilon, table, key, flip)
+    if active:
+        force = contact_force + slip_gradient
+        for corner in range(4):
+            wp.atomic_add(gradient, ids[corner], weights[corner] * force)
+
+
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_vt_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
@@ -754,7 +1029,7 @@ def cloth_vt_gradient(
     radius: float, stiffness: float, friction: float, epsilon: float,
     pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
     bucket_ends: wp.array[wp.int32], bucket_radius: float,
-    stride: int, gradient: wp.array[wp.vec3],
+    stride: int, table: StickTable, gradient: wp.array[wp.vec3],
 ):
     vertex_count = vertices.shape[0]
     if pair_counts.shape[0] > 0:
@@ -770,9 +1045,9 @@ def cloth_vt_gradient(
                 hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
                 if hit:
                     weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
-                    _scatter_contact_gradient(
+                    _scatter_stick_gradient(
                         separation, ids, weights, x, current,
-                        radius, stiffness, friction, epsilon, gradient)
+                        radius, stiffness, friction, epsilon, table, wp.vec2i(v_id, face), False, gradient)
         pair += stride
 
 
@@ -784,7 +1059,7 @@ def cloth_ee_gradient(
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
     pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
     bucket_ends: wp.array[wp.int32], bucket_radius: float,
-    stride: int, gradient: wp.array[wp.vec3],
+    stride: int, table: StickTable, gradient: wp.array[wp.vec3],
 ):
     edge_count = first_edges.shape[0]
     if pair_counts.shape[0] > 0:
@@ -800,9 +1075,10 @@ def cloth_ee_gradient(
                     x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
                 if hit:
                     weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
-                    _scatter_contact_gradient(
+                    key, flip = _edge_pair_key(first, second)
+                    _scatter_stick_gradient(
                         separation, ids, weights, x, current,
-                        radius, stiffness, friction, epsilon, gradient)
+                        radius, stiffness, friction, epsilon, table, key, flip, gradient)
         row += stride
 
 
@@ -897,7 +1173,7 @@ class EnergyTrajectory:
     x: wp.array[wp.vec3]
     inertial: wp.array[wp.vec3]
     current: wp.array[wp.vec3]
-    anchor: wp.array[wp.vec3]  # friction reference of cloth-cloth contact: `current`, or the stick anchors
+    stick: StickTable  # static friction state of cloth-cloth contact (empty = none)
     body_slip: wp.array2d[wp.vec3]  # stick state of body contact (empty = none)
     mass: wp.array[float]
     faces: wp.array2d[wp.int32]
@@ -938,9 +1214,9 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
     if index < t.hinges.shape[0]:
         bending_energy(index, t.x, t.hinges, t.bending_weight, t.bending_state, t.values, t.gradients, gradients)
     if t.cloth_k != 0.0 and index < t.vertices.shape[0] + t.first_edges.shape[0]:
-        cloth_energy(index, t.vertices.shape[0], t.x, t.anchor, t.faces, t.edges, t.vertices,
+        cloth_energy(index, t.vertices.shape[0], t.x, t.current, t.faces, t.edges, t.vertices,
                      t.face_ids, t.first_edges, t.second_edges, t.cloth_radius, t.cloth_k,
-                     t.cloth_friction, t.epsilon, t.edge_epsilon, t.values, t.gradients, gradients)
+                     t.cloth_friction, t.epsilon, t.edge_epsilon, t.stick, t.values, t.gradients, gradients)
 
 
 @wp.func
@@ -975,9 +1251,10 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
             index, t.vertices.shape[0], t.x, t.faces, t.edges,
             t.vertices, t.face_ids, t.first_edges, t.second_edges, t.cloth_radius, t.edge_epsilon)
         if hit:
-            _scatter_contact_gradient(
-                separation, ids, weights, t.x, t.anchor,
-                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.summed_gradient)
+            key, flip = _pair_key(index, t.vertices.shape[0], t.vertices, t.face_ids, t.first_edges, t.second_edges)
+            _scatter_stick_gradient(
+                separation, ids, weights, t.x, t.current,
+                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.stick, key, flip, t.summed_gradient)
 
 
 @wp.func
@@ -1021,9 +1298,10 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
             index, t.vertices.shape[0], t.x, t.faces, t.edges,
             t.vertices, t.face_ids, t.first_edges, t.second_edges, t.cloth_radius, t.edge_epsilon)
         if hit:
-            active, value, work, contact_force, slip_gradient = _cloth_contact_terms(
-                separation, ids, weights, t.x, t.anchor,
-                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon)
+            key, flip = _pair_key(index, t.vertices.shape[0], t.vertices, t.face_ids, t.first_edges, t.second_edges)
+            active, value, work, contact_force, slip_gradient = _cloth_stick_terms(
+                separation, ids, weights, t.x, t.current,
+                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.stick, key, flip)
             if active:
                 e_sum += value + work
                 force = contact_force + slip_gradient
