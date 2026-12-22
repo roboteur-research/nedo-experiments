@@ -202,26 +202,57 @@ inexact (energy rises on a quarter of the steps).
 **Static friction** (`physics.friction_stick`; dataclass default off = upstream, base `config.yaml` on).
 Friction acts on the tangential displacement since the contact last stuck instead of on one step's; that
 displacement is kept within the smoothing length `friction_eps·dt` (33 µm), so a sliding contact drags its
-reference along and sliding friction is unchanged. State lives in `Energy` (`anchor`, `body_slip`), committed at
-the end of each step by `stick_update` (eager `finish`, `_finalize_resident`, in-graph `_maybe_stick_commit`).
-- Collider contact: per (vertex, collider component) stored slip, relative to the collider's own motion. Exact in
-  a moving frame (sheet rides a slab accelerating to 0.3 m/s with < 0.1 mm slip). `body_wrench` uses it too.
-- Cloth on cloth (also cloth on tet surface): per-vertex world-space anchor on a leash of that length; the pair
-  kernels read `anchor` in place of the start-of-step positions. Holds only where both sides are at rest in the
-  world. Contacts moving together trail equal offsets that cancel, which leaves exactly upstream's rate friction
-  (a stack on a moving slab creeps 3.7 mm/s per layer at 20°, as before).
-  Tried and rejected: anchors fixed in the world with a per-pair clamp. Exact under translation, but every pair
-  accumulates `separation × rotation angle` (pairs that touch at an angle have mm of lateral separation), and a
-  stack on a 1 rad/s turntable slid apart by 9–21 cm (rate friction: 2 mm). Collapsing the anchors of a pair
-  onto each other fixes face-on pairs and makes angled ones leak. Per-vertex storage cannot do this; it needs
-  per-pair stick points in material coordinates.
-- Depth limit of the per-vertex anchors: a pair sees the difference of its corners' world-space offsets, so a
-  layer's offset is the sum of the slips of every interface below it (the bottom sheet's collider slip
-  included), and the leash caps that sum at `friction_eps·dt`. At 20°, μ 0.6, each interface needs ~0.37 of
-  it: 2 layers hold, 3 are at the limit (about half the drops leave the top creeping ~1 mm/s), 4 always creep
-  at the top (~4 mm/s = plain rate friction). A longer leash does not help: what the landing leaves grows with
-  it, and a stopped contact springs back by the leash length. Same cure: per-contact stick points.
-- Off while training and in the co-sim solvers (`disable_stick`), which do not commit the state.
+reference along and sliding friction is unchanged. State lives in `Energy`, committed at the end of each step
+by `Energy.stick_commit` (eager `finish`, `_finalize_resident`, and in the graph behind `_finish_gate`).
+- Collider contact: per (vertex, collider component) stored slip `body_slip`, relative to the collider's own
+  motion. Exact for a translating collider (sheet rides a slab accelerating to 0.3 m/s with < 0.1 mm slip).
+  `body_wrench` uses it too. Not exact for a turning one, two second-order errors (upstream's plane query and
+  ours): the collider's displacement is taken at the point that ends up under the vertex, not the one that
+  starts there, so the slab seems to move outwards by ω² r dt² per step (a sheet 0.2 m off the axis of a
+  1 rad/s turntable drifts out at ω² r dt = 0.67 mm/s, stick on or off, K = 15 or 60); and the stored slip is a
+  world vector that does not turn with the collider (a centred sheet turns 0.43 mrad/s against the slab).
+- Cloth on cloth (also cloth on tet surface): one stick point per contact pair, in material coordinates
+  (`StickTable`, `stick_pair_update` in kernels.py). The slip of a pair is where its reference point (the
+  vertex; or the point at a stored parameter on the lower-numbered edge) now is, minus where it was when the
+  contact stuck, carried by the frame of a triangle of the other side: `a + b1 (b − a) + b2 (c − a) + h n`,
+  for the pair's face, or its other edge plus the vertex opposite to it in an adjacent face (`edge_frame`).
+  Three numbers (b1, b2, h), not two barycentrics: the closest point of a clamped pair (vertex beyond the
+  face's border) or of parallel edges stops moving while the vertex slides on, and those pairs carry 15–50 % of
+  the load of a stack. With the height the slip is known in full, the friction kernel takes its tangential
+  part, and the closest-point weights only say where the force is applied (so parameter jumps of near-parallel
+  edges do not matter). It is a function of the current positions of the pair's own vertices: rigid motion of
+  both sides gives zero (measured: < 0.05 µm, float32, after turning a stack by 0.8 rad), pairs share no
+  frame, there is no depth limit, and `current` is not read for a stuck pair.
+  - Commit, per pair of the step's contact lists in contact at the end of the step: slip within the leash →
+    the entry is copied bit for bit (a resting contact does not drift); beyond it → the stick point is put
+    one leash behind; no entry yet → this step's slip. Pairs not in contact get none: an opened contact
+    forgets. A pair without entry (new, or no free slot) gets upstream's friction on the step's displacement.
+  - Storage: open-addressing hash table keyed by (vertex, face) / (lower edge, higher edge), linear probing
+    (≤ 64), two buffers; commit c writes buffer c & 1 and stamps its slots with c (claimed with `atomic_max`),
+    so stale slots are empty without clearing and nothing is ever proportional to the table size. 32 slots
+    per face (power of two above), 56 bytes each: sphere 59 MB. Loaded pairs per face measured: 0.1–0.6 in
+    the drape, crumple, trampoline scenes, ~4 in a dense flat stack, 20 with grids exactly vertex on vertex
+    (35 per vertex). Overflow drops pairs to upstream's friction for the step (`Energy.stick_points()` counts).
+  - Edge pairs are keyed with the lower edge first and read either way round (both detectors list a < b in
+    practice; `test_stick_points_are_material` reads them flipped).
+  - Lookups happen only for pairs within the contact radius (3–10 % of the candidates), so the cost is in the
+    commit: one pass over the pair lists per step.
+  - Not exact: an edge's frame follows one of its two faces, so a hinge that flexes under a stuck edge pair
+    reads as slip (gap × angle); forces are applied with the current closest-point weights, so the friction
+    "energy" is no exact potential (value and gradient agree to 0.7 % along a slide, as before).
+  - Rejected: the per-vertex world anchors this replaces (a layer's offset is the sum of the slips of all
+    interfaces below: 3 layers at 20° were the limit; and they hold only at rest in the world: equal trailing
+    offsets cancel into rate friction on a moving slab); anchors fixed in the world with a per-pair clamp
+    (every pair collects separation × rotation angle: a stack on a turntable slid apart by 9–21 cm); stored
+    closest-point weights only, i.e. two barycentrics / two edge parameters (blind for clamped and parallel
+    pairs, see above); a stored slip vector advanced by each step's displacement (inherits the rate
+    formula's separation × rotation, 2 µm per step for a pair tilted 17° on the turntable); per-vertex rows
+    of slots (rows overflow where meshes differ in resolution, the hash only when the whole table is full).
+- Off while training and in the co-sim solvers (`disable_stick`), which do not commit the state: there the
+  table is empty and every pair takes upstream's path.
+- A sheet set down on a fully pinned sheet never rests at K = 15 with stick on (thrown about at 0.1 m/s; 8 of 8
+  runs, 6 of 8 with the per-vertex anchors, 0 with stick off or at K = 60): the first rebound finds stiff
+  stored friction against fixed points. See the pinned-sheet solver defect.
 
 **Damping** is Kelvin–Voigt, i.e. on strain rate, so rigid motion and free fall are untouched: a dissipation
 potential in the strain change since the start of the step, added in the gradient path only (not in `evaluate`,

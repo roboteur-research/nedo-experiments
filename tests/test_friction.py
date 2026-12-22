@@ -25,8 +25,7 @@ GRAVITY = 9.81
 
 
 # Sheets set down, not dropped: they start just out of contact (radius 2 mm) and sink 10-70 um into it.
-# While they do, the 15-iteration solver lets the top one or two of a deep stack slide a few cm; all is at rest
-# within 0.3 s. (Starting inside the contact layer instead throws a stack of 5 or more apart.)
+# (Starting inside the contact layer instead throws a stack of 5 or more apart, with or without static friction.)
 SET_DOWN = dict(height=0.002, gap=0.00201)
 
 
@@ -103,12 +102,15 @@ def test_slides_above_friction_angle():
 
 
 def test_stacked_sheets_hold():
-    """Cloth on cloth: a stack on a 20 degree slope stays put, every layer of it (rate friction: each layer creeps
-    3.7 mm/s on the one below). A stick point per contact pair, so depth does not matter: 5 sheets with their
-    grids turned against each other, 8 with aligned grids. Set down, not dropped: a dropped stack tumbles for a
-    second or two before it holds."""
-    for layers, grid_step in ((5, 18.0), (8, 0.0)):
-        sim, downhill = _incline(20.0, layers=layers, grid_step=grid_step, **SET_DOWN)
+    """Cloth on cloth: a stack of 8 on a 20 degree slope stays put, every layer of it (rate friction: each layer
+    creeps 3.7 mm/s on the one below, 59 mm in 2 s at the top). A stick point per contact pair, so depth does not
+    matter. Grids turned against each other, and aligned (vertex on vertex: 35 contact pairs per vertex).
+    Set down, not dropped: a dropped stack tumbles for a second or two before it holds (it does).
+    The aligned stack is solved with 30 iterations: with 15 its top two sheets slide a few cm while they are set
+    down, hang over the edge, and the hanging part never rests (the stack holds all the same, but 1 run in ~10
+    moves > 20 um)."""
+    for grid_step, overrides in ((18.0, ()), (0.0, ("solver.iterations=30",))):
+        sim, downhill = _incline(20.0, layers=8, grid_step=grid_step, overrides=overrides, **SET_DOWN)
         sim.advance(300)
         start = _layer_centres(sim)
         sim.advance(600)

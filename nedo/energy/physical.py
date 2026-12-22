@@ -206,9 +206,10 @@ class Energy:
         rest = self.model.rest
         self.body_slip = rest.new_zeros((len(rest) if components else 0, components, 3))
         self.body_slip_wp = from_torch(self.body_slip, dtype=wp.vec3)
-        # Loaded pairs per face, measured: ~4 in a dense stack, 20 if its grids lie exactly vertex on vertex.
+        # 16-32 slots per face. Loaded pairs per face, measured: < 1 in the example scenes, ~4 in a dense flat
+        # stack, up to 20 if its grids lie exactly vertex on vertex (then some pairs may find no slot).
         # The size only costs memory (56 bytes a slot): nothing walks the table.
-        self.stick = self._stick_table(max(4096, 1 << (32 * len(self.model.faces) - 1).bit_length()))
+        self.stick = self._stick_table(max(4096, 1 << (16 * len(self.model.faces) - 1).bit_length()))
 
     def disable_stick(self):
         self.body_slip = None

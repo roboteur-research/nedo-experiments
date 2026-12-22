@@ -23,8 +23,11 @@ through contact. Newton PR not used.
   MuJoCo models (a robot handling cloth); drag rigid bodies in the viewer; stiff stacks; edge/corner contact.
 - [x] Cloth at rest: static friction (`physics.friction_stick`) and strain-rate bending damping
   (`material.bend_damping`), both on in the base config.
-  Open: cloth-on-cloth stick only holds at rest in the world frame. Doing it in a moving or turning frame needs
-  per-pair stick points in material coordinates (persistent pair storage); per-vertex anchors cannot (CODE.md).
+  Cloth on cloth sticks per contact pair, in material coordinates: stacks of any depth, moving and turning
+  frames (CODE.md).
+  Open: collider contact under rotation (its displacement is taken one step off, and its stored slip does not
+  turn with the collider: a sheet creeps on a turntable); a sheet set on a fully pinned sheet never rests at
+  K = 15 with stick on; the K = 15 solver lets the top of a deep stack slide a few cm while it is set down.
   Damping for tets: the same strain-rate term (gradient verified) blew up the mixed trampoline scene at every
   value while tet-only was fine; removed, cause not found. Membrane damping exists but costs convergence, so off.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).
