@@ -64,6 +64,18 @@ def test_bdf2_second_order():
     assert orders["bdf2"] > 1.6, orders
 
 
+def test_drag_rate():
+    """`physics.damping_rate` c slows a coasting sheet as exp(-c t) under both integrators (to 1 %)."""
+    rest, faces = md.grid(N, N, md.SIDE, md.SIDE)
+    case = md.Case(rest, faces, rest, np.zeros_like(rest) + np.array([0.3, 0.0, 0.2]), gravity=md.TINY_G)
+    rate, steps = 5.0, 60
+    for integrator in ("euler", "bdf2"):
+        _, vs = case.engine(30, steps, overrides=(f"physics.integrator={integrator}", f"physics.damping_rate={rate}"))
+        speed = np.linalg.norm(vs.mean(1), axis=1)
+        measured = -math.log(speed[-1] / speed[10]) / ((steps - 10) * md.DT)
+        assert abs(measured / rate - 1) < 0.01, (integrator, measured)
+
+
 def test_euler_unchanged():
     """Default is implicit Euler: x_hat = x + dt v, inertia over dt^2, v = (x_new - x) / dt."""
     rest, faces = md.grid(N, N, md.SIDE, md.SIDE)

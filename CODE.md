@@ -68,7 +68,9 @@ x̂ = x + dt v. `bdf2` (ours, plain solver only; `DeformableBody`, `JointBody` a
 with dt² → β dt², β = 4/9, x̂ = 4/3 x − 1/3 x_prev + dt (8/9 v − 2/9 v_prev), and ends the step with
 v = (3 x_new − 4 x + x_prev) / (2 dt). Gravity stays in U; forces, friction (displacement over the step),
 Kelvin–Voigt damping, stick, plasticity and DAT are per step and unchanged. Mechanics:
-- `Energy.inertia_dt` (dt or ⅔ dt) is the only dt the inertia kernels see; `Solver.prepare` sets it per step,
+- Global drag `damping_rate` c is implicit under BDF2 (force −c M v_new): x̂'s velocity part and β scale by
+  1/(1 + ⅔ c dt) (`Solver.bdf2_drag`, `step_beta`); decay rate c, as Euler's exp(−c dt) per step gives.
+- `Energy.inertia_dt` (dt or √β dt) is the only dt the inertia kernels see; `Solver.prepare` sets it per step,
   so a captured graph bakes the value it was captured with.
 - The first step has no history: it is implicit Euler, run eagerly (`Solver.step`), so the graph is only
   ever captured for BDF2 steps. `State.previous_positions` (kept for both integrators) is the history; in the graph

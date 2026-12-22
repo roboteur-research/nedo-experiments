@@ -33,14 +33,13 @@ def _predict_step(
     target: wp.array[wp.vec3],
 ):
     """Inertial prediction x_hat and the start of the iterations (`target`). Implicit Euler: x_hat = x + dt v.
-    BDF2: x_hat = 4/3 x - 1/3 x_prev + dt (8/9 v - 2/9 v_prev); `damping` (of `damping_rate`) scales its departure
-    from x. A force f moves the solution by beta dt^2 M^-1 f from x_hat: beta = 1 (Euler), 4/9 (BDF2);
-    `gravity_step` = beta g dt^2."""
+    BDF2: x_hat = 4/3 x - 1/3 x_prev + damping dt (8/9 v - 2/9 v_prev), `damping` = `Solver.bdf2_drag`.
+    A force f moves the solution by beta dt^2 M^-1 f from x_hat (`Solver.step_beta`); `gravity_step` = beta g dt^2."""
     i = wp.tid()
     v = velocity[i]
     if bdf2 != 0:
         x = positions[i]
-        inert = x + damping * ((x - previous_positions[i]) / 3.0 + dt * (8.0 / 9.0 * v - 2.0 / 9.0 * previous_velocity[i]))
+        inert = x + (x - previous_positions[i]) / 3.0 + damping * dt * (8.0 / 9.0 * v - 2.0 / 9.0 * previous_velocity[i])
     else:
         inert = positions[i] + vel_scale * v
     inertial[i] = inert
@@ -178,12 +177,21 @@ class Solver:
         """BDF2 needs the previous step; the first step (no `previous_positions`) is implicit Euler."""
         return self.bdf2 and state.previous_positions is not None
 
+    def bdf2_drag(self) -> float:
+        """BDF2 takes the global drag `damping_rate` c implicitly, as a force -c M v_new: that scales the velocity part
+        of x_hat and beta by 1 / (1 + 2/3 c dt). (Euler scales v by exp(-c dt) in x_hat instead.)"""
+        return 1.0 / (1.0 + 2.0 / 3.0 * self.model.config.damping_rate * self.model.config.dt)
+
+    def step_beta(self, state: State) -> float:
+        """A force f moves this step's solution by beta dt^2 M^-1 f from x_hat (Euler 1, BDF2 4/9 x drag)."""
+        return BDF2_BETA * self.bdf2_drag() if self.is_bdf2_step(state) else 1.0
+
     def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None):
         dt = self.model.config.dt
         damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
         mode = _INIT_MODES[self.config.initialization]
         bdf2 = self.is_bdf2_step(state)
-        beta = BDF2_BETA if bdf2 else 1.0
+        beta = self.step_beta(state)
         gravity_step = self.model.config.gravity * (dt * dt) if not bdf2 else self.model.config.gravity * beta * dt * dt
         if inertial_out is None:
             inertial_out = torch.empty_like(state.positions)
@@ -204,7 +212,7 @@ class Solver:
                     float(gravity_step),
                     int(mode),
                     int(bdf2),
-                    float(damping),
+                    float(self.bdf2_drag()),
                     float(beta),
                     (inertial_out, wp.vec3),
                     (target_out, wp.vec3),
@@ -230,7 +238,7 @@ class Solver:
         if state.previous_velocity is None:
             state.previous_velocity = state.velocity.clone()
         dt = self.model.config.dt
-        self.base_energy.inertia_dt = dt * math.sqrt(BDF2_BETA) if self.is_bdf2_step(state) else dt
+        self.base_energy.inertia_dt = dt * math.sqrt(self.step_beta(state)) if self.is_bdf2_step(state) else dt
         state.inertial, target = self.predict(state, control)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
