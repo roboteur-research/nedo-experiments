@@ -124,9 +124,10 @@ class GarmentDataset:
         gender = garment["gender"]
         dev = self.device
         if dev is not None and dev.type != "cpu":
-            pose = pose.to(dev)
-            translation = translation.to(dev)
-            shape = shape.to(dev)
+            # Pinned + async: a plain copy from pageable memory makes the host wait for the GPU queue.
+            pose = pose.pin_memory().to(dev, non_blocking=True)
+            translation = translation.pin_memory().to(dev, non_blocking=True)
+            shape = shape.contiguous().pin_memory().to(dev, non_blocking=True)
         body, body_faces = body_vertices(Path(self.config.smpl_root), pose, shape, translation,
                                          gender=gender, device=dev)
         initial = garment_vertices(self.config.smpl_root, garment["lbs"], pose[:1], shape[:1],

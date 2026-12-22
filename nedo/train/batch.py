@@ -148,6 +148,7 @@ def cache_episode_trajectory(episode):
         state.body_contact, state.collision_snapshot.contacts, 0.0, 0.0)
     trajectory.inertial = from_torch(inertial, dtype=wp.vec3)
     trajectory.current = from_torch(current, dtype=wp.vec3)
+    trajectory.anchor = trajectory.current  # no static friction in training: cloth friction relative to `current`
     cache.trajectory_ct = trajectory.__ctype__()
     cache.bins = episode.solver.energy.bins
     cache.pair_count = len(trajectory.vertices) + len(trajectory.first_edges)
@@ -251,6 +252,7 @@ class BatchedEnergy:
                     _patch_vec3_1d(ct.inertial, in_ptr + byte_off, size)
                 if cur_ptr is not None:
                     _patch_vec3_1d(ct.current, cur_ptr + byte_off, size)
+                    _patch_vec3_1d(ct.anchor, cur_ptr + byte_off, size)
                 if val_ptr is not None:
                     _patch_f32_2d(ct.values, val_ptr + row * val_row_bytes, 1, _TOTAL_ENERGY_BINS)
                 _patch_vec3_1d(ct.summed_gradient, grad_ptr + byte_off, size)
@@ -307,6 +309,11 @@ class BatchedEnergy:
     def terms(self, candidate, inertial, current, node_ids):
         values, gradients = self.raw(candidate, inertial, current)
         return EnergyTerms.apply(candidate, values, gradients, node_ids)
+
+
+def device_tensor(values, like):
+    """`like.new_tensor(values)` without a host sync: built pinned and copied asynchronously."""
+    return torch.tensor(values, dtype=like.dtype, pin_memory=like.is_cuda).to(like.device, non_blocking=True)
 
 
 def join_graphs(graphs):
@@ -685,16 +692,16 @@ def prepare_batch(episodes):
         contacts = query_body_batch([e.solver.body_query for e in group], positions,
                                     torch.stack([e.control.body_next for e in group]),
                                     torch.stack([e.control.body_current for e in group]))
-        timesteps = positions.new_tensor([e.solver.model.config.dt for e in group])[:, None, None]
-        damping = positions.new_tensor([
+        timesteps = device_tensor([e.solver.model.config.dt for e in group], positions)[:, None, None]
+        damping = device_tensor([
             math.exp(-e.solver.model.config.damping_rate * e.solver.model.config.dt)
             if e.solver.model.config.damping_rate else 1.0
             for e in group
-        ])[:, None, None]
+        ], positions)[:, None, None]
         inertial = positions + timesteps * damping * velocity
-        gravity_step = positions.new_tensor([
+        gravity_step = device_tensor([
             e.solver.model.config.gravity * (e.solver.model.config.dt ** 2) for e in group
-        ])[:, None]
+        ], positions)[:, None]
         mode = solver.config.initialization
         if mode == "inertial" or not bool((gravity_step != 0).any()):
             target = inertial

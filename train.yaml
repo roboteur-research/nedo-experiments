@@ -9,11 +9,11 @@ solver:
   initialization: inertial
 
 data:
-  smpl_root: ../datasets/SMPL_python_v.1.1.0
-  hood_root: ../datasets/hood_data
-  ccraft_root: ../datasets/ccraft_data
-  vto_root: ../datasets/vto-dataset/dress
-  motion_root: ../datasets/vto-dataset/motions_dress_shape01_30hz
+  smpl_root: ext/datasets/SMPL_python_v.1.1.0
+  hood_root: ext/datasets/hood_data
+  ccraft_root: ext/datasets/ccraft_data
+  vto_root: ext/datasets/vto-dataset/dress
+  motion_root: ext/datasets/vto-dataset/motions_dress_shape01_30hz
 
   hood_garments:
     - tshirt
