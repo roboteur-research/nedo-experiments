@@ -158,6 +158,7 @@ def train(config, output, *, resume=None, steps=None):
         "step": start,
     }
     print(json.dumps(start_event), flush=True)
+    window_loss_max, window_accepted, window_steps = None, 0, 0
 
     for step in range(start + 1, total_steps + 1):
         log_step = step == 1 or step % config.train.log_every == 0 or step == total_steps
@@ -173,7 +174,7 @@ def train(config, output, *, resume=None, steps=None):
         accepted = {index for index, _ in completed}
         for index in selected:
             if index not in accepted:
-                pool.reset(index, step)
+                pool.reset(index, step, "dropped")
 
         gradients = [p.grad for p in network.parameters() if p.grad is not None]
         if completed and finite:
@@ -183,8 +184,12 @@ def train(config, output, *, resume=None, steps=None):
             pool.accept_many(completed, step)
         elif not finite:
             for index, _ in completed:
-                pool.reset(index, step)
+                pool.reset(index, step, "nonfinite")
         pool.prepare_pending()
+        window_accepted += len(completed) if finite else 0
+        window_steps += 1
+        if losses is not None:  # stays on the GPU until the log step
+            window_loss_max = torch.maximum(window_loss_max, losses.max()) if window_loss_max is not None else losses.max()
 
         if log_step:
             values = losses.detach().tolist() if losses is not None else []
@@ -196,11 +201,21 @@ def train(config, output, *, resume=None, steps=None):
                 "contact_scale": scale,
                 "resets": pool.resets,
                 "seconds": time.monotonic() - started,
+                # Since the previous log line: max per-episode loss, mean accepted episodes per step.
+                "loss_max": None if window_loss_max is None else window_loss_max.item(),
+                "accepted_mean": window_accepted / window_steps,
+                "ends": dict(pool.ends),
             }
+            if device.type == "cuda":
+                record["max_memory_gb"] = torch.cuda.max_memory_allocated(device) / 2**30
+            window_loss_max, window_accepted, window_steps = None, 0, 0
             line = json.dumps(record)
             print(line, flush=True)
             with (output / "train.jsonl").open("a") as handle:
                 handle.write(line + "\n")
+            with (output / "episodes.jsonl").open("a") as handle:
+                handle.writelines(json.dumps(item) + "\n" for item in pool.ended)
+            pool.ended.clear()
 
         if step % config.train.save_every == 0 or step == total_steps:
             payload = {

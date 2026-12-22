@@ -1,0 +1,5 @@
+# train_stiff.yaml materials with train_budgets.yaml iteration budgets.
+base_config: train_stiff.yaml
+
+train:
+  iteration_budgets: [5, 8, 10, 15, 20, 30, 45, 60]

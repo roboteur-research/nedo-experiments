@@ -49,6 +49,10 @@ class TrainConfig:
     cloth_contact_prob: float = 1.0
     material_ranges: dict[str, list[float]] = field(default_factory=lambda: {
         name: list(bounds) for name, bounds in DEFAULT_MATERIAL_RANGES.items()})
+    # Names in material_ranges sampled log-uniformly (the rest uniformly).
+    material_log: list[str] = field(default_factory=lambda: ["edge_ke"])
+    # [lo, hi]: tri_ka = tri_ke * ratio, ratio uniform in [lo, hi]; then tri_ka must not be in material_ranges.
+    tri_ka_ratio: list[float] | None = None
     max_edge_ratio: float = 4.0
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100

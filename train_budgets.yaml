@@ -1,0 +1,5 @@
+# Upstream recipe with iteration budgets from 5 to 60 (materials as upstream).
+base_config: train.yaml
+
+train:
+  iteration_budgets: [5, 8, 10, 15, 20, 30, 45, 60]

@@ -17,6 +17,26 @@ def horizons(config, step: int) -> list[int]:
     return config.horizons[max(0, count - config.horizon_max_active):count]
 
 
+MATERIAL_LOG_FIELDS = ("density", "tri_ke", "tri_ka", "edge_ke", "friction")
+
+
+def sample_material(config, generator) -> dict[str, float]:
+    """Material overrides for one episode from `TrainConfig.material_ranges` / `material_log` / `tri_ka_ratio`."""
+    values = {}
+    for name, (low, high) in config.material_ranges.items():
+        fraction = float(torch.rand((), generator=generator))
+        if name in config.material_log:
+            values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
+        else:
+            values[name] = low + fraction * (high - low)
+    if config.tri_ka_ratio is not None:
+        if "tri_ka" in config.material_ranges:
+            raise ValueError("tri_ka_ratio and material_ranges.tri_ka are exclusive")
+        low, high = config.tri_ka_ratio
+        values["tri_ka"] = values["tri_ke"] * (low + float(torch.rand((), generator=generator)) * (high - low))
+    return values
+
+
 def control_at(sequence: Sequence, frame: int, device) -> Control:
     pins = sequence.pins_at(frame + 1)
     return Control(sequence.body_at(frame).to(device), sequence.body_at(frame + 1).to(device),
@@ -65,6 +85,8 @@ class EpisodePool:
         self.dataset = GarmentDataset(config.data, device=device)
         self.episodes = []
         self.resets = 0
+        self.ends = {}  # episode ends by reason, see `reset`
+        self.ended = []  # one record per ended episode; drained by the runner into episodes.jsonl
         self._builder_cache = {}
         self._graph_cache = {}
         self._pin_cache = {}
@@ -75,6 +97,7 @@ class EpisodePool:
                 self.episodes.append(self.new_episode(step))
         else:
             self.resets = saved["resets"]
+            self.ends = saved["ends"]
             self.dataset.queue = list(saved["motion_queue"])
             for record in saved["episodes"]:
                 sequence = Sequence(**record["sequence"])
@@ -152,13 +175,7 @@ class EpisodePool:
             self.generator, steps=horizon,
             factor=subdivisions[int(torch.randint(len(subdivisions), (), generator=self.generator))])
 
-        values = {}
-        for name, (low, high) in config.material_ranges.items():
-            fraction = float(torch.rand((), generator=self.generator))
-            if name == "edge_ke":
-                values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
-            else:
-                values[name] = low + fraction * (high - low)
+        values = sample_material(config, self.generator)
         contact = float(torch.rand((), generator=self.generator)) < config.cloth_contact_prob
         iterations = self.config.solver.iterations
         if config.iteration_budgets is not None:
@@ -167,8 +184,17 @@ class EpisodePool:
         return self.build_episode(sequence, replace(self.config.material, **values), contact,
                                   iterations=iterations, replacing=replacing)
 
-    def reset(self, index, step):
-        self.episodes[index] = self.new_episode(step, self.episodes[index])
+    def reset(self, index, step, reason):
+        """reason: done (reached the horizon), stretch (edge-ratio check), dropped (non-finite proposal),
+        nonfinite (non-finite parameter gradients)."""
+        old = self.episodes[index]
+        material = old.solver.model.material
+        self.ends[reason] = self.ends.get(reason, 0) + 1
+        self.ended.append({"step": step, "reason": reason, "garment": old.sequence.garment,
+                           "horizon": old.sequence.num_steps, "frame": old.state.frame,
+                           "iterations": old.solver.config.iterations,
+                           **{name: getattr(material, name) for name in MATERIAL_LOG_FIELDS}})
+        self.episodes[index] = self.new_episode(step, old)
         self.resets += 1
 
     @torch.no_grad()
@@ -207,11 +233,11 @@ class EpisodePool:
             episode = self.episodes[index]
             state = episode.state
             if bad[index]:
-                self.reset(index, step)
+                self.reset(index, step, "stretch")
                 continue
             episode.solver.finish(state, velocity=velocities[index])
             if state.frame == episode.sequence.num_steps:
-                self.reset(index, step)
+                self.reset(index, step, "done")
             else:
                 episode.control = control_at(episode.sequence, state.frame, self.device)
                 self._pending.append(episode)
@@ -219,6 +245,7 @@ class EpisodePool:
     def checkpoint(self):
         return {
             "resets": self.resets,
+            "ends": dict(self.ends),
             "motion_queue": list(self.dataset.queue),
             "episodes": [episode.checkpoint() for episode in self.episodes],
         }

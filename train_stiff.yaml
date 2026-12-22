@@ -1,0 +1,12 @@
+# Upstream recipe with stiffer and lighter cloth: tri_ke and density log-uniform, tri_ka tied to tri_ke
+# (ratio 1-3: Poisson ratio 1/3-0.6, Y = 2.67-3.2 tri_ke). Budgets as upstream.
+base_config: train.yaml
+
+train:
+  material_ranges:
+    density: [0.05, 1.0]
+    tri_ke: [5.0, 300.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
+  material_log: [density, tri_ke, edge_ke]
+  tri_ka_ratio: [1.0, 3.0]
