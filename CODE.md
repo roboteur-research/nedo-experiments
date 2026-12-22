@@ -246,6 +246,21 @@ Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 
 - Rigid coupling: +0.8 ms per step (3.1 vs 2.3): predict, wrench, correct and `body_at` are 0.2 ms together, the
   rest is stepping one step per call instead of a batch.
 
+Accuracy against the iteration count K, current network (full report: `out/iterations-report.md`, not in git):
+
+| check | K=5 | 8 | 10 | 15 | 30 | 60 |
+|---|---|---|---|---|---|---|
+| 40° slide, acceleration / exact | 0.55 | 0.72 | 0.84 | 0.91 | 0.98 | 1.00 |
+| trampoline, fraction of the fall recovered | 0.78–0.81 | 0.79–0.81 | 0.79–0.80 | 0.82–0.83 | 0.90 | 0.94 |
+| swinging sheet, steps where energy rises (of 1200) | 149–181 | 48–58 | 6–9 | 0 | 0 | 0 |
+| single drape, rest speed [mm/s] | 0.03–0.78 | 0.03 | 0.02 | 0.014 | 0.012 | 0.011 |
+| residual in motion, vertex weights (single drape) | 0.97 | 0.73 | 0.22 | 0.070 | 0.030 | 0.0095 |
+| ms per step, crumple | 0.69 | 0.84 | 0.95 | 1.32 | 2.41 | 4.58 |
+
+10 is a mild loss, 8 starts to break (energy gain, residual spikes in crumple), 5 is not usable. Not sensitive to
+K: the static friction hold, free fall, stretch, shape retention, cloth–ball clearance. Cost is ~0.35 ms + 0.07
+ms per iteration at 3.7K vertices, so a network as good at 8 as today's at 15 buys 1.5–1.7×, not 15/8.
+
 Convergence within a step (max |x_k − x_60| over vertices): at rest the prediction is already right and the
 iterations move nothing (0.4 µm before, 0.4 µm after 15). In motion every iteration counts and 15 are far from
 enough: crumple while squeezed 428 µm at k=0, 215 at k=15, 104 at k=30; sphere drape landing 550 / 132 / 75;
