@@ -26,6 +26,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
+  - `eval_network.py` — checkpoint scorecard (see "Network evaluation").
   - `model_dynamics.py` — dynamics checks (free flight, pendulum, elastic modes, spin, energy, mass) as a
     measured-vs-theory table: engine at K = 15…120 against its own float64 reference (same model, converged
     implicit Euler / implicit midpoint), which splits integrator damping from solver error. ~5–10 min.
@@ -293,6 +294,31 @@ Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real
 ~1e3–1e5, recalled not looked up), a hanging metre stretches 1–3 cm, and the law softens with strain where
 fabric stiffens. Tets at E = 5e4–1e5 Pa are gelatin-like; linear tets lock in bending (a beam 2 cells thick
 bends 30–50 % of the right amount).
+
+## Network evaluation (`bench/eval_network.py`, ours)
+
+A scorecard to compare checkpoints on identical conditions; `out/eval/<checkpoint>/eval.{md,json}`.
+Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + slide + swing + crumple) ~100 s.
+- State bank `ext/eval_bank/` (`--make-bank`, once): 30 snapshots of 6 scenes (single and 5-layer drape,
+  crumple, trampoline, franka, jump) at free fall / impact / sliding / squeeze / rest, from the released
+  network at K = 60. A snapshot = positions, velocity, previous velocity, frame, plus the state kept in `Energy`
+  (plastic `bending_state`, stick `anchor` and `body_slip`, written in place: the graph holds their pointers;
+  `stick_started` set, else the anchors reset). Not the network history: each checkpoint starts its own and
+  gets 10 unscored steps, then 20 scored. Restart = rebuild the scene, put a new `State` in `Simulation`.
+  Checked: restored + history reproduces the continued run to the run-to-run noise; dropping stick or plastic
+  state does not.
+- Score: end-of-step |g_i| / (m_i g) over free vertices, read on the graph path by wrapping
+  `Solver._finalize_resident` / `finish` with one measured step per `advance`. Eager path and a fresh build per
+  state agree to the run-to-run spread (2–3 % per state). Use the geomean over states: identical runs moved it
+  0.5–12 % (franka's windows and the drape's first-contact step vary 3–14×); geomean of per-step medians 1–4 %.
+- Scene YAMLs are frozen into the bank (`configs/`) and every build is fingerprinted (mesh, resolved
+  parameters) against it; the code is not frozen, so compare checkpoints scored with the same commit.
+- Automatic GC is off in that process: a CUDA graph freed by a GC during a later capture crashed it.
+
+Baseline (code 865c629), geomean residual [vertex weights] at K = 5 / 8 / 10 / 15 / 30:
+2026-12-08 2.58 / 0.98 / 0.70 / 0.35 / 0.12; 2026-12-05 3.04 / 1.21 / 0.91 / 0.54 / 0.23. 12-05 also slips on
+the 20° slope at K ≥ 15 (0.2–0.6 mm in 2 s), never rests the drape below 0.08 mm/s, and franka diverges at
+K ≥ 15 (stretch 10–32, 68–76 mm into the collider).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
