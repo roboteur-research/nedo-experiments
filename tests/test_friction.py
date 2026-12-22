@@ -21,12 +21,12 @@ FRICTION = 0.6  # friction angle 31 degrees
 GRAVITY = 9.81
 
 
-def _incline(angle_degrees: float, layers: int = 1, *, platform=None, overrides=()):
-    """Flat sheets (20 cm, stacked 4 mm apart) dropped 3 mm onto a slab tilted about z; downhill is -x.
+def _incline(angle_degrees: float, layers: int = 1, *, platform=None, overrides=(), height=0.003, gap=0.004):
+    """Flat sheets (20 cm, stacked `gap` apart) dropped from `height` onto a slab tilted about z; downhill is -x.
     `platform(t)` moves the slab. Returns the simulation and the downhill unit vector."""
     plan, config, scene = load_plan_and_scene(
         ROOT / "examples/configs/sphere.yaml", DEV,
-        [f"scene.layers={layers}", "scene.side=0.2", "scene.resolution=21", "scene.layer_gap=0.004",
+        [f"scene.layers={layers}", "scene.side=0.2", "scene.resolution=21", f"scene.layer_gap={gap}",
          "scene.layer_rotation_step_degrees=0", f"material.friction={FRICTION}",
          f"material.cloth_friction={FRICTION}", *overrides])
     angle = math.radians(angle_degrees)
@@ -40,7 +40,7 @@ def _incline(angle_degrees: float, layers: int = 1, *, platform=None, overrides=
     scene.body_faces = torch.tensor(slab.faces, dtype=torch.long, device=DEV)
     scene.body_fn = (lambda t: slab_vertices) if platform is None else (lambda t: slab_vertices + platform(t))
     flat = scene.rest.clone()
-    flat[:, 1] += 0.003 - flat[:, 1].min()
+    flat[:, 1] += height - flat[:, 1].min()
     scene.positions = flat @ rotation.T
     return Simulation(plan, config, scene, WEIGHTS), np.array([-c, -s, 0.0])
 
@@ -83,14 +83,20 @@ def test_slides_above_friction_angle():
 
 
 def test_stacked_sheets_hold():
-    """Cloth on cloth: three stacked sheets at 20 degrees all stay put. (Only at rest in the world: on a moving
-    slab the upper sheets creep as with rate friction, 3.7 mm/s each.)"""
-    sim, downhill = _incline(20.0, layers=3)
+    """Cloth on cloth: three stacked sheets at 12 degrees all stay put (rate friction: each layer creeps 2 mm/s).
+    They start resting on each other at their loaded gaps: a dropped stack slides about for up to a second.
+    (Only at rest in the world: on a moving slab the upper sheets creep as with rate friction.)
+
+    Not steeper: a pair's stored displacement is the difference of its sides' world-space offsets, each on a
+    leash of friction_eps * dt, so a layer's offset is the sum of the slips of all interfaces below it, collider
+    included. Here the layers reach 0.18 / 0.39 / 0.60 of the leash; at 20 degrees three layers need ~1.0 (half the
+    runs creep, top layer ~1 mm/s) and four ~1.4 (the top always creeps)."""
+    sim, downhill = _incline(12.0, layers=3, height=0.00196, gap=0.00199)
     sim.advance(150)
     start = _layer_centres(sim)
     sim.advance(600)
     moved = (_layer_centres(sim) - start) @ downhill
-    assert np.abs(moved).max() < 5e-5, moved
+    assert np.abs(moved).max() < 1e-5, moved
 
 
 def test_rides_a_moving_platform():

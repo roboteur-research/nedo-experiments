@@ -215,6 +215,12 @@ the end of each step by `stick_update` (eager `finish`, `_finalize_resident`, in
   stack on a 1 rad/s turntable slid apart by 9–21 cm (rate friction: 2 mm). Collapsing the anchors of a pair
   onto each other fixes face-on pairs and makes angled ones leak. Per-vertex storage cannot do this; it needs
   per-pair stick points in material coordinates.
+- Depth limit of the per-vertex anchors: a pair sees the difference of its corners' world-space offsets, so a
+  layer's offset is the sum of the slips of every interface below it (the bottom sheet's collider slip
+  included), and the leash caps that sum at `friction_eps·dt`. At 20°, μ 0.6, each interface needs ~0.37 of
+  it: 2 layers hold, 3 are at the limit (about half the drops leave the top creeping ~1 mm/s), 4 always creep
+  at the top (~4 mm/s = plain rate friction). A longer leash does not help: what the landing leaves grows with
+  it, and a stopped contact springs back by the leash length. Same cure: per-contact stick points.
 - Off while training and in the co-sim solvers (`disable_stick`), which do not commit the state.
 
 **Damping** is Kelvin–Voigt, i.e. on strain rate, so rigid motion and free fall are untouched: a dissipation
@@ -229,8 +235,9 @@ relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
   tried (0.0003–0.01 s) while tet-only `squishy-ball` was fine. Removed; cause not found.
 
 Measured, last second of the run, v_rms, new vs stick and damping off:
-sheet draped over the sphere 0.014 mm/s by 4 s vs 1.7–9 at 8 s; the 5-layer drape 0.10 at 8 s vs 4.6;
-sheet on a 20° slope < 20 µm in 2 s vs 3.7 mm/s; 3 and 5 (non-aligned) stacked sheets on it 0.000 mm/s.
+sheet draped over the sphere 0.014 mm/s by 4 s vs 1.7–9 at 8 s; the 5-layer drape 0.3–1 at 8 s vs 4.6 (it
+varies run to run, with snaps; the depth limit above applies);
+sheet on a 20° slope < 20 µm in 2 s vs 3.7 mm/s; 3 stacked sheets at 12°, started at rest, 0.000 mm/s.
 No cost in speed (13 scenes, 0.95–1.08× of before, inside the noise), no scene fails.
 
 What still does not rest, and why:
