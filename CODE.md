@@ -103,8 +103,12 @@ Cloth–tet contact is then ordinary self-contact (DAT + penalty), two-way by co
 - Scene YAML: `material` = cloth, `tet_material` = tets (a tet-only scene keeps upstream's `material` = tets).
   Friction for all contact comes from `material`.
 - Scenes: `jelly` (sheet drapes over a soft ball, a second ball lands on it), `trampoline` (two balls on a
-  border-pinned sheet); both from `_jelly_scene`. Balls are a cube-to-sphere mapped Kuhn grid: slivers at the cube
-  corners (min/mean tet volume 0.005 at 10 cells) — fine so far, a real tet mesher would be better.
+  border-pinned sheet); both from `_jelly_scene`. Balls (`_soft_ball`): geodesic surface relaxed to equal
+  area per vertex, BCC interior, Delaunay, ODT-smoothed, remaining slivers removed by moving interior vertices;
+  deterministic, ~1 s at 10 cells (1391 vertices, 6277 tets, 1280 surface triangles; min dihedral 21°, radius
+  ratio ≥ 0.42; the cube-mapped grid it replaced had 0.7° and 48 µm tets). An icosahedron face points down: the
+  per-vertex contact penalty makes the resting height depend on orientation (~0.1 mm), so a ball set down off a
+  minimum rolls into one.
 - Not covered: mixed scenes under `DeformableBody`/`JointBody`; groups in the non-fused (training) network path;
   cloth and tets sharing vertices (glued) need both in one group.
 - `bench/mixed_report.py` — signed distance of body vertices to the cloth over a rollout (penetration check).
@@ -238,6 +242,8 @@ relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
   not the sheet). Default 0: under Euler it only costs bounce energy (kept 0.28 → 0.16 at 0.003). Under BDF2
   use 0.003 (resting ball 280 → 11 mm/s, bounce kept 0.71 → 0.44). At 15 iterations 0.01 makes a resting ball
   roll away (6 of 8 runs; fine at 30, and a sliver-free cube rests at 0.0): the slivers set the limit.
+  Those numbers are for the old cube-mapped balls. With the sliver-free mesh no resting ball rolls away at 0,
+  0.003 or 0.01 (0 of 16 runs each; rest 7.4 / 4.2 / 1.6 mm/s) and no tet inverts in a bounce. Cap kept.
 
 Measured, last second of the run, v_rms, new vs stick and damping off:
 sheet draped over the sphere 0.014 mm/s by 4 s vs 1.7–9 at 8 s; the 5-layer drape 0.3–1 at 8 s vs 4.6 (it
@@ -432,10 +438,11 @@ BDF2 vs implicit Euler (dt 1/300; "ref" = float64 converged solve of the same sc
 | COM drift after 1 s spinning at 10 rad/s [mm/s] | 39, 15, 3.4 | 33, 1.9, 2.1 |
 
 What BDF2 breaks or makes worse:
-- Mixed cloth + tet scenes: the undamped soft balls invert tets on impact (21–23 steps vs 1) and DAT then lets
-  them through the sheet: trampoline ball through the sheet at ~1 s and then through the ground (every K, also at
-  dt 1/600); jelly −15 mm, rigid-trampoline −11 mm (Euler ≥ +1.35 mm). Euler at dt 1/1200 does the same, and BDF2
-  with a 10/20 sheet does not: it is the undamped model that Euler's damping hid. Needs tet damping first.
+- Mixed cloth + tet scenes: with so little damping the trampoline ball rebounds nearly to its drop height,
+  comes down over the pinned border and rolls off the ground slab (4 of 4 runs at tet damping 0; stays on at
+  0.003). It does not pass through the sheet: the negative clearances `bench/mixed_report.py` printed were the
+  ball overhanging the sheet's edge and folds of the sheet; no cloth vertex is inside a ball. With the
+  sliver-free balls 1–3 frames have an inverted tet (old mesh 3–55).
 - The pinned stiff-membrane energy gain of the solver ("Is the model physical") is no longer absorbed:
   membrane × 4 gains 10–26 % in one swing (Euler: loses 1.5–3 % instead of 15.6), × 10 gains 50–60 %.
 - K = 15 is noisier: a single drape settles in 4–5 s instead of ~1 s, and in 1 of 5 runs had not settled at 8 s

@@ -15,8 +15,7 @@ through contact. Newton PR not used.
   config dropdown and parameter editing with in-process rebuild.
   Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
 - [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
-  Open: a proper tet mesher for round bodies;
-  try groups on upstream's multi-body scenes (teapots, two-layers).
+  Open: try groups on upstream's multi-body scenes (teapots, two-layers).
 - [x] Rigid coupling: MuJoCo bodies as colliders, contact wrench fed back, predictor–corrector per step;
   scene `rigid-trampoline`.
   Open: coupling costs 0.8 ms per step, mostly from stepping one step per call (CODE.md); articulated/actuated
