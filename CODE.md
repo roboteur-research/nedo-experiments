@@ -1,7 +1,7 @@
 # NeDO engine — state of the code
 
 Goal: physically plausible, real-time (3080-class) deformable simulation built on NeDO
-(Neural Deformable Optimizer, https://zhoujingyu.com/nedo/). Rigid bodies are planned via MuJoCo, not NeDO-rigid.
+(Neural Deformable Optimizer, https://zhoujingyu.com/nedo/). Rigid bodies come from MuJoCo, coupled through contact; not NeDO-rigid.
 
 The repo root is a vendored copy of the upstream standalone (github.com/zhojyu/nedo @ 7fdfb8c, Apache-2.0);
 the first commit is pristine upstream, so `git diff 864cf92` = our changes.
@@ -13,15 +13,15 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   `train.py`/`nedo/train` = upstream cloth-only training (needs SMPL/HOOD data; untouched).
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
-  `jelly`, `trampoline` (cloth + tets).
-- `tests/test_plastic.py`, `tests/test_mixed.py` — plain-python tests (no pytest installed), also pytest-compatible.
+  `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
+- `tests/test_{plastic,mixed,rigid}.py` — plain-python tests (no pytest installed), also pytest-compatible.
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
   - `bench_newton.py`, `newton_sphere_layers.py` — newton-neural timing (comparison only).
 - `.venv/` (gitignored) — what we run with: py3.14, exact pins in `environment.yml` (torch 2.14.1+cu126,
-  warp 1.18.0, viser 1.1.1, …).
+  warp 1.18.0, viser 1.1.1, mujoco-core 4.2.0, …).
 - `ext/` (gitignored): `nedo-standalone/` (pristine upstream), `newton-neural/` (PR #8 @ c810b38, own `.venv`), `nedo-examples/` (assets),
   `dl/nedo.pdf|txt` (paper).
 - `out/` (gitignored) — collected videos. `outputs/` (gitignored) — run outputs.
@@ -32,7 +32,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-$PY tests/test_plastic.py && $PY tests/test_mixed.py
+for t in plastic mixed rigid; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -51,7 +51,8 @@ anything that must happen every step has to be a kernel captured in that graph �
 run in the resident path. Step logic exists three times: eager (`Solver.step`), graph (`IterationGraph`), and the
 co-sim solvers (`DeformableBody`, `JointBody`).
 
-Colliders are kinematic triangle meshes only (`body_at(t)` vertex positions); cloth–body contact is penalty against
+Colliders are kinematic triangle meshes (`body_at(t)` vertex positions; MuJoCo bodies are fed in the same way);
+cloth–body contact is penalty against
 per-step frozen planes, one per connected collider component.
 
 ## Cloth + tets in one scene (ours)
@@ -77,6 +78,27 @@ Cloth–tet contact is then ordinary self-contact (DAT + penalty), two-way by co
 - Not covered: mixed scenes under `DeformableBody`/`JointBody`; groups in the non-fused (training) network path;
   cloth and tets sharing vertices (glued) need both in one group.
 - `bench/mixed_report.py` — signed distance of body vertices to the cloth over a rollout (penetration check).
+
+## Rigid bodies via MuJoCo (ours)
+
+`rigid: {mjcf: <inline MJCF>}` in a scene YAML. `nedo/rigid.py` `RigidWorld` owns the MuJoCo model (`mujoco-core`
+4.2.0, CPU, ~8 µs/step) and turns every geom into a triangle mesh appended to the scene's colliders. MuJoCo does
+everything rigid (joints, rigid–rigid and rigid–ground contact); NeDO sees moving kinematic colliders.
+The MJCF is run y-up with the solver's dt and gravity; a geom is one collider component.
+
+- Reaction: `Solver.body_wrench(state)` → per collider component, contact + friction force and torque about the
+  origin, from the body-contact planes of the last step (`solver.last_body_contact`) — the same terms the vertex
+  gradient uses. Checked: bodies at rest load the ground with their weight to 0.1 %.
+- Exchange per step (`Simulation.advance`): `rigid.predict()` (step under last step's wrench) → deformable step
+  against the predicted poses → `rigid.correct(wrench)` (restore, redo the step under the wrench the deformables
+  just produced). The plain one-step-late version gains energy at every contact (a sphere dropped from 0.45 m
+  rebounded to 0.52, 0.61, 0.72 m); with the corrector rebounds decay for 10 g … 1 kg spheres and settled bodies
+  carry 0.99–1.01 × their weight.
+- Consequences: one host round trip and GPU sync per step (no multi-step graph batches), so a rigid scene runs
+  slower than its deformable part alone (rigid-trampoline 1.1× real time vs trampoline 1.4×).
+- Limits: body contact is deformable-vertex against collider-triangle only, so a sharp rigid corner can pass
+  between cloth vertices; box colliders are 12 triangles. Rigid scenes need the plain solver (no co-sim bodies).
+  Not tried: joints/actuators (should just work, MuJoCo-side), very stiff stacks (rigid on cloth on ground).
 
 ## Elastoplastic bending (ours)
 
@@ -129,6 +151,7 @@ schedule keeps playing and holds its last pose. Reset reloads the scene (plastic
 | can (plastic) | 5.4K | 30 | 1.27 |
 | jelly (cloth + 2 soft balls) | 5.8K | 15 | 1.4 |
 | trampoline (cloth + 2 soft balls) | 5.8K | 15 | 1.4 |
+| rigid-trampoline (cloth + soft ball + 2 MuJoCo bodies) | 4.5K | 15 | 1.1 |
 | squishy-ball (tets) | 76.3K | 15 | 0.51 |
 | breakdancing (+soft body) | 14.0K | 15 | 0.65 |
 | kick (+soft body) | 30.5K | 40 | 0.17 |

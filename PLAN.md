@@ -4,7 +4,7 @@ Intent: a physically plausible, real-time (small scenes, 3080) simulator built o
 shows but the released code doesn't. In scope: crumpling/plasticity, soft bodies, rigid bodies interacting with
 deformables. Out of scope for now: glass shatter. Tearing: low priority.
 
-Base decided: the standalone NeDO code, vendored at the repo root. Rigid bodies via MuJoCo (mujoco-warp) coupled
+Base decided: the standalone NeDO code, vendored at the repo root. Rigid bodies via MuJoCo (CPU, `mujoco-core`) coupled
 through contact. Newton PR not used.
 
 ## TODO
@@ -16,8 +16,10 @@ through contact. Newton PR not used.
 - [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
   Open: fuse the per-group network launches if many small bodies get slow; a proper tet mesher for round bodies;
   try groups on upstream's multi-body scenes (teapots, two-layers).
-- [ ] Rigid coupling: two-way contact between NeDO deformables and MuJoCo bodies. Today colliders are
-  kinematic meshes with no force feedback.
+- [x] Rigid coupling: MuJoCo bodies as colliders, contact wrench fed back, predictor–corrector per step;
+  scene `rigid-trampoline`.
+  Open: per-step host round trip is the cost (find where the time goes, batch if possible); articulated/actuated
+  MuJoCo models (a robot handling cloth); drag rigid bodies in the viewer; stiff stacks; edge/corner contact.
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; resolution-independent bending stiffness and
   yield (curvature-based); in-plane plasticity if springback of formed shapes is too strong.
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.

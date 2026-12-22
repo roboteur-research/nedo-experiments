@@ -6,6 +6,7 @@ from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
     EnergyTrajectory,
+    body_wrench_kernel,
     build_primitive_boxes,
     cloth_ee_gradient,
     cloth_vt_gradient,
@@ -160,6 +161,22 @@ class Energy:
             with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
                 self.launcher.launch(plastic_update, len(self.bending_state),
                                      inputs=[(positions, wp.vec3), self.static[4], self.bending_state_wp])
+
+    @torch.no_grad()
+    def body_wrench(self, positions, velocity, planes, body_stiffness=None):
+        """Contact + friction reaction on each collider component for the step that ended at `positions` with
+        `velocity`, given the body-contact `planes` that step used. Returns (components, 2, 3): force [N] and
+        torque about the world origin [N m]."""
+        config, material = self.model.config, self.model.material
+        wrench = positions.new_zeros((planes.collision_points.shape[1], 2, 3))
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(body_wrench_kernel, len(positions), inputs=[
+                (positions, wp.vec3), (velocity, wp.vec3), config.dt,
+                (planes.collision_points, wp.vec3), (planes.collision_displacement, wp.vec3),
+                (planes.collision_normals, wp.vec3), config.body_contact_radius,
+                config.body_contact_stiffness if body_stiffness is None else body_stiffness,
+                material.friction, config.friction_eps * config.dt, (wrench, wp.vec3)])
+        return wrench
 
     def _body_arrays(self, contact):
         if contact is None:

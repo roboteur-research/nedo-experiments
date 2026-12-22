@@ -380,9 +380,13 @@ def _jelly_scene(scene: dict, device) -> Scene:
     pin_mask[:len(pinned)] = _to_tensor(pinned, device, torch.bool)
     pin_targets = rest[pin_mask].clone()
 
-    ground = trimesh.creation.box(extents=[scene["ground_side"], scene["ground_thickness"], scene["ground_side"]])
-    ground.apply_translation([0, -scene["ground_thickness"] / 2, 0])
-    ground_vertices = _to_tensor(ground.vertices, device)
+    ground_faces = ground_at = None
+    if scene.get("ground", True):  # false when a `rigid.mjcf` plane is the ground
+        ground = trimesh.creation.box(extents=[scene["ground_side"], scene["ground_thickness"], scene["ground_side"]])
+        ground.apply_translation([0, -scene["ground_thickness"] / 2, 0])
+        ground_vertices = _to_tensor(ground.vertices, device)
+        ground_faces = _to_tensor(ground.faces, device, torch.long)
+        ground_at = lambda _t: ground_vertices
 
     return Scene.procedural(
         rest=rest,
@@ -390,9 +394,9 @@ def _jelly_scene(scene: dict, device) -> Scene:
         positions=rest.clone(),
         velocity=torch.zeros_like(rest),
         components=np.concatenate(components),
-        body_faces=_to_tensor(ground.faces, device, torch.long),
+        body_faces=ground_faces,
         times=np.array([0.0, scene["duration"]]),
-        body_at=lambda _t: ground_vertices,
+        body_at=ground_at,
         device=device,
         pin_mask=pin_mask if pinned.any() else None,
         pins_at=lambda _t: pin_targets,

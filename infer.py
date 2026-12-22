@@ -16,6 +16,7 @@ from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_co
 from nedo.energy import StitchEnergy
 from nedo.model import ModelBuilder, TetModelBuilder
 from nedo.nn.network import LearnedOptimizer
+from nedo.rigid import RigidWorld
 from nedo.scene import Scene
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
@@ -198,6 +199,15 @@ class Simulation:
         network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
         network.load_state_dict(weights["network"])
 
+        # MuJoCo rigid bodies (`rigid.mjcf` in the scene YAML) join the scene's colliders; `advance` couples them.
+        self.rigid = None
+        if "rigid" in plan:
+            self.rigid = rigid = RigidWorld(plan["rigid"]["mjcf"], config.physics.dt, config.physics.gravity, device)
+            schedule = replace(scene)  # keeps the scene's own colliders
+            rigid_offset = len(schedule.body_at(0.0))
+            scene.body_faces = torch.cat((scene.body_faces, rigid.faces + rigid_offset))
+            scene.body_fn = lambda t: torch.cat((schedule.body_at(t), rigid.vertices()))
+
         self.orig_faces = scene.faces
         self.orig_components = scene.components
         perm, self.inv_perm = reorder_scene(scene)
@@ -246,6 +256,10 @@ class Simulation:
             prescribe_pins=scene.prescribe_before_step,
         )
         solver.energy = with_scene_constraints(solver.energy, scene, plan)
+        if self.rigid is not None:
+            if "deformable_body" in plan or "body_motion" in plan:
+                raise ValueError("rigid coupling needs the plain solver, not a co-simulated body")
+            self.rigid.bind(solver.body_query.components, rigid_offset)
 
         self.has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
         has_attachments = self.has_attachments
@@ -293,6 +307,16 @@ class Simulation:
     @torch.no_grad()
     def advance(self, steps: int, *, measure: bool = False) -> dict:
         """Step `steps` time steps along the scene's collider/pin schedule; energy terms of the last if `measure`."""
+        if self.rigid is None:
+            return self._advance(steps, measure)
+        for index in range(1, steps + 1):  # rigid coupling: predict poses, deformable step, correct with its wrench
+            self.rigid.predict()
+            terms = self._advance(1, measure and index == steps)
+            self.rigid.correct(self.solver.body_wrench(self.state))
+            self.body = self._scheduled_body = self.scene.body_at(self.state.frame * self.dt)
+        return terms
+
+    def _advance(self, steps: int, measure: bool) -> dict:
         scene, solver, joint_body, state = self.scene, self.solver, self.joint_body, self.state
         controls = []
         for frame in range(state.frame + 1, state.frame + steps + 1):

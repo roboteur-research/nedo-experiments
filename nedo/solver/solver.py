@@ -61,6 +61,7 @@ class Solver:
         self.config = config or SolverConfig()
         self._fused_cache = None
         self.iteration_graph = None
+        self.last_body_contact = None  # body-contact planes of the last finished step, for `body_wrench`
         self._launcher = KernelLauncher()
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
@@ -301,6 +302,7 @@ class Solver:
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
         if velocity is None:
             velocity = (state.candidate - state.positions) / self.model.config.dt
+        self.last_body_contact = state.body_contact
         self.base_energy.plastic_flow(state.candidate)
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
@@ -399,7 +401,14 @@ class Solver:
         state.iteration = 0
         state.frame += steps
         graph.mark_resident(state)
+        self.last_body_contact = graph.body
         return terms
+
+    @torch.no_grad()
+    def body_wrench(self, state: State, *, body_stiffness=None):
+        """Reaction of the last step's body contact on each collider component (see `Energy.body_wrench`)."""
+        return self.base_energy.body_wrench(
+            state.positions, state.velocity, self.last_body_contact, body_stiffness=body_stiffness)
 
     @torch.no_grad()
     def step_many(self, state: State, controls, *, body_stiffness=None, cloth_stiffness=None,

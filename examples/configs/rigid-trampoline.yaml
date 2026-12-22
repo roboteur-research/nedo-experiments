@@ -1,0 +1,50 @@
+base_config: ../../config.yaml
+# MuJoCo rigid bodies (a box and a capsule) and a soft ball dropped onto a border-pinned sheet.
+# The MJCF is used y-up, with the solver's dt and gravity; its plane is the ground for everything.
+material:
+  density: 0.2
+  tri_ke: 100.0
+  tri_ka: 200.0
+  edge_ke: 0.001
+  friction: 0.6
+tet_material:
+  density: 1000.0
+  young_modulus: 50000.0
+  poisson_ratio: 0.4
+physics:
+  body_contact_radius: 0.002
+  cloth_contact_radius: 0.002
+solver:
+  iterations: 15
+  query_radius: 0.005
+save_stride: 5
+check_stride: 60
+rigid:
+  mjcf: |
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="1.5 1.5 0.1" zaxis="0 1 0"/>
+        <body name="box" pos="-0.07 0.42 0.02" euler="20 0 35">
+          <freejoint/>
+          <geom type="box" size="0.04 0.04 0.04" density="600"/>
+        </body>
+        <body name="capsule" pos="0.08 0.62 -0.03" euler="0 70 0">
+          <freejoint/>
+          <geom type="capsule" size="0.025 0.05" density="600"/>
+        </body>
+      </worldbody>
+    </mujoco>
+scene:
+  type: jelly
+  side: 0.4
+  resolution: 61
+  sheet_height: 0.25
+  pin: border
+  ground: false
+  balls:
+    - {radius: 0.045, cells: 8, centre: [0.05, 0.85, 0.05]}
+  duration: 4.0
+render:
+  center: [0, 0.2, 0]
+  parallel_scale: 0.36
+  direction: [2.0, 1.4, 3.0]

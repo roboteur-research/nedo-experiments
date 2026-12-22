@@ -16,3 +16,4 @@ dependencies:
       - pyvista==0.49.3
       - imageio-ffmpeg==0.8.2
       - viser==1.1.1
+      - mujoco-core==4.2.0  # physics bindings only (`import mujoco`); the `mujoco` meta-package adds the viewer

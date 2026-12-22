@@ -169,6 +169,27 @@ def _body_contact_terms(
     return energy, work, contact_gradient, slip_gradient
 
 
+@wp.kernel
+def body_wrench_kernel(
+    x: wp.array[wp.vec3], velocity: wp.array[wp.vec3], dt: float,
+    points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
+    body_radius: float, body_stiffness: float, friction: float, epsilon: float,
+    wrench: wp.array2d[wp.vec3],
+):
+    """Reaction of vertex i's body contact on each collider component: wrench[shape] = (force, torque about origin).
+    The same terms as `_body_contact_terms`: the reaction on the body is the gradient with respect to the vertex."""
+    i = wp.tid()
+    for shape in range(points.shape[1]):
+        normal = normals[i, shape]
+        _, load = contact_potential(wp.dot(x[i] - points[i, shape], normal), body_radius, body_stiffness)
+        if load > 0.0:
+            relative = velocity[i] * dt - body_displacement[i, shape]
+            _, slip = friction_work(relative, normal, friction * load, epsilon)
+            force = slip - load * normal
+            wp.atomic_add(wrench, shape, 0, force)
+            wp.atomic_add(wrench, shape, 1, wp.cross(x[i], force))
+
+
 @wp.func
 def vertex_energy(
     i: int,
