@@ -231,8 +231,13 @@ relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
   accuracy). Membrane damping settles trampoline-like scenes faster but costs convergence: a sheet sliding at 40°
   reaches 91 % of the right acceleration at 15 iterations without it, 73 % with 0.003 s. Above ~0.01 s it adds
   solver noise instead.
-- The same term for tets (gradient checked against autograd) blew up the mixed trampoline scene at every value
-  tried (0.0003–0.01 s) while tet-only `squishy-ball` was fine. Removed; cause not found.
+- Tets: `tet_material.damping` [s], the same term with the linear Lamé parameters, and the force stops growing
+  above a strain change of 0.3 per step. The cap is needed: the solver's early iterates move vertices ~1 mm
+  whatever the element size, which stretches the 48 µm sliver tets of `_soft_ball` by |ΔF| ~ 36, where the
+  uncapped term's gradient is 200× the elastic one (that was the blow-up of the first attempt; not groups,
+  not the sheet). Default 0: under Euler it only costs bounce energy (kept 0.28 → 0.16 at 0.003). Under BDF2
+  use 0.003 (resting ball 280 → 11 mm/s, bounce kept 0.71 → 0.44). At 15 iterations 0.01 makes a resting ball
+  roll away (6 of 8 runs; fine at 30, and a sliver-free cube rests at 0.0): the slivers set the limit.
 
 Measured, last second of the run, v_rms, new vs stick and damping off:
 sheet draped over the sphere 0.014 mm/s by 4 s vs 1.7–9 at 8 s; the 5-layer drape 0.3–1 at 8 s vs 4.6 (it
@@ -242,8 +247,8 @@ No cost in speed (13 scenes, 0.95–1.08× of before, inside the noise), no scen
 
 What still does not rest, and why:
 - Soft balls on the trampoline: 36 mm/s at 10 s (before: 10–29, it varies). They roll, and rolling without slip
-  dissipates nothing; what stopped them before was friction creep. Needs damping in the tets (see above);
-  `material.damping=0.003` (the sheet's membrane) gets it to 5 mm/s.
+  dissipates nothing; what stopped them before was friction creep. Damping in the tets does not settle them
+  (7–21 mm/s at 0.003); `material.damping=0.003` (the sheet's membrane) does: 5 mm/s.
 - `crumple` had zero collider friction, so the released ball coasted (33 mm/s). Now 0.3: rests at 0.3 mm/s, stays
   compact, and keeps more shape (mean |dihedral| 0.25 vs 0.15–0.21).
 - `jelly`: the second ball rolls off the ground slab (~3.3 s).

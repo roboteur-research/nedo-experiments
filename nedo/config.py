@@ -49,6 +49,9 @@ class TetMaterial:
     friction: float = 0.6
     cloth_friction: float | None = None
     lame_shift: bool = True
+    # Kelvin-Voigt relaxation time [s]: viscous stress = linear stiffness (mu, lam) * time * Green-strain rate,
+    # capped at a strain change of 0.3 per step (`nedo/energy/tet.py`); gradient path only. 0 = undamped.
+    damping: float = 0.0
 
     @property
     def lame(self) -> tuple[float, float]:

@@ -6,6 +6,12 @@ from ..warp_utils import KernelLauncher, from_torch, warp_stream
 
 wp.set_module_options({"enable_backward": False})
 
+# Green-strain change per step (pure shear) above which the damping's dissipation potential grows like |dE|
+# instead of |dE|^2. Far above physical rates (0.3 per step = 90/s at dt 1/300); it bounds the damping stress in
+# the solver's transient iterates, which move vertices ~1 mm whatever the element size and so stretch the 50 um
+# sliver tets of our procedural balls by |dF| ~ 40, where the uncapped potential (~|dF|^4) explodes.
+DAMPING_STRAIN_CAP = wp.constant(0.3)
+
 
 @wp.func
 def _tet_kinematics(x: wp.array[wp.vec3], tets: wp.array2d[wp.int32], dm: wp.mat33, t: int):
@@ -43,6 +49,9 @@ def _tet_gradient(
     volume: wp.array[float],
     mu: float,
     lam: float,
+    start: wp.array[wp.vec3],
+    shear_damping: float,
+    bulk_damping: float,
     gradient: wp.array[wp.vec3],
 ):
     t = wp.tid()
@@ -50,6 +59,21 @@ def _tet_gradient(
     i, j, k, l, f0, f1, f2, c0, c1, c2 = _tet_kinematics(x, tets, dm, t)
     pressure = lam * (wp.dot(f0, c0) - 1.0 - mu / lam)
     stress = wp.matrix_from_cols(mu * f0 + pressure * c0, mu * f1 + pressure * c1, mu * f2 + pressure * c2)
+    if shear_damping > 0.0:
+        # Kelvin-Voigt (see TetEnergy): F S, S = dphi/dE of the dissipation potential in the Green-strain change dE
+        # since the start of the step: S = shear_damping dev(dE) + bulk_damping tr(dE) I up to q = dE:S = q0, scaled
+        # by sqrt(q0 / q) above (phi = q/2, then sqrt(q0 q) - q0/2).
+        f = wp.matrix_from_cols(f0, f1, f2)
+        p = wp.matrix_from_cols(start[j] - start[i], start[k] - start[i], start[l] - start[i]) * dm
+        change = 0.5 * (wp.transpose(f) * f - wp.transpose(p) * p)
+        trace = wp.trace(change)
+        identity = wp.identity(n=3, dtype=float)
+        s = shear_damping * (change - (trace / 3.0) * identity) + (bulk_damping * trace) * identity
+        q = wp.ddot(change, s)
+        q0 = shear_damping * DAMPING_STRAIN_CAP * DAMPING_STRAIN_CAP
+        if q > q0:
+            s = s * wp.sqrt(q0 / q)
+        stress = stress + f * s
     h = volume[t] * stress * wp.transpose(dm)
     gj = wp.vec3(h[0, 0], h[1, 0], h[2, 0])
     gk = wp.vec3(h[0, 1], h[1, 1], h[2, 1])
@@ -68,7 +92,14 @@ class TetEnergy:
         model = base.model
         self.base = base
         self.model = model
-        self.mu, self.lam = model.tet_material.lame
+        material = model.tet_material
+        self.mu, self.lam = material.lame
+        # Kelvin-Voigt damping, gradient path only: per tet volume * phi(dE), dE the Green-strain change since the
+        # start of the step, phi = time/dt (mu |dE|^2 + lam/2 tr(dE)^2) with the linear Lame parameters (lame_shift
+        # adds mu to lam for the Neo-Hookean term) below DAMPING_STRAIN_CAP. Rigid motion is not damped.
+        bulk = (self.lam - self.mu if material.lame_shift else self.lam) + 2.0 * self.mu / 3.0
+        self.shear_damping = 2.0 * self.mu * material.damping / model.config.dt
+        self.bulk_damping = bulk * material.damping / model.config.dt
         self.launcher = KernelLauncher()
         self._tets_i32 = model.tets.to(torch.int32).contiguous()
         self._dm_inv = model.tet_dm_inverse.contiguous()
@@ -98,15 +129,17 @@ class TetEnergy:
         return value + elastic, terms
 
     @torch.no_grad()
-    def gradient(self, candidate, *args, **kwargs):
-        gradient = self.base.gradient(candidate, *args, **kwargs)
+    def gradient(self, candidate, inertial, current, *args, **kwargs):
+        """`current`: positions at the start of the step (the damping's reference)."""
+        gradient = self.base.gradient(candidate, inertial, current, *args, **kwargs)
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(
                 _tet_gradient,
                 len(self._tets_i32),
                 inputs=[
                     (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, self._volume_wp,
-                    self.mu, self.lam, (gradient, wp.vec3),
+                    self.mu, self.lam, (current, wp.vec3), self.shear_damping, self.bulk_damping,
+                    (gradient, wp.vec3),
                 ],
             )
         return gradient
