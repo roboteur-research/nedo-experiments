@@ -67,6 +67,10 @@ class PhysicsConfig:
 @dataclass(frozen=True)
 class SolverConfig:
     iterations: int = 30
+    # > 0: a step stops iterating once the network's update is below this [m] everywhere, unless some part of the
+    # mesh saw its gradient jump since the previous step (IterationGraph `_accept`). 0 = always all iterations.
+    # Captured-graph path of the plain solver only.
+    tolerance: float = 0.0
     cuda_graph: bool = True
     reuse_contacts: bool = False
     dat: bool = False

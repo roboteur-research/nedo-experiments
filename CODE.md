@@ -65,11 +65,12 @@ Cloth–tet contact is then ordinary self-contact (DAT + penalty), two-way by co
 
 - `Energy.cloth_faces` (count of faces with area > 0) replaces upstream's "tets ⇒ no cloth elasticity".
 - Optimizer groups (`Model.groups`, `Scene.groups`): per-vertex body id, contiguous runs, no edges across.
-  `GroupedOptimizer` (`nedo/nn/fused.py`) runs one `FusedOptimizer` per group on views of the same tensors, so each
-  body has its own gradient normalisation and step scale (`history.log_scale` is `(1, groups, 3)`). Needed: with
-  upstream's single normalisation a ball hitting the ground wrecks the solve of a sheet that does not even touch it
-  (14 cm error at 100 iterations; with groups it matches the sheet-only solve to < 0.5 mm).
-  Cost: 4 extra kernel launches per group per iteration (jelly, 3 groups: 1.4× vs 1.9× real time ungrouped).
+  `FusedOptimizer` (`nedo/nn/fused.py`) gives each group its own gradient normalisation, pool and step scale
+  (`history.log_scale` is `(1, groups, 3)`), in the same four kernel launches: every kernel program works on a
+  tile of one group, read from a tile table (`_tiles`). With one group the table is skipped at compile time and
+  the output is bitwise upstream's; with several it equals separate per-group networks up to summation order.
+  Needed: with upstream's single normalisation a ball hitting the ground wrecks the solve of a sheet that does not
+  even touch it (14 cm error at 100 iterations; with groups it matches the sheet-only solve to < 0.5 mm).
 - Vertex order: `reorder_scene` sorts by (group, Morton). Pinned scenes are not reordered, so their generator must
   emit groups contiguously.
 - Scene YAML: `material` = cloth, `tet_material` = tets (a tet-only scene keeps upstream's `material` = tets).
@@ -212,13 +213,13 @@ What still does not rest, and why:
 | franka | 6.4K | 5 | 4.5 |
 | rumba (stitch) | 15.7K | 5 | 2.8 |
 | two-layers | 23.1K | 5 | 2.1 |
-| sphere 5 layers | 13.0K | 15 | 1.28 |
+| sphere 5 layers | 13.0K | 15 | 1.44 |
 | crumple (plastic) | 3.7K | 15 | 2.2 |
 | cup (plastic) | 1.7K | 25 | 1.4 |
 | can (plastic) | 5.4K | 30 | 1.27 |
-| jelly (cloth + 2 soft balls) | 5.8K | 15 | 1.4 |
-| trampoline (cloth + 2 soft balls) | 5.8K | 15 | 1.4 |
-| rigid-trampoline (cloth + soft ball + 2 MuJoCo bodies) | 4.5K | 15 | 1.1 |
+| jelly (cloth + 2 soft balls) | 5.8K | 15 | 2.2 |
+| trampoline (cloth + 2 soft balls) | 5.8K | 15 | 2.1 |
+| rigid-trampoline (cloth + soft ball + 2 MuJoCo bodies) | 4.5K | 15 | 1.2 |
 | squishy-ball (tets) | 76.3K | 15 | 0.51 |
 | breakdancing (+soft body) | 14.0K | 15 | 0.65 |
 | kick (+soft body) | 30.5K | 40 | 0.17 |
@@ -226,19 +227,38 @@ What still does not rest, and why:
 Cost is ~linear in iterations; crumple is stable from 10 (2.9×) to 30 (1.25×) iterations. Peak VRAM ≤ 5 GB.
 
 Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step):
-- Small scenes are bound by a fixed ~85 µs per iteration (kernel launch latency inside the graph, more with
-  optimizer groups or many contacts: trampoline 168, 5-layer sphere 186), not by GPU throughput. Above ~15K
-  vertices it is ~10 ns per vertex per iteration (that sweep is inflated: the 6 mm contact query radius stays
-  fixed, so candidate pairs explode with resolution).
+- Small scenes are bound by a fixed ~70–85 µs per iteration, not by GPU throughput. It is not launch latency:
+  an empty kernel in the graph costs 1 µs, and an iteration has 17 (gradient 5, network 4, DAT 7, accept 1), so
+  merging kernels has ≤ 3 % to give. It is each kernel's own serial depth. Above ~15K vertices it is ~10 ns per
+  vertex per iteration (that sweep is inflated: the 6 mm contact query radius stays fixed, so candidate pairs
+  explode with resolution).
 - Per iteration, each stage captured alone in a graph [µs]: gradient / network / DAT / rest.
   crumple 20 / 29 / 15 / 8; sphere 64 / 36 / 65 / 0; franka 35 / 30 / 20 / 7; two-layers 42 / 55 / 27 / 7;
-  trampoline 26 / 87 / 13 / 10 (three optimizer groups = three network launches); squishy-ball 98 / 167 / 38 / 94.
-  So the network is 20–40 % (64 % with groups) and barely depends on size below ~13K vertices (27 → 36 µs from
-  1K to 13K): nothing dominates. Per-step work outside the iterations (contact detection, collider query,
-  finish) is 0.1–0.3 ms, but 1 ms in two-layers: 60 % of its 5-iteration step.
+  trampoline 26 / 33 / 13 / 10 (87 for the network before its groups shared launches); squishy-ball 98 / 167 /
+  38 / 94. The network is 20–40 % and barely depends on size below ~13K vertices (27 → 36 µs from 1K to 13K);
+  its tile size and warp count are already at the optimum (swept 16–128 rows, 1–8 warps).
+- Outside the iterations the cost is contact re-detection (a "refresh": 66 µs crumple, 200–250 µs sphere and
+  two-layers), triggered when the cloth moves further than the query radius allows: ~4 per step while crumple
+  squeezes, ~3.5 per step in two-layers (0.7 ms of its 1.67 ms step); plus the collider query (10–180 µs).
+  `solver.query_radius` trades this against candidate pairs; the scene configs sit at their optimum (swept 4–30
+  mm), `sphere` did not (2 cm default → 6 mm: 1.2–1.4× faster).
 - Host traffic is small: positions to the host 0.01–0.1 ms; a separate `advance` call per step +0.1–0.3 ms.
 - Rigid coupling: +0.8 ms per step (3.1 vs 2.3): predict, wrench, correct and `body_at` are 0.2 ms together, the
   rest is stepping one step per call instead of a batch.
+
+Convergence within a step (max |x_k − x_60| over vertices): at rest the prediction is already right and the
+iterations move nothing (0.4 µm before, 0.4 µm after 15). In motion every iteration counts and 15 are far from
+enough: crumple while squeezed 428 µm at k=0, 215 at k=15, 104 at k=30; sphere drape landing 550 / 132 / 75;
+franka 385 / 248 / 144. After a rest the step scale has decayed to e^-16 and needs ~8 iterations of the first
+disturbed step to climb back (it grows at most e per iteration).
+
+Early exit (`solver.tolerance`, metres, default 0 = off; graph path of the plain solver): a step stops once the
+network's largest update is below the tolerance, unless some part of the mesh saw its gradient jump since recent
+steps (so a new load gets a full step). At 2e-7 a resting drape runs ~5 iterations instead of 15 (step 2×
+faster) and rests at 0.03 instead of 0.01 mm/s; free fall also exits early; moving scenes run all iterations.
+Not a default: 5e-7 already under-solves (the drape never settles, 0.7 mm/s). A kicked resting sheet responds
+no worse than without it (closer to the 60-iteration answer, in fact, as its step scale decays less).
+`IterationGraph.last_status[SPENT]` counts the iterations run.
 
 Shape retention after release, mean |dihedral| (rad), plastic vs elastic: crumple 0.25 vs 0.00 (0.15–0.21 before
 the collider got friction; rollouts are not bitwise deterministic and crumpling is chaotic, so it varies run to

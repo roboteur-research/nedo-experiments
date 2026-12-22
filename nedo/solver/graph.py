@@ -17,6 +17,7 @@ import warp as wp
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
 from ..energy.kernels import plastic_flow, stick_update
+from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 from ..warp_utils import from_torch, stream_from_torch
 
@@ -28,7 +29,9 @@ _UPDATED = wp.constant(3)
 _VT_COUNT = wp.constant(4)
 _EE_COUNT = wp.constant(5)
 _OVERFLOW = wp.constant(6)
-_STATUS_SIZE = 7
+_CALM = wp.constant(7)  # this step may stop early (see `_accept`)
+SPENT = wp.constant(8)  # iterations run since the graph was built
+_STATUS_SIZE = 9
 
 
 @wp.kernel(enable_backward=False)
@@ -89,7 +92,15 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
             scale: wp.array[wp.vec3], positions: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3],
             last_update: wp.array[wp.vec3], log_scale: wp.array[wp.vec3],
             status: wp.array[int], condition: wp.array[int], refresh: wp.array[int],
-            max_log_scale: float):
+            max_log_scale: float,
+            tolerance: float, update_peak: wp.array[float], stat: wp.array[float], parts: int, parts_padded: int,
+            calm_reference: wp.array[float], gradient_floor: float):
+    """Accept an iteration's proposal and decide whether to go on.
+
+    With `tolerance` > 0 [m] the step ends once the network's update is below it everywhere (`update_peak`), if the
+    step is calm: at its first iteration, no part of the mesh had a gradient more than twice (RMS) the largest it
+    had at the first iteration of recent steps (`stat`, `calm_reference`; see FusedOptimizer). That keeps a
+    network whose step scale has shrunk at rest from sleeping through a new load: that step runs in full."""
     i = wp.tid()
     last_update[i] = proposed[i] - previous[i]
     last_gradient[i] = gradient[i]
@@ -103,7 +114,24 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
         )
     if i == 0:
         status[ITER_INDEX] += 1
+        status[SPENT] += 1
         status[_REFRESH] = refresh[0]
+        if tolerance > 0.0:
+            if status[ITER_INDEX] == 1:
+                calm = int(1)
+                for part in range(parts):
+                    square = stat[parts_padded + part] * stat[part] * stat[part]
+                    if square > 4.0 * calm_reference[part] + gradient_floor:
+                        calm = 0
+                    # the recent maximum: a step that stopped early leaves the next one more to do than a full one
+                    calm_reference[part] = wp.max(square, 0.9 * calm_reference[part])
+                status[_CALM] = calm
+            if status[_CALM] != 0 and refresh[0] == 0:
+                peak = float(0.0)
+                for chunk in range(update_peak.shape[0]):
+                    peak = wp.max(peak, update_peak[chunk])
+                if peak < tolerance:
+                    status[ITER_INDEX] = status[_LIMIT]
         condition[0] = wp.int32(status[ITER_INDEX] < status[_LIMIT] and status[_REFRESH] == 0)
 
 
@@ -231,6 +259,22 @@ class IterationGraph:
         self.safe = torch.ones_like(self.condition)
         self.prepare_pending = torch.zeros_like(self.condition)
         self.finish_flag = torch.zeros_like(self.condition)
+
+        # Early exit (`_accept`): tolerance, then what the fused network leaves behind, then this graph's memory.
+        tolerance = float(solver.config.tolerance)
+        if tolerance > 0.0:
+            if not isinstance(self.network, FusedOptimizer):
+                raise NotImplementedError("solver.tolerance needs the fused network (width 96, depth 1)")
+            net = self.network
+            # a force that inertia alone would turn into a `tolerance` displacement of the lightest vertex
+            mass = solver.model.vertex_mass
+            floor = (tolerance * float(mass[mass > 0].min()) / solver.model.config.dt ** 2) ** 2
+            self.calm_reference = torch.zeros(len(net.parts), device=device)
+            self.early_exit = [tolerance, wp.from_torch(net.update_peak), wp.from_torch(net.stat), len(net.parts),
+                               int(net.parts_padded), wp.from_torch(self.calm_reference), floor]
+        else:
+            empty = wp.from_torch(torch.zeros(1, device=device))
+            self.early_exit = [0.0, empty, empty, 0, 0, empty, 0.0]
 
         self.status_wp = wp.from_torch(self.status)
         self.condition_wp = wp.from_torch(self.condition)
@@ -557,7 +601,8 @@ class IterationGraph:
         wp.launch(
             _accept,
             len(current),
-            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
+            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale),
+                    *self.early_exit],
         )
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)

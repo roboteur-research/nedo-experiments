@@ -15,7 +15,7 @@ through contact. Newton PR not used.
   config dropdown and parameter editing with in-process rebuild.
   Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
 - [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
-  Open: fuse the per-group network launches if many small bodies get slow; a proper tet mesher for round bodies;
+  Open: a proper tet mesher for round bodies;
   try groups on upstream's multi-body scenes (teapots, two-layers).
 - [x] Rigid coupling: MuJoCo bodies as colliders, contact wrench fed back, predictor–corrector per step;
   scene `rigid-trampoline`.
@@ -30,6 +30,13 @@ through contact. Newton PR not used.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; resolution-independent bending stiffness and
   yield (curvature-based); in-plane plasticity if springback of formed shapes is too strong.
+- [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
+  `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest).
+  Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius.
+  Open: contact re-detection is the largest cost outside the iterations (3–4 per step in fast scenes);
+  the first step after a rest is under-solved (step scale has to climb back).
+- [ ] A network that converges in fewer iterations: 15 leave 25–60 % of a moving step's correction undone
+  (CODE.md). Fine-tune on budgets 5–15 with the remaining budget as an input, our energies in the loop.
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.

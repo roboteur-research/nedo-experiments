@@ -7,6 +7,7 @@ material:
   cloth_friction: 0.6
 solver:
   iterations: 15
+  query_radius: 0.006
 save_stride: 10
 check_stride: 60
 scene:
