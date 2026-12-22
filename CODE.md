@@ -127,7 +127,19 @@ Paper eq. 16, per hinge: `Φ = min_dp k/2 (θ − p − dp)² + kH/2 (α + |dp|)
 One loop thread: `Simulation.advance(substeps)` → copy positions to host → push vertices to viser meshes → sleep to
 the frame period. `substeps = round(1 / (fps · dt))` (5 at 60 fps, dt 1/300), adjustable in the GUI. Status shows
 pace (simulated / wall, ≤ 1 by construction) and headroom (simulated / time spent stepping). The scene's collider
-schedule keeps playing and holds its last pose. Reset reloads the scene (plastic state included).
+schedule keeps playing and holds its last pose.
+
+- Scene switching without restarting the process: a dropdown of every config in the start config's directory, and
+  a "Parameters" folder with one field per entry of the sections `--set` reaches (`scene`, `material`,
+  `tet_material`, `physics`, `solver`, `rigid.mjcf`), showing effective values. Booleans are checkboxes, the rest
+  text fields holding YAML. "Restart" rebuilds the scene with the edited fields as overrides (all parameters need a
+  rebuild — most are baked into the captured graph); "Default parameters" undoes the edits.
+  GUI callbacks only post a request; the loop thread builds. The new scene is built and stepped once before the
+  old one is dropped, so a bad value shows as an error in the panel and the running scene continues.
+  Rebuild takes 0.1–3 s (longer the first time a mesh size is seen: Triton compiles); GPU memory returns to
+  baseline after 30 rebuilds.
+- Values go through `infer.parse_value`: YAML, plus `1e-5`-style numbers that PyYAML would read as strings
+  (this also fixed `--set solver.edge_eps=1e-5` on the command line).
 
 - Mouse pull: left-drag on the deformable. `nedo/energy/grab.py` `GrabEnergy` wraps the solver energy with 12
   spring slots (nearest vertices to the click); stiffness = slider × mean vertex mass / dt². The captured step graph

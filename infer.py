@@ -77,12 +77,24 @@ def hold_final_pose(scene: Scene, seconds: float):
     scene.times = np.append(scene.times, scene.times[-1] + seconds)
 
 
+def parse_value(text: str):
+    """A parameter value typed by a person: YAML, except that numbers like 1e-5, which PyYAML reads as strings
+    (it wants 1.0e-5), are numbers."""
+    value = yaml.safe_load(text)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return value
+    return value
+
+
 def load_plan_and_scene(path: Path, device: torch.device, overrides=()):
     plan = yaml.safe_load(path.read_text()) or {}
-    for item in overrides:  # "section.key=value", value parsed as YAML
+    for item in overrides:  # "section.key=value"
         keys, value = item.split("=", 1)
         section, key = keys.split(".")
-        plan.setdefault(section, {})[key] = yaml.safe_load(value)
+        plan.setdefault(section, {})[key] = parse_value(value)
     config = load_config(path.parent / plan["base_config"])
     config = replace(
         config,

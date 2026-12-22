@@ -11,7 +11,8 @@ through contact. Newton PR not used.
 
 - [x] Explore and benchmark both codebases (CODE.md).
 - [x] Elastoplastic bending + rest-shape bending; scenes `cup`, `crumple`, `can`; unit tests.
-- [x] Interactive viewer (`view.py`, viser): real-time pacing, mouse pull, gizmo-driven probe collider.
+- [x] Interactive viewer (`view.py`, viser): real-time pacing, mouse pull, gizmo-driven probe collider,
+  config dropdown and parameter editing with in-process rebuild.
   Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
 - [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
   Open: fuse the per-group network launches if many small bodies get slow; a proper tet mesher for round bodies;
