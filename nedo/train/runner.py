@@ -168,10 +168,12 @@ def train(config, output, *, resume=None, steps=None):
         optim.set_lr(rate)
 
         selected = torch.randperm(len(pool.episodes), generator=generator)[:config.train.batch_size].tolist()
-        completed, losses, finite = batch.iterate_and_backward(
+        # `ahead`: the next frames of the episodes this step finishes, set up while the GPU runs the step.
+        completed, losses, finite, ahead = batch.iterate_and_backward(
             pool.episodes, selected,
             body_stiffness=config.physics.body_contact_stiffness * scale,
-            cloth_stiffness=config.physics.cloth_contact_stiffness * scale)
+            cloth_stiffness=config.physics.cloth_contact_stiffness * scale,
+            ahead=pool.prepare_ahead)
         accepted = {index for index, _ in completed}
         for index in selected:
             if index not in accepted:
@@ -182,7 +184,7 @@ def train(config, output, *, resume=None, steps=None):
             # Average after backward because NormalizeBackward cancels loss scaling.
             # Rejected samples contribute zero to this mean.
             optim.step(gradients, len(selected))
-            pool.accept_many(completed, step)
+            pool.accept_many(completed, step, ahead)
         elif not finite:
             for index, _ in completed:
                 pool.reset(index, step, "nonfinite")

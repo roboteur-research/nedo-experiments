@@ -603,10 +603,12 @@ class TrainingBatch:
         finite = not grads or bool(_grads_finite_tensor(grads))
         return completed, (losses.detach() if losses is not None else None), finite
 
-    def iterate_and_backward(self, episodes, selected, *, body_stiffness, cloth_stiffness):
-        """Fused forward + energy + optimistic backward with bucketed CUDA Graphs and single D2H sync."""
+    def iterate_and_backward(self, episodes, selected, *, body_stiffness, cloth_stiffness, ahead=None):
+        """Fused forward + energy + optimistic backward with bucketed CUDA Graphs and single D2H sync.
+        `ahead(completed)`, if given, is called with the results before that sync and returns a function that is
+        called after it when the results stand (no NaN fallback); its value is returned last (else None)."""
         if not selected:
-            return [], None, True
+            return [], None, True, None
 
         group = [episodes[i] for i in selected]
         sizes = [len(e.state.positions) for e in group]
@@ -617,8 +619,8 @@ class TrainingBatch:
 
         bucket = self._get_bucket(len(selected), n_verts, n_edges, device)
         if bucket is None:
-            return self._dynamic_iterate_and_backward(
-                episodes, selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
+            return *self._dynamic_iterate_and_backward(
+                episodes, selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness), None
 
         static_grads = self._ensure_static_grads()
         states, candidate, inertial, current, pins, targets = _pack_episode_inputs(group, sizes)
@@ -637,19 +639,22 @@ class TrainingBatch:
         bucket.backward(proposal_grad, n_verts, has_pins=pins is not None)
 
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & bucket.scales_valid
-        checks = torch.cat((episode_ok, bucket.grads_finite)).cpu().tolist()
-        if not all(checks[:-1]):
-            # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads.
-            valid_selected = [idx for idx, ok in zip(selected, checks[:-1]) if ok]
-            return self._dynamic_iterate_and_backward(
-                episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
-                static_grads=static_grads)
-
+        checks = torch.cat((episode_ok, bucket.grads_finite))
         updates_out = (proposal - candidate) if pins is not None else updates_slice.clone()
         completed = _finalize_results(
             selected, group, sizes, keys, proposal, bucket.raw_gradient[:n_verts].clone(),
             updates_out, log_scales_slice.clone(), after, proposal_grad)
-        return completed, after.detach(), bool(checks[-1])
+        # Host work on these results that does not depend on the checks, done while the GPU still runs the step.
+        finish_ahead = ahead(completed) if ahead is not None else None
+        checks = checks.cpu().tolist()
+        if not all(checks[:-1]):
+            # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads. The results change,
+            # so the work done ahead is dropped.
+            valid_selected = [idx for idx, ok in zip(selected, checks[:-1]) if ok]
+            return *self._dynamic_iterate_and_backward(
+                episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
+                static_grads=static_grads), None
+        return completed, after.detach(), bool(checks[-1]), None if finish_ahead is None else finish_ahead()
 
     def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         if not selected:
@@ -694,6 +699,10 @@ class TrainingBatch:
 
 @torch.no_grad()
 def prepare_batch(episodes):
+    """Start-of-frame setup of `episodes` (predicted positions, body and cloth contacts), batched per garment.
+    Queues the GPU work and returns a function that reads the cloth-contact counts (a host sync) and fills in the
+    states; the caller may do other host work in between."""
+    launched = []
     groups = {}
     for episode in episodes:
         groups.setdefault((episode.sequence.garment, episode.solver.has_pins), []).append(episode)
@@ -737,14 +746,19 @@ def prepare_batch(episodes):
         contacts = query_body_batch([e.solver.body_query for e in group], positions,
                                     torch.stack([e.control.body_next for e in group]),
                                     torch.stack([e.control.body_current for e in group]))
-        pairs = detected()
-        for row, episode in enumerate(group):
-            state = episode.state
-            state.body_contact = contacts[row]
-            state.inertial = inertial[row]
-            state.candidate = target[row]
-            state.collision_snapshot = ContactSnapshot(reference[row], pairs[row])
-            state.iteration = 0
-            if state.history is None:
-                state.history = solver.network.initial_history(state.positions[None])
-            cache_episode_trajectory(episode)
+        launched.append((group, inertial, target, reference, contacts, detected))
+
+    def finish():
+        for group, inertial, target, reference, contacts, detected in launched:
+            pairs = detected()
+            for row, episode in enumerate(group):
+                state = episode.state
+                state.body_contact = contacts[row]
+                state.inertial = inertial[row]
+                state.candidate = target[row]
+                state.collision_snapshot = ContactSnapshot(reference[row], pairs[row])
+                state.iteration = 0
+                if state.history is None:
+                    state.history = episode.solver.network.initial_history(state.positions[None])
+                cache_episode_trajectory(episode)
+    return finish

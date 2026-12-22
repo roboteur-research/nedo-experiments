@@ -112,7 +112,7 @@ class EpisodePool:
         self.prepare_pending()
 
     def prepare_pending(self):
-        prepare_batch(self._pending)
+        prepare_batch(self._pending)()
         self._pending.clear()
 
     def build_episode(self, sequence, material, cloth_contact, state=None, *, iterations=None, replacing=None):
@@ -197,37 +197,77 @@ class EpisodePool:
         self.episodes[index] = self.new_episode(step, old)
         self.resets += 1
 
-    @torch.no_grad()
-    def accept_many(self, completed, step):
-        ready = []
+    def _frame_end(self, ends):
+        """ends: (index, positions at the end of the episode's frame). Returns the indices, their edge-ratio check
+        failures (on the GPU, in that order) and their end-of-frame velocities by index."""
         groups = {}
+        for index, positions in ends:
+            groups.setdefault(self.episodes[index].sequence.garment, []).append((index, positions))
+        indices, checks, velocities = [], [], {}
+        for members in groups.values():
+            rows = [index for index, _ in members]
+            model = self.episodes[rows[0]].solver.model
+            positions = torch.stack([candidate for _, candidate in members])
+            previous = torch.stack([self.episodes[i].state.positions for i in rows])
+            ratios = model.edge_ratios(positions)
+            checks.append((ratios > self.config.train.max_edge_ratio).float().mean(-1)
+                          > self.config.train.max_bad_edge_fraction)
+            indices.extend(rows)
+            timesteps = device_tensor([self.episodes[i].solver.model.config.dt for i in rows], positions)[:, None, None]
+            velocities.update(zip(rows, (positions - previous) / timesteps))
+        return indices, torch.cat(checks) if checks else None, velocities
+
+    @torch.no_grad()
+    def prepare_ahead(self, completed):
+        """Called with a step's results before its host sync. For the episodes the step brings to the end of a frame
+        (not of their sequence), queues `accept_many`'s end-of-frame work and the next frame's `prepare_batch` from
+        the proposed positions, on stand-in episodes; the host does this while the GPU still runs the step.
+        Returns a function for after the sync; its value goes to `accept_many`, which installs a stand-in if its
+        episode's result was accepted and passed the edge check. Else it is dropped: besides the stand-in it only
+        wrote the episode's contact-query scratch (detector buffers, body BVH), which every query rewrites."""
+        results = {index: result for index, result in completed
+                   if self.episodes[index].state.iteration + 1 == self.episodes[index].solver.config.iterations}
+        if not results:
+            return lambda: ({}, {}, {})
+        indices, failed, velocities = self._frame_end([(i, r.positions.detach()) for i, r in results.items()])
+        standins = {}
+        for index, result in results.items():
+            episode = self.episodes[index]
+            state = episode.state
+            frame = state.frame + 1
+            if frame == episode.sequence.num_steps:
+                continue
+            # The state `Solver.accept` + `Solver.finish` will leave, as far as prepare_batch reads it.
+            following = State(result.positions.detach(), velocities[index], previous_velocity=state.velocity.detach(),
+                              history=result.history.detach(), frame=frame)
+            standins[index] = Episode(episode.sequence, episode.solver, following,
+                                      control_at(episode.sequence, frame, self.device), episode.cloth_contact)
+        finish = prepare_batch(list(standins.values()))
+
+        def after_sync():
+            finish()
+            return dict(zip(indices, failed.cpu().tolist())), velocities, standins
+        return after_sync
+
+    @torch.no_grad()
+    def accept_many(self, completed, step, ahead=None):
+        """ahead: the value of `prepare_ahead`'s function for these same results, or None."""
+        ready = []
         for index, result in completed:
             episode = self.episodes[index]
             episode.solver.accept(episode.state, result)
             if episode.state.iteration == episode.solver.config.iterations:
                 episode._cache.clear_gradient()
                 ready.append(index)
-                groups.setdefault(episode.sequence.garment, []).append(index)
             else:
                 episode._cache.commit_gradient()
 
-        bad = {}
-        velocities = {}
-        checks = []
-        checked_indices = []
-        for indices in groups.values():
-            model = self.episodes[indices[0]].solver.model
-            positions = torch.stack([self.episodes[i].state.candidate for i in indices])
-            previous = torch.stack([self.episodes[i].state.positions for i in indices])
-            ratios = model.edge_ratios(positions)
-            failed = ((ratios > self.config.train.max_edge_ratio).float().mean(-1)
-                      > self.config.train.max_bad_edge_fraction)
-            checks.append(failed)
-            checked_indices.extend(indices)
-            timesteps = device_tensor([self.episodes[i].solver.model.config.dt for i in indices], positions)[:, None, None]
-            velocities.update(zip(indices, (positions - previous) / timesteps))
-        if checks:
-            bad.update(zip(checked_indices, torch.cat(checks).cpu().tolist()))
+        if ahead is None:
+            indices, failed, velocities = self._frame_end([(i, self.episodes[i].state.candidate) for i in ready])
+            bad = dict(zip(indices, failed.cpu().tolist())) if ready else {}
+            standins = {}
+        else:
+            bad, velocities, standins = ahead
 
         for index in ready:
             episode = self.episodes[index]
@@ -238,6 +278,12 @@ class EpisodePool:
             episode.solver.finish(state, velocity=velocities[index])
             if state.frame == episode.sequence.num_steps:
                 self.reset(index, step, "done")
+            elif index in standins:
+                standin = standins[index]
+                episode.control = standin.control
+                for name in ("body_contact", "inertial", "candidate", "collision_snapshot", "iteration"):
+                    setattr(state, name, getattr(standin.state, name))
+                episode._cache = standin._cache
             else:
                 episode.control = control_at(episode.sequence, state.frame, self.device)
                 self._pending.append(episode)
