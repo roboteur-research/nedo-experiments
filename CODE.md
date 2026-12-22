@@ -152,6 +152,23 @@ schedule keeps playing and holds its last pose.
 - Checked headless: `--frames N` prints timing; synthetic drag/probe events; headless-Chrome screenshot. Not yet
   tried by a human with a real mouse.
 
+## Why draped cloth does not come to rest (investigated, not fixed)
+
+It is the model, not the solver: mechanical energy never rises, a flat sheet on the ground rests at 5 µm/s, and
+the 15-iteration solve is within ~0.1 mm/s of a converged one (a 300-iteration re-solve reproduces the motion).
+
+- Friction has no static regime. `friction_work` (`nedo/energy/contact.py`) is Coulomb smoothed over a slip speed
+  `friction_eps` = 1 cm/s; below that it is viscous, so any sustained tangential load creeps at
+  `eps · (1 − √(1 − T/μN))`. A sheet over a sphere with its skirt on the ground still moves at 1.4–15 mm/s after
+  30 s. A sheet lying entirely on the sphere (equilibrium without friction) rests at 0.04 mm/s.
+- Nothing damps the cloth: `damping_rate` = 0 and there is no material damping, only implicit-Euler numerical
+  damping. The creep keeps triggering fold snaps (a few vertices at 0.2–1 m/s), and slow modes ring for seconds.
+- Scene settings: `crumple` has zero collider friction, so the crumpled sheet coasts rigidly (26 mm/s, 5°/s);
+  with `material.friction=0.6` it rests at 0.13 mm/s. In `jelly` the second ball rolls off the ground slab (~3.3 s).
+- Diagnostic only: `friction_eps=1e-4` + `damping_rate=20` brings the sphere drape to 0.2 mm/s. Neither is a fix:
+  that damping is global drag (terminal fall speed g/20 = 0.5 m/s), and a smaller `friction_eps` alone makes the
+  15-iteration solve inexact (energy rises on a quarter of the steps, more jitter).
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
 | scene | verts | iters | × real time |
