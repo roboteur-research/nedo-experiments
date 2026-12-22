@@ -13,9 +13,10 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
   `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
   `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving
-  (static friction is off there: `EnergyTrajectory.stick` is an empty table): fewer host syncs, since every sync costs ms on a time-shared GPU — SMPL `parents`
-  stays on the CPU (smplx indexed a list with it, 23 syncs per call), small host→GPU copies are pinned + async
-  (`batch.device_tensor`). 32 → ~4 syncs per step; 3k–15k steps at 30–145 steps/s depending on GPU neighbours.
+  (static friction is off there: `EnergyTrajectory.stick` is an empty table): fewer host syncs, since every
+  sync costs ms on a time-shared GPU — SMPL `parents` stays on the CPU (smplx indexed a list with it, 23 syncs
+  per call), small host→GPU copies are pinned + async (`batch.device_tensor`). 32 → ~4 syncs per step;
+  3k–15k steps at 30–145 steps/s depending on GPU neighbours.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
@@ -216,16 +217,20 @@ by `Energy.stick_commit` (eager `finish`, `_finalize_resident`, and in the graph
   contact stuck, carried by the frame of a triangle of the other side: `a + b1 (b − a) + b2 (c − a) + h n`,
   for the pair's face, or its other edge plus the vertex opposite to it in an adjacent face (`edge_frame`).
   Three numbers (b1, b2, h), not two barycentrics: the closest point of a clamped pair (vertex beyond the
-  face's border) or of parallel edges stops moving while the vertex slides on, and those pairs carry 6 % (turned
-  grids) to 65 % (grids vertex on vertex) of the load of a stack. With the height the slip is known in full, the friction kernel takes its tangential
-  part, and the closest-point weights only say where the force is applied (so parameter jumps of near-parallel
-  edges do not matter). It is a function of the current positions of the pair's own vertices: rigid motion of
-  both sides gives zero (measured: 0.05 µm, float32, after turning a stack by 0.8 rad), pairs share no
-  frame, there is no depth limit, and `current` is not read for a stuck pair.
+  face's border) or of parallel edges stops moving while the vertex slides on, and those pairs carry 6 %
+  (turned grids) to 65 % (grids vertex on vertex) of the load of a stack. With the height the slip is known in
+  full, the friction kernel takes its tangential part, and the closest-point weights only say where the force
+  is applied (so parameter jumps of near-parallel edges do not matter). It is a function of the current
+  positions of the pair's own vertices: rigid motion of both sides gives zero (measured: 0.05 µm, float32,
+  after turning a stack by 0.8 rad), pairs share no frame, there is no depth limit, and `current` is not read
+  for a stuck pair.
   - Commit, per pair of the step's contact lists in contact at the end of the step: slip within the leash →
     the entry is copied bit for bit (a resting contact does not drift); beyond it → the stick point is put
-    one leash behind; no entry yet → this step's slip. Pairs not in contact get none: an opened contact
-    forgets. A pair without entry (new, or no free slot) gets upstream's friction on the step's displacement.
+    one leash behind; no entry yet → this step's slip. Whenever it is rewritten, and also once it is more
+    than a quarter leash off along the contact normal, the stick point is put level with the reference point:
+    the gap closing or opening is no slip, but would read as slip once the normal turns against the frame.
+    Pairs not in contact get no entry: an opened contact forgets. A pair without entry (new, or no free
+    slot) gets upstream's friction on the step's displacement.
   - Storage: open-addressing hash table keyed by (vertex, face) / (lower edge, higher edge), linear probing
     (≤ 64), two buffers; commit c writes buffer c & 1 and stamps its slots with c (claimed with `atomic_max`),
     so stale slots are empty without clearing and no work is proportional to the table size. 16 slots per
@@ -245,9 +250,10 @@ by `Energy.stick_commit` (eager `finish`, `_finalize_resident`, and in the graph
   - Rejected: the per-vertex world anchors this replaces (a layer's offset is the sum of the slips of all
     interfaces below: 3 layers at 20° were the limit; and they hold only at rest in the world: equal trailing
     offsets cancel into rate friction on a moving slab); anchors fixed in the world with a per-pair clamp
-    (every pair collects separation × rotation angle: a stack on a turntable slid apart by 9–21 cm); stored
-    closest-point weights only, i.e. two barycentrics / two edge parameters (blind for clamped and parallel
-    pairs, see above). Not built, judged on paper: a stored slip vector advanced by each step's displacement
+    (every pair collects separation × rotation angle: a stack on a turntable slid apart by 9–21 cm).
+    Not built, judged on paper: stored closest-point weights only, i.e. two barycentrics / two edge
+    parameters (blind for clamped and parallel pairs, see above); a stored slip vector advanced by each
+    step's displacement
     (inherits the rate formula's separation × rotation, 2 µm per step for a pair tilted 17° on the
     turntable); per-vertex rows of slots (a row overflows where meshes differ in resolution or grids are
     aligned: up to 12 face and 22 edge partners measured; the hash only when the whole table is full).
@@ -271,31 +277,48 @@ relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
   tried (0.0003–0.01 s) while tet-only `squishy-ball` was fine. Removed; cause not found.
 
 Measured, last second of the run, v_rms, new vs stick and damping off:
-sheet draped over the sphere 0.013–0.015 mm/s at 8 s vs 6–10; the 5-layer drape 0.024–0.030 mm/s vs 2.9–3.2,
-its largest vertex movement in that second 0.01 mm (per-vertex anchors: 0.08–0.11 mm/s, 1–2.3 mm);
-sheet on a 20° slope < 20 µm in 2 s vs 3.7 mm/s.
-Stacks of 2, 3, 5, 8 sheets on a 20° slope, grids aligned or turned 18° per layer, set down or dropped, 6 runs
-each, largest movement of any layer over 2 s once settled (1 s set down, 3 s dropped): median ≤ 4 µm in all 16
-cases, worst 0.0–18 µm, one run of 96 at 82 µm (8 turned, dropped). Per-vertex anchors: 0 for 2, up to 3.8 mm
-for 3, 13–16 mm for 5, 2–41 mm for 8 (medians); stick off 15 / 22 / 34–38 / 36–63 mm.
-Three sheets on a slab that speeds up to 0.3 m/s (20°, 1.5 m/s² at once, 91 % of what friction holds): 78 µm
-with turned grids, 166 with aligned ones (they give while the acceleration sets in, 30–50 µm per interface,
-then hold; anchors and off: 16 and 24 mm); on a level slab going round a circle (0.9 m/s²): 10 µm (0.38 and
-0.59 mm); on a 1 rad/s turntable the top sheet turns 0.006–0.085 mrad against the bottom one in 2 s (1.0–3.0
-and 1.8–3.9 mrad), all three 0.55–0.64 mrad against the slab (collider contact, above).
+sheet draped over the sphere 0.012–0.015 mm/s at 8 s vs 6–10; sheet on a 20° slope < 20 µm in 2 s vs 3.7 mm/s.
+The 5-layer drape at 8 s: 0.024–0.032 mm/s with ≤ 0.04 mm of vertex movement in that second in 13 of 16 runs;
+in 3 a fold of 70–190 vertices where the sheets meet the ground keeps shaking in place (0.65–0.83 mm/s over
+all vertices, peaks 100 mm/s, ≤ 1 mm net). Per-vertex anchors: 0.03–2.3 mm/s, 0.3–22 mm net (7 runs, 3 with
+snaps); stick off 2.9–3.2 mm/s.
+Stacks of 2, 3, 5, 8 sheets on a 20° slope, grids aligned or turned 18° per layer, set down or dropped, 12 runs
+each, largest movement of any layer over 2 s once settled (1 s set down, 3 s dropped): medians 0.0–9 µm;
+worst ≤ 0.4 µm for 2 and 3, ≤ 18 for 5 and 8, but for: 8 aligned set down, where the top sheet moved
+79 and 121 µm in 2 of 12 (see below), and 8 turned dropped, 82 µm in one run and one stack still sliding after
+3 s (22 mm). Per-vertex anchors: 0 for 2, up to 3.8 mm for 3, 13–16 mm for 5, 2–41 mm for 8 (medians); stick
+off 15 / 22 / 34–38 / 36–63 mm. Under BDF2 the same (5 turned: ≤ 5 µm, 8 aligned at K = 30: 0.2).
+Three sheets on a slab that speeds up to 0.3 m/s (20°, 1.5 m/s² at once, 91 % of what friction holds): 79 µm
+with turned grids, 165–195 with aligned ones (they give while the acceleration sets in, 30–50 µm per
+interface, then hold; anchors and off: 16 and 24 mm); on a level slab going round a circle (0.9 m/s²): 10 µm
+(0.38 and 0.59 mm); on a 1 rad/s turntable the top sheet turns 0.006–0.085 mrad against the bottom one in 2 s
+(1.0–3.0 and 1.8–3.9 mrad), all three 0.55–0.64 mrad against the slab (collider contact, above).
 Sliding: a sheet on a wider sheet at 40°, K = 60, accelerates at 1.004 g (sin θ − μ cos θ) (anchors 1.004, on
-the slab 0.999); a sheet launched at 0.1 m/s on another stops after 759 µm (764) and springs back 32 µm (20),
+the slab 0.999); a sheet launched at 0.1 m/s on another stops after 755 µm (764) and springs back 32 µm (20),
 the leash being 33.
 What a deep stack does at K = 15 while it is set down is the solver's, with or without stick: the top one or
-two sheets slide 1–5 cm, and where they then hang over the edge the hanging part keeps moving at ~1 mm/s rms
-(the stack holds; K = 30 sets it down in place and at rest, 0.02 mm/s). Dropped 4 mm apart, or started inside
-the contact layer, a stack of 5 or more tumbles for 1–2.5 s first.
-Cost: see "Where the time goes". No scene fails.
+two sheets slide 1–5 cm, and where they then hang over the edge the hanging part keeps moving at ~1 mm/s rms.
+The stack below holds; the top sheet of 8 aligned ones then moves > 20 µm per second in 5 of 40 runs (110–410
+µm in 3). K = 30 sets the stack down in place and at rest (0.02 mm/s, 0.1 µm). Dropped 4 mm apart, or started
+inside the contact layer, a stack of 5 or more tumbles for 1–3 s first. Seen once in ~60 set-down stacks of 8
+and not caught again: all layers and the bottom sheet on the slab creeping 0.7–3.5 mm/s.
+Cost: none measurable. Per-pair stick points against per-vertex anchors, back to back on a GPU shared with two
+other jobs (so ~3× the step times of the table below), ms per step, medians: sphere 6.5 / 6.5 (3 runs each,
+6.2–6.9), crumple 14.0 / 14.1, two-layers 3.9 / 4.0; stick off is the same. In one process taking turns:
+sphere with the commit pass 2 % above without it. The gradient kernels alone, eager: 164–180 vs 154–175 µs.
+No scene fails (sphere, crumple, two-layers, franka, trampoline, jelly, rigid-trampoline, jump, basketball,
+breakdancing, kick; stretch and penetration within the run-to-run spread).
 
 What still does not rest, and why:
 - Soft balls on the trampoline: 36 mm/s at 10 s (before: 10–29, it varies). They roll, and rolling without slip
   dissipates nothing; what stopped them before was friction creep. Needs damping in the tets (see above);
   `material.damping=0.003` (the sheet's membrane) gets it to 5 mm/s.
+  With a stick point per pair the cloth–ball contact really sticks, and dissipates less still: the balls
+  rebound 1–6 % higher (first: 400–403 vs 396–399 mm from 450; after 1 s: 268–270 vs 253–264 and 283–290 vs
+  268–276), move at 190 / 160 mm/s at 4 s (medians of 46 runs; per-vertex anchors 120 / 100 of 30), and in 4 of
+  43 runs the first ball knocks the second over the border of the sheet (0 of 31). No ball vertex crosses the
+  sheet in any run (`mixed_report` flags the ones that leave over the border); smallest clearance 0.97–1.46 mm
+  vs 1.0–1.47, at K = 30 the same. `jelly`: nothing changes (clearance 1.32–1.41 vs 1.31–1.37 mm).
 - `crumple` had zero collider friction, so the released ball coasted (33 mm/s). Now 0.3: rests at 0.3 mm/s, stays
   compact, and keeps more shape (mean |dihedral| 0.25 vs 0.15–0.21).
 - `jelly`: the second ball rolls off the ground slab (~3.3 s).
