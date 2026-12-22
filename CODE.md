@@ -421,8 +421,12 @@ Upstream's recipe re-run unchanged, twice (`outputs/train-repro` seed 317, `trai
 the released network at K ≤ 15 and ~20 % at 30, with the two seeds within 8 % of each other: a real gap, not
 seed variance. Consistently worse on crumple (1.2–1.8×), franka (1.2–4×) and the resting drape (0.04–0.06
 mm/s vs 0.013–0.03); no consistent gap on trampoline, jump, slide, swing, free fall. All scenes complete.
-Still improving at 500k. Open: is it the shipped recipe or our code (runs with 1M steps and with the pristine
-upstream code are the check).
+Training twice as long closes the gap: the same recipe at 1M steps with the schedule stretched
+(`outputs/train-1m`, `train_1m.yaml`) scores 2.14 / 0.76 / 0.49 / 0.24 / 0.08 — level with the released
+network at K = 8–15, better at 30 (also without franka), 8 % behind at K = 5, crumple still 1.6× at K = 5.
+The drape rests at 0.005–0.009 mm/s (released 0.013–0.032). Curve at K = 15: 0.53 / 0.30 / 0.27 / 0.24 at
+250k / 500k / 750k / 1M. So the shipped 500k recipe is not what produced the release; use 1M as the baseline
+recipe. One crash in ~2M training steps (CUDA illegal memory access at step 665,600, resumed fine; cause unknown).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
