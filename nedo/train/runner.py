@@ -159,6 +159,7 @@ def train(config, output, *, resume=None, steps=None):
     }
     print(json.dumps(start_event), flush=True)
     window_loss_max, window_accepted, window_steps = None, 0, 0
+    parameters = list(network.parameters())  # module traversal is ~0.1 ms; the set of parameters never changes
 
     for step in range(start + 1, total_steps + 1):
         log_step = step == 1 or step % config.train.log_every == 0 or step == total_steps
@@ -176,7 +177,7 @@ def train(config, output, *, resume=None, steps=None):
             if index not in accepted:
                 pool.reset(index, step, "dropped")
 
-        gradients = [p.grad for p in network.parameters() if p.grad is not None]
+        gradients = [p.grad for p in parameters if p.grad is not None]
         if completed and finite:
             # Average after backward because NormalizeBackward cancels loss scaling.
             # Rejected samples contribute zero to this mean.

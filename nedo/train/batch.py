@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import itertools
 import math
 
 import torch
@@ -192,14 +193,18 @@ def query_body_batch(queries, candidate, body_next, body_current):
 
 @torch.no_grad()
 def detect_batch(detectors, positions, radius):
-    if not detectors:
-        return []
+    """Contact pairs of each detector's episode at `positions`. Returns a function that waits for the pair counts
+    (a host sync) and collects the pairs; the caller can queue other GPU work before calling it."""
     if len(set(detectors)) != len(detectors):
-        return [detector.detect(x, radius, capture=False) for detector, x in zip(detectors, positions)]
-    queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=False)
+        pairs = [detector.detect(x, radius, capture=False) for detector, x in zip(detectors, positions)]
+        return lambda: pairs
+    # Captured: one graph replay per episode instead of ~30 eager launches (the query is deterministic, so the pairs
+    # are bitwise those of the eager query). One graph per detector; detectors are pooled per garment.
+    queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=True)
                for detector, x in zip(detectors, positions)]
-    summaries = torch.stack([query.run(x) for query, x in zip(queries, positions)]).tolist()
-    return [detector.collect_pairs(query, counts) for detector, query, counts in zip(detectors, queries, summaries)]
+    summaries = torch.stack([query.run(x) for query, x in zip(queries, positions)])
+    return lambda: [detector.collect_pairs(query, counts)
+                    for detector, query, counts in zip(detectors, queries, summaries.tolist())]
 
 
 class BatchedEnergy:
@@ -424,7 +429,12 @@ class _StaticGraphBucket:
         self.last_update = torch.zeros(n_cap, 3, device=device)
         self.log_scale = torch.zeros(batch_size + 1, 1, 3, device=device)
         self.pinned = torch.ones(n_cap, dtype=torch.bool, device=device)
-        self.lengths = torch.ones(batch_size + 1, dtype=torch.int64, device=device)
+        # Per-step integers, one host->device copy: lengths (+ padding length), then per-episode edge counts, vertex
+        # offsets and edge offsets for packing the graphs.
+        self._lens_host = torch.empty(4 * batch_size + 1, dtype=torch.int64, pin_memory=True)
+        self._lens_np = self._lens_host.numpy()
+        self._lens = torch.ones(4 * batch_size + 1, dtype=torch.int64, device=device)
+        self.lengths = self._lens[:batch_size + 1]
         self.node_ids = torch.full((n_cap,), batch_size, dtype=torch.int64, device=device)
         self.neighbors = torch.zeros(e_cap, dtype=torch.int64, device=device)
         self.row_ptr = torch.zeros(n_cap + 1, dtype=torch.int64, device=device)
@@ -432,7 +442,6 @@ class _StaticGraphBucket:
         self._seg_range = torch.arange(batch_size, device=device, dtype=torch.int64)
         self._pad_v = torch.arange(n_cap + 1, device=device, dtype=torch.int64)
         self._pad_e = torch.arange(e_cap, device=device, dtype=torch.int64)
-        self._lens_host = torch.empty(batch_size + 1, dtype=torch.int64, pin_memory=True)
 
         # Valid non-empty dummy inputs for warmup/capture (sum(lengths) == n_cap, edges evenly distributed).
         self.lengths.fill_(1)
@@ -462,13 +471,16 @@ class _StaticGraphBucket:
 
             self.fwd_graph = torch.cuda.CUDAGraph()
             self.bwd_graph = torch.cuda.CUDAGraph()
+            # The finiteness checks of the network outputs and the parameter gradients ride along in the graphs.
             with torch.cuda.graph(self.fwd_graph, pool=graph_pool, stream=capture_stream):
                 self.updates, self.next_log_scale, self.raw_gradient = compiled(
                     self.gradient, self.last_gradient, self.last_update, self.log_scale,
                     self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr)
+                self.scales_valid = _valid_scales(self.next_log_scale[:batch_size])
             with torch.cuda.graph(self.bwd_graph, pool=graph_pool, stream=capture_stream):
                 torch._foreach_zero_(static_grads)
                 self.updates.backward(self.upstream_grad)
+                self.grads_finite = _grads_finite_tensor(static_grads).reshape(1)
             torch._foreach_zero_(static_grads)
         torch.cuda.current_stream(device).wait_stream(capture_stream)
 
@@ -481,24 +493,24 @@ class _StaticGraphBucket:
         if n_verts < self.n_cap:
             self.pinned[n_verts:].fill_(True)
 
-        for row, size in enumerate(sizes):
-            self._lens_host[row] = size
-        self._lens_host[batch_size] = self.n_cap - n_verts
-        self.lengths.copy_(self._lens_host, non_blocking=True)
+        edges = [len(graph.neighbors) for graph in graphs]
+        v_off, e_off = n_verts, sum(edges)
+        info = self._lens_np
+        info[:batch_size] = sizes
+        info[batch_size] = self.n_cap - n_verts
+        info[batch_size + 1:] = (*edges, 0, *itertools.accumulate(sizes[:-1]), 0, *itertools.accumulate(edges[:-1]))
+        self._lens.copy_(self._lens_host, non_blocking=True)
         lengths = self.lengths[:batch_size]
+        edge_counts, vertex_offsets, edge_offsets = self._lens[batch_size + 1:].view(3, batch_size)
         self.node_ids[:n_verts].copy_(torch.repeat_interleave(self._seg_range, lengths, output_size=n_verts))
         if n_verts < self.n_cap:
             self.node_ids[n_verts:].fill_(batch_size)
 
-        v_off = 0
-        e_off = 0
-        for graph in graphs:
-            nv = len(graph.row_ptr) - 1
-            ne = len(graph.neighbors)
-            torch.add(graph.neighbors, v_off, out=self.neighbors[e_off:e_off + ne])
-            torch.add(graph.row_ptr[:-1], e_off, out=self.row_ptr[v_off:v_off + nv])
-            v_off += nv
-            e_off += ne
+        # Graphs side by side: neighbors shifted by the vertex offset, row starts by the edge offset of their episode.
+        torch.cat([graph.neighbors for graph in graphs], out=self.neighbors[:e_off])
+        self.neighbors[:e_off] += torch.repeat_interleave(vertex_offsets, edge_counts, output_size=e_off)
+        torch.cat([graph.row_ptr[:-1] for graph in graphs], out=self.row_ptr[:v_off])
+        self.row_ptr[:v_off] += torch.repeat_interleave(edge_offsets, lengths, output_size=v_off)
         n_pad = self.n_cap - v_off
         e_pad = self.e_cap - e_off
         if e_pad > 0:
@@ -530,15 +542,15 @@ class TrainingBatch:
 
     def _ensure_static_grads(self):
         if self._static_grads is None:
+            self._trainable = [p for p in self.network.parameters() if p.requires_grad]
             grads = []
-            for p in self.network.parameters():
-                if p.requires_grad:
-                    if p.grad is None:
-                        p.grad = torch.zeros_like(p)
-                    grads.append(p.grad)
+            for p in self._trainable:
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                grads.append(p.grad)
             self._static_grads = grads
         else:
-            for p, grad in zip((p for p in self.network.parameters() if p.requires_grad), self._static_grads):
+            for p, grad in zip(self._trainable, self._static_grads):
                 if p.grad is not grad:
                     p.grad = grad
         return self._static_grads
@@ -624,8 +636,8 @@ class TrainingBatch:
         after, proposal_grad = energy.total_and_gradient(proposal, inertial, current)
         bucket.backward(proposal_grad, n_verts, has_pins=pins is not None)
 
-        episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales_slice)
-        checks = torch.cat((episode_ok, _grads_finite_tensor(static_grads).reshape(1))).cpu().tolist()
+        episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & bucket.scales_valid
+        checks = torch.cat((episode_ok, bucket.grads_finite)).cpu().tolist()
         if not all(checks[:-1]):
             # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads.
             valid_selected = [idx for idx, ok in zip(selected, checks[:-1]) if ok]
@@ -689,9 +701,6 @@ def prepare_batch(episodes):
         solver = group[0].solver
         positions = torch.stack([e.state.positions for e in group])
         velocity = torch.stack([e.state.velocity for e in group])
-        contacts = query_body_batch([e.solver.body_query for e in group], positions,
-                                    torch.stack([e.control.body_next for e in group]),
-                                    torch.stack([e.control.body_current for e in group]))
         timesteps = device_tensor([e.solver.model.config.dt for e in group], positions)[:, None, None]
         damping = device_tensor([
             math.exp(-e.solver.model.config.damping_rate * e.solver.model.config.dt)
@@ -723,7 +732,12 @@ def prepare_batch(episodes):
                 target[:, solver.pin_indices] = pin_targets
 
         reference = target.clone()
-        pairs = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
+        detected = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
+        # The body query (independent of the cloth contacts) is queued while the GPU detects.
+        contacts = query_body_batch([e.solver.body_query for e in group], positions,
+                                    torch.stack([e.control.body_next for e in group]),
+                                    torch.stack([e.control.body_current for e in group]))
+        pairs = detected()
         for row, episode in enumerate(group):
             state = episode.state
             state.body_contact = contacts[row]
