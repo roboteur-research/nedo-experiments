@@ -2,6 +2,7 @@ ext/
 out/
 outputs/
 .cache/
+.python/
 __pycache__/
 *.py[cod]
 *.egg-info/

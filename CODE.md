@@ -32,8 +32,11 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
     implicit Euler / implicit midpoint), which splits integrator damping from solver error. ~5–10 min.
     `INTEGRATOR=bdf2` runs engine and reference with BDF2; `KS=15,30,60` picks the iteration counts.
   - `bench_newton.py`, `newton_sphere_layers.py` — newton-neural timing (comparison only).
-- `.venv/` (gitignored) — what we run with: py3.14, exact pins in `environment.yml` (torch 2.14.1+cu126,
-  warp 1.18.0, viser 1.1.1, mujoco-core 4.2.0, …).
+- `.venv/` (gitignored) — what we run with. `./setup_env.sh` builds it self-contained from `requirements.lock`
+  (the exact package set: torch 2.14.1+cu126, warp 1.18.0, triton 3.8.0, viser 1.1.1, mujoco-core 4.2.0, …)
+  on a uv-managed CPython 3.14.8 in `.python/`; only `uv` is needed on the machine. The interpreter brings its
+  own headers, which Triton needs to compile its launcher stub (a venv on a system Python without the `-dev`
+  package fails at the first kernel). `environment.yml` is upstream's looser list; the lock is what counts.
 - `ext/` (gitignored): `nedo-standalone/` (pristine upstream), `newton-neural/` (PR #8 @ c810b38, own `.venv`), `nedo-examples/` (assets),
   `dl/nedo.pdf|txt` (paper).
 - `out/` (gitignored) — collected videos. `outputs/` (gitignored) — run outputs.
