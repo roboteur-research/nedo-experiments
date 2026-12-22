@@ -228,7 +228,14 @@ Cost is ~linear in iterations; crumple is stable from 10 (2.9×) to 30 (1.25×) 
 Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step):
 - Small scenes are bound by a fixed ~85 µs per iteration (kernel launch latency inside the graph, more with
   optimizer groups or many contacts: trampoline 168, 5-layer sphere 186), not by GPU throughput. Above ~15K
-  vertices it is ~10 ns per vertex per iteration. Not profiled further.
+  vertices it is ~10 ns per vertex per iteration (that sweep is inflated: the 6 mm contact query radius stays
+  fixed, so candidate pairs explode with resolution).
+- Per iteration, each stage captured alone in a graph [µs]: gradient / network / DAT / rest.
+  crumple 20 / 29 / 15 / 8; sphere 64 / 36 / 65 / 0; franka 35 / 30 / 20 / 7; two-layers 42 / 55 / 27 / 7;
+  trampoline 26 / 87 / 13 / 10 (three optimizer groups = three network launches); squishy-ball 98 / 167 / 38 / 94.
+  So the network is 20–40 % (64 % with groups) and barely depends on size below ~13K vertices (27 → 36 µs from
+  1K to 13K): nothing dominates. Per-step work outside the iterations (contact detection, collider query,
+  finish) is 0.1–0.3 ms, but 1 ms in two-layers: 60 % of its 5-iteration step.
 - Host traffic is small: positions to the host 0.01–0.1 ms; a separate `advance` call per step +0.1–0.3 ms.
 - Rigid coupling: +0.8 ms per step (3.1 vs 2.3): predict, wrench, correct and `body_at` are 0.2 ms together, the
   rest is stepping one step per call instead of a batch.
