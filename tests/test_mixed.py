@@ -16,7 +16,7 @@ from infer import Simulation, load_plan_and_scene
 from nedo.config import Material, PhysicsConfig, TetMaterial, inference_weights, load_checkpoint
 from nedo.energy import Energy
 from nedo.model import ModelBuilder, TetModelBuilder
-from nedo.nn.fused import FusedOptimizer, GroupedOptimizer
+from nedo.nn.fused import FusedOptimizer
 from nedo.nn.network import LearnedOptimizer, MeshGraph
 from nedo.state import History
 
@@ -66,7 +66,7 @@ def test_groups_are_independent():
     cloth_edges = graph_edges[graph_edges[:, 0] < cloth_vertices]
     tet_edges = graph_edges[graph_edges[:, 0] >= cloth_vertices] - cloth_vertices
     graphs = [_graph(cloth_edges, cloth_vertices), _graph(tet_edges, total - cloth_vertices)]
-    grouped = GroupedOptimizer(network, graphs, [(0, cloth_vertices), (cloth_vertices, total)])
+    grouped = FusedOptimizer(network, graphs, [(0, cloth_vertices), (cloth_vertices, total)])
 
     generator = torch.Generator().manual_seed(0)
     gradient = torch.randn((1, total, 3), generator=generator).to(DEV)
@@ -84,7 +84,7 @@ def test_groups_are_independent():
     assert torch.equal(after.log_scale[:, 0], after_louder.log_scale[:, 0])
     assert torch.isfinite(update).all() and update.abs().max() > 0
 
-    alone = FusedOptimizer(network, graphs[0], cloth_vertices)
+    alone = FusedOptimizer(network, [graphs[0]], [(0, cloth_vertices)])
     zero = torch.zeros((1, cloth_vertices, 3), device=DEV)
     update_alone, _ = alone(
         gradient=gradient[:, :cloth_vertices].contiguous(),

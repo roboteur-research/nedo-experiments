@@ -7,7 +7,7 @@ import warp as wp
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
-from ..nn.fused import FusedOptimizer, GroupedOptimizer
+from ..nn.fused import FusedOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
@@ -83,7 +83,7 @@ class Solver:
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
-        # Optimizer groups: contiguous vertex ranges, each normalised and step-scaled on its own (GroupedOptimizer).
+        # Optimizer groups: contiguous vertex ranges, each normalised and step-scaled on its own (FusedOptimizer).
         self.group_bounds = [(0, len(model.rest))]
         self.group_graphs = None
         if graph is not None:
@@ -153,11 +153,8 @@ class Solver:
             return self.network
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
         if self._fused_cache is None or self._fused_cache[0] != version:
-            if self.group_graphs is None:
-                fused = FusedOptimizer(self.network, self.graph, len(self.model.rest))
-            else:
-                fused = GroupedOptimizer(self.network, self.group_graphs, self.group_bounds)
-            self._fused_cache = (version, fused)
+            graphs = [self.graph] if self.group_graphs is None else self.group_graphs
+            self._fused_cache = (version, FusedOptimizer(self.network, graphs, self.group_bounds))
             self.iteration_graph = None
         return self._fused_cache[1]
 

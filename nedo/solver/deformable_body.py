@@ -674,7 +674,7 @@ class DeformableBody:
         self.body_graph = MeshGraph.build(torch.cat((surf_edges.T, surf_edges.T.flip(0), loops), dim=1), self.n_surf)
         self.body_pinned = torch.zeros(self.n_surf, dtype=torch.bool, device=self.device)
         self.body_net = (
-            FusedOptimizer(solver.network, self.body_graph, self.n_surf)
+            FusedOptimizer(solver.network, [self.body_graph], [(0, self.n_surf)])
             if FusedOptimizer.supports(solver.network) else solver.network
         )
         self.body_history: History | None = None

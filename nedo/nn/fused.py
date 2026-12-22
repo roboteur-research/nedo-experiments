@@ -6,6 +6,10 @@ Pipeline per solver iteration (batch size 1):
 3. fused_update: gather neighbor mean, run graph block (projection + norm2 + 96->384->96 GELU MLP)
                  + output_norm, accumulate fixed-point mean pool, and compute direction head.
 4. fused_finish: run scale_head on pooled features, update log_scale, and scale direction -> update.
+
+The vertices form one or more groups (contiguous ranges), each with its own RMS, pool and log_scale: a batch of
+separate graphs in one set of launches. Every program works on one tile of consecutive vertices of one group, read
+from a tile table (see `_tiles`).
 """
 import torch
 import triton
@@ -56,11 +60,19 @@ def _gelu(x):
 
 
 @triton.jit
-def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.constexpr):
+def _tile(TILES, pid):
+    """(first vertex, end vertex, group, group size, 1 if the group's first tile) of tile `pid`."""
+    at = TILES + 5 * pid
+    return tl.load(at), tl.load(at + 1), tl.load(at + 2), tl.load(at + 3), tl.load(at + 4)
+
+
+@triton.jit
+def fused_reduce(G, PIN, RAW, STAT, POOL, TILES, GROUPS, PARTS: tl.constexpr, ROWS: tl.constexpr):
     pid = tl.program_id(0)
-    rows = pid * ROWS + tl.arange(0, ROWS)
+    start, end, group, size, first = _tile(TILES, pid)
+    rows = start + tl.arange(0, ROWS)
     col = tl.arange(0, 4)
-    valid = rows < N
+    valid = rows < end
     mask = valid[:, None] & (col < 3)[None, :]
     at = rows[:, None] * 3 + col[None, :]
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
@@ -71,33 +83,36 @@ def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.const
     tl.store(STAT + pid, peak)
     tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
     tl.store(STAT + 2 * PARTS + pid, tl.sum(free.to(tl.float32), 0))
-    if pid == 0:
-        tl.store(POOL + tl.arange(0, 128), tl.zeros((128,), tl.int64))
+    if pid < GROUPS:  # there are at least as many parts as groups
+        tl.store(POOL + pid * 128 + tl.arange(0, 128), tl.zeros((128,), tl.int64))
 
 
 @triton.jit
-def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V, N, NPARTS,
+def fused_encode(RAW, LG, LU, LS, PIN, STAT, PART_TILES, TILES, W1, B1, W2, B2, GAMMA, BETA, H0, V, NPARTS,
                  PARTS: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
+    start, end, group, size, first = _tile(TILES, tl.program_id(0))
     part = tl.arange(0, PARTS)
-    peaks = tl.load(STAT + part, part < NPARTS, 0.0)
-    squares = tl.load(STAT + PARTS + part, part < NPARTS, 0.0)
-    free = tl.load(STAT + 2 * PARTS + part, part < NPARTS, 0.0)
+    mine = tl.load(PART_TILES + 5 * part + 2, part < NPARTS, -1) == group  # the statistics parts of this group
+    peaks = tl.load(STAT + part, mine, 0.0)
+    squares = tl.load(STAT + PARTS + part, mine, 0.0)
+    free = tl.load(STAT + 2 * PARTS + part, mine, 0.0)
     peak = tl.max(peaks, 0)
     ratio = peaks / tl.where(peak > 0, peak, 1.0)
     mean_square = tl.sum(squares * ratio * ratio, 0) / tl.maximum(3.0 * tl.sum(free, 0), 1.0)
     rms = tl.maximum(peak * tl.sqrt(tl.maximum(mean_square, TINY)), TINY)
 
-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    rows = start + tl.arange(0, BM)
     col = tl.arange(0, 16)
-    valid = (rows < N)[:, None]
+    inside = rows < end
+    valid = inside[:, None]
     at = rows[:, None] * 3 + col[None, :]
     is_update = (col >= 6) & (col < 9)
     x = tl.load(RAW + at, valid & (col < 3)[None, :], 0.0)
     x += tl.load(LG + at - 3, valid & ((col >= 3) & (col < 6))[None, :], 0.0)
     x += tl.load(LU + at - 6, valid & is_update[None, :], 0.0)
-    pinned = tl.load(PIN + rows, rows < N, 1) != 0
+    pinned = tl.load(PIN + rows, inside, 1) != 0
     x = tl.where(pinned[:, None] & (col >= 3)[None, :], 0.0, x)
-    step = tl.maximum(tl.exp(tl.load(LS + col - 6, is_update, 0.0)), TINY)
+    step = tl.maximum(tl.exp(tl.load(LS + 3 * group + col - 6, is_update, 0.0)), TINY)
     x = x / tl.where(col < 6, rms, step)[None, :]
     dtype = W1.dtype.element_ty
     f = (10.0 * libdevice.tanh(x * 0.1)).to(dtype)
@@ -110,20 +125,21 @@ def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V,
     hb = _linear(xa, xb, W2, B2, 64, 96, 32)
     ca = tl.arange(0, 64)
     cb = 64 + tl.arange(0, 32)
-    tl.store(H0 + rows[:, None] * 96 + ca[None, :], ha.to(H0.dtype.element_ty))
-    tl.store(H0 + rows[:, None] * 96 + cb[None, :], hb.to(H0.dtype.element_ty))
+    tl.store(H0 + rows[:, None] * 96 + ca[None, :], ha.to(H0.dtype.element_ty), valid)
+    tl.store(H0 + rows[:, None] * 96 + cb[None, :], hb.to(H0.dtype.element_ty), valid)
     ha, hb = _normalize(ha, hb, EPS)
     ha = ha * tl.load(GAMMA + ca)[None, :] + tl.load(BETA + ca)[None, :]
     hb = hb * tl.load(GAMMA + cb)[None, :] + tl.load(BETA + cb)[None, :]
-    tl.store(V + rows[:, None] * 96 + ca[None, :], ha.to(V.dtype.element_ty))
-    tl.store(V + rows[:, None] * 96 + cb[None, :], hb.to(V.dtype.element_ty))
+    tl.store(V + rows[:, None] * 96 + ca[None, :], ha.to(V.dtype.element_ty), valid)
+    tl.store(V + rows[:, None] * 96 + cb[None, :], hb.to(V.dtype.element_ty), valid)
 
 
 @triton.jit
-def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2, POOL, DIRECTION, N,
-                 PADDED: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
+def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2, POOL, DIRECTION,
+                 TILES, PADDED: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
     pid = tl.program_id(0)
-    rows = pid * BM + tl.arange(0, BM)
+    start, end, group, size, first = _tile(TILES, pid)
+    rows = start + tl.arange(0, BM)  # rows past `end` are computed and dropped
     ca = tl.arange(0, 64)
     cb = 64 + tl.arange(0, 32)
     dtype = W3.dtype.element_ty
@@ -158,31 +174,32 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
     hb += tl.load(B4 + cb)[None, :] + rb
 
     ha, hb = _normalize(ha, hb, EPS)
-    keep = (rows < N)[:, None]
-    tl.atomic_add(POOL + ca, (tl.sum(tl.where(keep, ha, 0.0), 0) * POOL_SCALE).to(tl.int64))
-    tl.atomic_add(POOL + cb, (tl.sum(tl.where(keep, hb, 0.0), 0) * POOL_SCALE).to(tl.int64))
+    keep = (rows < end)[:, None]
+    tl.atomic_add(POOL + group * 128 + ca, (tl.sum(tl.where(keep, ha, 0.0), 0) * POOL_SCALE).to(tl.int64))
+    tl.atomic_add(POOL + group * 128 + cb, (tl.sum(tl.where(keep, hb, 0.0), 0) * POOL_SCALE).to(tl.int64))
     xa = ha.to(dtype)
     xb = hb.to(dtype)
     ua = _silu(_linear(xa, xb, D1, BD1, 0, 96, 64)).to(dtype)
     ub = _silu(_linear(xa, xb, D1, BD1, 64, 96, 32)).to(dtype)
     direction = libdevice.tanh(_linear(ua, ub, D2, BD2, 0, 16, 16))
     dcol = tl.arange(0, 16)
-    tl.store(DIRECTION + rows[:, None] * 4 + dcol[None, :], direction, mask=(dcol < 4)[None, :])
+    tl.store(DIRECTION + rows[:, None] * 4 + dcol[None, :], direction, mask=keep & (dcol < 4)[None, :])
 
 
 @triton.jit
-def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, N, ROWS: tl.constexpr):
+def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, TILES, ROWS: tl.constexpr):
+    start, end, group, size, first = _tile(TILES, tl.program_id(0))
     k = tl.arange(0, 128)
-    pooled = tl.load(POOL + k).to(tl.float32) * (1.0 / POOL_SCALE) / N
+    pooled = tl.load(POOL + group * 128 + k).to(tl.float32) * (1.0 / POOL_SCALE) / size
     y = _silu(tl.sum(pooled[:, None] * tl.load(S1 + k[:, None] * 128 + k[None, :]), 0) + tl.load(BS1 + k))
     col = tl.arange(0, 4)
     z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
-    log_scale = tl.maximum(tl.load(LS + col, col < 3, 0.0) + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
-    pid = tl.program_id(0)
-    if pid == 0:
-        tl.store(LS_NEW + col, log_scale, col < 3)
-    rows = pid * ROWS + tl.arange(0, ROWS)
-    mask = (rows < N)[:, None] & (col < 3)[None, :]
+    previous = tl.load(LS + 3 * group + col, col < 3, 0.0)
+    log_scale = tl.maximum(previous + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
+    if first != 0:
+        tl.store(LS_NEW + 3 * group + col, log_scale, col < 3)
+    rows = start + tl.arange(0, ROWS)
+    mask = (rows < end)[:, None] & (col < 3)[None, :]
     direction = tl.load(DIRECTION + rows[:, None] * 4 + col[None, :], mask, 0.0)
     tl.store(UPDATE + rows[:, None] * 3 + col[None, :], tl.exp(log_scale)[None, :] * direction, mask)
 
@@ -205,22 +222,36 @@ def _pack_bias(linear, device, *, size=None, norm=None):
     return out.float()
 
 
+def _tiles(bounds, size, device):
+    """Cut every group's vertex range into tiles of at most `size` vertices: (tiles, 5) int32 rows of
+    (first vertex, end vertex, group, group size, 1 if the group's first tile). One kernel program per tile."""
+    rows = [(first, min(first + size, end), group, end - start, int(first == start))
+            for group, (start, end) in enumerate(bounds) for first in range(start, end, size)]
+    return torch.tensor(rows, dtype=torch.int32, device=device)
+
+
 class FusedOptimizer:
-    """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1)."""
+    """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1).
+
+    `bounds` are the contiguous vertex ranges [(start, end), ...] of the optimizer groups, which together cover all
+    vertices, and `graphs` their MeshGraphs in local indices. Each group gets its own gradient normalisation and step
+    scale (`history.log_scale` is (1, groups, 3)): the same as solving the groups as a batch of separate graphs,
+    which is what the network was trained on, so a stiff, heavy body does not drown out a light one."""
 
     @staticmethod
     def supports(network) -> bool:
         return network.width == WIDTH and network.depth == 1
 
-    def __init__(self, network, graph, vertices):
-        device = graph.row_ptr.device
+    def __init__(self, network, graphs, bounds):
+        device = graphs[0].row_ptr.device
         if not self.supports(network):
             raise ValueError("fused inference requires width=96 and depth=1")
-        block, warps = (32, 2) if vertices < 12000 else (64, 4)
-        self.vertices = vertices
-        self.block = block
+        vertices = bounds[-1][1]
+        largest = max(end - start for start, end in bounds)
+        block, warps = (32, 2) if largest < 12000 else (64, 4)
+        self.groups = len(bounds)
         self.warps = warps
-        padded = triton.cdiv(vertices, block) * block
+        padded = vertices + block  # a group's last tile reads (and drops) up to a block past the group's end
 
         encoder = network.input_encoder
         block0 = network.blocks[0]
@@ -254,78 +285,50 @@ class FusedOptimizer:
         self.bs2 = _pack_bias(scale[2], device, size=4)
 
         self.padded = padded
-        counts = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        self.blocks = _tiles(bounds, block, device)
+        self.block = block
+        counts = torch.cat([graph.row_ptr[1:] - graph.row_ptr[:-1] for graph in graphs])
         degree = max(int(counts.max()), 1)
         # Coalesced SoA neighbor table (degree, padded) + per-block max degree to skip padded slots.
         self.neighbors = torch.full((degree, padded), padded, dtype=torch.int32, device=device)
         rows = torch.repeat_interleave(torch.arange(vertices, device=device), counts)
-        slots = torch.arange(len(rows), device=device) - graph.row_ptr[rows]
-        self.neighbors[slots, rows] = graph.neighbors.to(torch.int32)
-        padded_counts = torch.zeros(padded, dtype=torch.int32, device=device)
-        padded_counts[:vertices] = counts.to(torch.int32)
-        self.block_degree = padded_counts.view(-1, block).amax(dim=1).clamp_min(1).contiguous()
+        first_slot = torch.cumsum(counts, 0) - counts
+        slots = torch.arange(len(rows), device=device) - first_slot[rows]
+        self.neighbors[slots, rows] = torch.cat(
+            [graph.neighbors.to(torch.int32) + start for graph, (start, _) in zip(graphs, bounds)])
+        self.block_degree = torch.stack(
+            [counts[first:end].max() for first, end in self.blocks[:, :2].tolist()]).to(torch.int32).clamp_min(1)
         self.inverse_degree = torch.ones(padded, device=device)
         self.inverse_degree[:vertices] = 1 / counts.clamp_min(1)
 
-        self.stat_rows = max(64, triton.next_power_of_2(triton.cdiv(vertices, 256)))
-        self.parts = triton.cdiv(vertices, self.stat_rows)
-        self.parts_padded = triton.next_power_of_2(self.parts)
+        self.stat_rows = max(64, triton.next_power_of_2(triton.cdiv(largest, 256)))
+        self.parts = _tiles(bounds, self.stat_rows, device)
+        self.parts_padded = triton.next_power_of_2(len(self.parts))
+        self.chunks = _tiles(bounds, 512, device)
         self.stat = torch.zeros(3 * self.parts_padded, device=device)
         self.h0 = torch.zeros(padded, WIDTH, dtype=torch.float16, device=device)
         # Extra zero row at index `padded` acts as a sentinel for padded neighbor slots.
         self.v = torch.zeros(padded + 1, WIDTH, dtype=torch.float16, device=device)
-        self.pool = torch.zeros(128, dtype=torch.int64, device=device)
+        self.pool = torch.zeros(128 * self.groups, dtype=torch.int64, device=device)
         self.direction = torch.zeros(padded, 4, device=device)
 
-    def __call__(self, *, gradient, history, pinned, graph, out=None):
-        """`out` = (raw, update, log_scale) tensors to write into; allocated when None."""
+    def __call__(self, *, gradient, history, pinned, graph):
         if gradient.shape[0] != 1:
             raise ValueError(f"fused inference requires batch size 1, got {gradient.shape[0]}")
-        n = self.vertices
-        if out is None:
-            out = (torch.empty_like(gradient), torch.empty_like(gradient), torch.empty_like(history.log_scale))
-        raw, update, log_scale = out
+        raw, update, log_scale = torch.empty_like(gradient), torch.empty_like(gradient), torch.empty_like(history.log_scale)
         pinned_u8 = pinned.view(torch.uint8)
-        fused_reduce[(self.parts,)](
-            gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded,
+        fused_reduce[(len(self.parts),)](
+            gradient, pinned_u8, raw, self.stat, self.pool, self.parts, self.groups, self.parts_padded,
             self.stat_rows, num_warps=4)
-        fused_encode[(triton.cdiv(n, self.block),)](
-            raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
-            self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, n, self.parts,
+        fused_encode[(len(self.blocks),)](
+            raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat, self.parts,
+            self.blocks, self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, len(self.parts),
             self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
-        fused_update[(triton.cdiv(n, self.block),)](
+        fused_update[(len(self.blocks),)](
             self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
-            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction, n,
-            self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
-        fused_finish[(triton.cdiv(n, 512),)](
+            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction,
+            self.blocks, self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
+        fused_finish[(len(self.chunks),)](
             self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
-            update, log_scale, n, 512, num_warps=4)
-        return update, History(raw, update, log_scale)
-
-
-class GroupedOptimizer:
-    """One FusedOptimizer per vertex group, each with its own gradient normalisation and step scale.
-
-    Equivalent to solving the groups as a batch of separate graphs (what the network was trained on), so a stiff,
-    heavy body does not drown out a light one sharing the mesh. `bounds` are the groups' contiguous vertex ranges
-    [(start, end), ...]; `graphs` their MeshGraphs in local indices. `history.log_scale` is (1, groups, 3).
-    """
-
-    def __init__(self, network, graphs, bounds):
-        self.bounds = bounds
-        self.parts = [FusedOptimizer(network, graph, end - start) for graph, (start, end) in zip(graphs, bounds)]
-
-    def __call__(self, *, gradient, history, pinned, graph):
-        raw = torch.empty_like(gradient)
-        update = torch.empty_like(gradient)
-        log_scale = torch.empty_like(history.log_scale)
-        for group, (part, (start, end)) in enumerate(zip(self.parts, self.bounds)):
-            span, row = slice(start, end), slice(group, group + 1)
-            part(
-                gradient=gradient[:, span],
-                history=History(history.last_gradient[:, span], history.last_update[:, span], history.log_scale[:, row]),
-                pinned=pinned[span],
-                graph=None,
-                out=(raw[:, span], update[:, span], log_scale[:, row]),
-            )
+            update, log_scale, self.chunks, 512, num_warps=4)
         return update, History(raw, update, log_scale)
