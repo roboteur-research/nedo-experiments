@@ -42,19 +42,20 @@ def main():
     plot.set_background("#ffffff")
     framing = body if body.shape[1] else cloth
 
-    surfaces = [(body, body_faces, "#b8bfc7")] if len(body_faces) else []
+    # render.body_opacity < 1 keeps colliders that enclose the cloth from hiding it
+    surfaces = [(body, body_faces, "#b8bfc7", render.get("body_opacity", 1.0))] if len(body_faces) else []
     face_components = data["face_component_id"] if "face_component_id" in data else components[faces[:, 0]]
     for comp in np.unique(face_components):
         comp_faces = faces[face_components == comp]
-        surfaces.append((cloth, comp_faces, _PALETTE[int(comp) % len(_PALETTE)]))
+        surfaces.append((cloth, comp_faces, _PALETTE[int(comp) % len(_PALETTE)], 1.0))
 
     items = []
-    for verts, triangles, color in surfaces:
+    for verts, triangles, color, opacity in surfaces:
         ids, local = np.unique(triangles, return_inverse=True)
         cells = np.column_stack([np.full(len(triangles), 3), local.reshape(-1, 3)]).ravel()
         mesh = pv.PolyData(verts[0, ids], cells)
         mesh.compute_normals(cell_normals=False, consistent_normals=False, inplace=True)
-        actor = plot.add_mesh(mesh, color=color, smooth_shading=False, ambient=0.35, specular=0.1)
+        actor = plot.add_mesh(mesh, color=color, smooth_shading=False, ambient=0.35, specular=0.1, opacity=opacity)
         actor.prop.interpolation = "phong"
         items.append((mesh, verts, ids))
 

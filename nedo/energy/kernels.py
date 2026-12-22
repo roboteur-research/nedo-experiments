@@ -50,7 +50,62 @@ def normal_derivative(normal: wp.vec3, length: float, gradient: wp.vec3):
 
 
 @wp.func
-def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float,
+def hinge_state(states: wp.array[wp.vec3], h: int):
+    """Per-hinge bending state (rest angle, yield half-width, hardening); an empty array means flat and elastic."""
+    if states.shape[0] == 0:
+        return wp.vec3(0.0, 1.0e30, 0.0)
+    return states[h]
+
+
+@wp.func
+def plastic_return(angle: float, state: wp.vec3):
+    """Return map of the incremental elastoplastic hinge potential
+    min_dp 1/2 (angle - rest - dp)^2 + H/2 (alpha + |dp|)^2 + yield0 |dp|, with state[1] = yield0 + H alpha.
+    Returns the elastic angle and the plastic increment dp."""
+    e = angle - state[0]
+    if e > wp.pi:
+        e -= 2.0 * wp.pi
+    elif e < -wp.pi:
+        e += 2.0 * wp.pi
+    dp = wp.sign(e) * wp.max(wp.abs(e) - state[1], 0.0) / (1.0 + state[2])
+    return e - dp, dp
+
+
+@wp.func
+def dihedral_angle(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3):
+    """Signed dihedral angle of a hinge, same convention and degeneracy test as `bending`."""
+    first, second, edge = wp.cross(x2 - x0, x3 - x0), wp.cross(x3 - x1, x2 - x1), x3 - x2
+    al, bl, el = wp.length(first), wp.length(second), wp.length(edge)
+    if al < 1e-6 or bl < 1e-6 or el < 1e-6:
+        return False, 0.0
+    n1, n2 = first / al, second / bl
+    return True, wp.atan2(wp.dot(edge / el, wp.cross(n1, n2)), wp.dot(n1, n2))
+
+
+@wp.func
+def plastic_flow(h: int, x: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], states: wp.array[wp.vec3]):
+    """Commit the plastic increment of hinge `h` at the converged positions `x` (end of a time step)."""
+    ok, angle = dihedral_angle(x[hinges[h, 0]], x[hinges[h, 1]], x[hinges[h, 2]], x[hinges[h, 3]])
+    if ok:
+        state = states[h]
+        _, dp = plastic_return(angle, state)
+        states[h] = wp.vec3(state[0] + dp, state[1] + state[2] * wp.abs(dp), state[2])
+
+
+@wp.kernel
+def hinge_angles(x: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], out: wp.array[float]):
+    h = wp.tid()
+    _, angle = dihedral_angle(x[hinges[h, 0]], x[hinges[h, 1]], x[hinges[h, 2]], x[hinges[h, 3]])
+    out[h] = angle
+
+
+@wp.kernel
+def plastic_update(x: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], states: wp.array[wp.vec3]):
+    plastic_flow(wp.tid(), x, hinges, states)
+
+
+@wp.func
+def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float, state: wp.vec3,
             compute_values: bool, compute_gradients: bool):
     a, b, c, d = x2 - x0, x3 - x0, x3 - x1, x2 - x1
     first, second, edge = wp.cross(a, b), wp.cross(c, d), x3 - x2
@@ -62,9 +117,10 @@ def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float,
         n1, n2, tangent = first / al, second / bl, edge / el
         cross = wp.cross(n1, n2)
         cosine, sine = wp.dot(n1, n2), wp.dot(tangent, cross)
-        angle = wp.atan2(sine, cosine)
+        angle, dp = plastic_return(wp.atan2(sine, cosine), state)
         if compute_values:
-            value = 0.5 * weight * angle * angle
+            flow = wp.abs(dp)
+            value = weight * (0.5 * angle * angle + flow * (state[1] + 0.5 * state[2] * flow))
         if compute_gradients:
             scale = weight * angle / (cosine * cosine + sine * sine)
             dc, ds = -sine * scale, cosine * scale
@@ -162,12 +218,12 @@ def stretching_energy(
 @wp.func
 def bending_energy(
     h: int,
-    x: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], weight: wp.array[float],
+    x: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], weight: wp.array[float], states: wp.array[wp.vec3],
     values: wp.array2d[float], gradients: wp.array2d[wp.vec3],
     compute_gradients: bool,
 ):
     i, j, k, l = hinges[h, 0], hinges[h, 1], hinges[h, 2], hinges[h, 3]
-    value, gi, gj, gk, gl = bending(x[i], x[j], x[k], x[l], weight[h], True, compute_gradients)
+    value, gi, gj, gk, gl = bending(x[i], x[j], x[k], x[l], weight[h], hinge_state(states, h), True, compute_gradients)
     values[_BENDING, h] = value
     if compute_gradients:
         wp.atomic_add(gradients, _BENDING, i, gi)
@@ -334,7 +390,7 @@ def vertex_gradient(
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def elasticity_gradient(
     x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], dm: wp.array3d[float], area: wp.array[float],
-    hinges: wp.array2d[wp.int32], bending_weight: wp.array[float],
+    hinges: wp.array2d[wp.int32], bending_weight: wp.array[float], bending_state: wp.array[wp.vec3],
     mu: float, bulk: float, slope: float,
     gradient: wp.array[wp.vec3],
 ):
@@ -349,7 +405,8 @@ def elasticity_gradient(
         wp.atomic_add(gradient, k, g2)
     if idx < hinges.shape[0]:
         h0, h1, h2, h3 = hinges[idx, 0], hinges[idx, 1], hinges[idx, 2], hinges[idx, 3]
-        _, gi, gj, gk, gl = bending(x[h0], x[h1], x[h2], x[h3], bending_weight[idx], False, True)
+        _, gi, gj, gk, gl = bending(x[h0], x[h1], x[h2], x[h3], bending_weight[idx],
+                                    hinge_state(bending_state, idx), False, True)
         wp.atomic_add(gradient, h0, gi)
         wp.atomic_add(gradient, h1, gj)
         wp.atomic_add(gradient, h2, gk)
@@ -722,6 +779,7 @@ class EnergyTrajectory:
     area: wp.array[float]
     hinges: wp.array2d[wp.int32]
     bending_weight: wp.array[float]
+    bending_state: wp.array[wp.vec3]
     edges: wp.array2d[wp.int32]
     vertices: wp.array[wp.int32]
     face_ids: wp.array[wp.int32]
@@ -752,7 +810,7 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
         stretching_energy(index, t.x, t.faces, t.dm, t.area, t.mu, t.bulk,
                           t.slope, t.values, t.gradients, gradients)
     if index < t.hinges.shape[0]:
-        bending_energy(index, t.x, t.hinges, t.bending_weight, t.values, t.gradients, gradients)
+        bending_energy(index, t.x, t.hinges, t.bending_weight, t.bending_state, t.values, t.gradients, gradients)
     if t.cloth_k != 0.0 and index < t.vertices.shape[0] + t.first_edges.shape[0]:
         cloth_energy(index, t.vertices.shape[0], t.x, t.current, t.faces, t.edges, t.vertices,
                      t.face_ids, t.first_edges, t.second_edges, t.cloth_radius, t.cloth_k,
@@ -780,7 +838,8 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
         wp.atomic_add(t.summed_gradient, k, g2)
     if index < t.hinges.shape[0]:
         h0, h1, h2, h3 = t.hinges[index, 0], t.hinges[index, 1], t.hinges[index, 2], t.hinges[index, 3]
-        _, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index], False, True)
+        _, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index],
+                                    hinge_state(t.bending_state, index), False, True)
         wp.atomic_add(t.summed_gradient, h0, gi)
         wp.atomic_add(t.summed_gradient, h1, gj)
         wp.atomic_add(t.summed_gradient, h2, gk)
@@ -824,7 +883,8 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
         wp.atomic_add(t.summed_gradient, k, g2)
     if index < t.hinges.shape[0]:
         h0, h1, h2, h3 = t.hinges[index, 0], t.hinges[index, 1], t.hinges[index, 2], t.hinges[index, 3]
-        value, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index], True, True)
+        value, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index],
+                                        hinge_state(t.bending_state, index), True, True)
         e_sum += value
         wp.atomic_add(t.summed_gradient, h0, gi)
         wp.atomic_add(t.summed_gradient, h1, gj)

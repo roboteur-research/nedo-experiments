@@ -64,6 +64,7 @@ class Solver:
         self._launcher = KernelLauncher()
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
+        self.base_energy = base_energy  # owns the plastic bending state, whatever wraps it in `self.energy`
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
         if detector is not None:
             detector.model = model
@@ -278,6 +279,7 @@ class Solver:
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
         if velocity is None:
             velocity = (state.candidate - state.positions) / self.model.config.dt
+        self.base_energy.plastic_flow(state.candidate)
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
         state.positions = state.candidate.detach()
@@ -357,6 +359,7 @@ class Solver:
             )
             terms = scalar_terms(raw_terms)
             dt = self.model.config.dt
+            self.base_energy.plastic_flow(graph.state.candidate)
             graph.state.previous_velocity.copy_(graph.state.velocity)
             graph.state.velocity.copy_((graph.state.candidate - graph.state.positions) / dt)
             graph.state.positions.copy_(graph.state.candidate)

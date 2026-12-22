@@ -219,8 +219,141 @@ def _layered_beam_scene(plan: dict, device) -> Scene:
     )
 
 
+def _sheet(n: int, side: float, height: float):
+    """Flat n x n square sheet in the xz-plane, centred on the y-axis."""
+    u = np.linspace(-side / 2, side / 2, n)
+    x, z = np.meshgrid(u, u, indexing="ij")
+    vertices = np.stack((x, np.full_like(x, height), z), axis=-1).reshape(-1, 3)
+    a = np.arange(n * n).reshape(n, n)[:-1, :-1].ravel()
+    b = a + n
+    faces = np.stack((np.stack((a, b + 1, b), 1), np.stack((a, a + 1, b + 1), 1)), 1).reshape(-1, 3)
+    return vertices, faces
+
+
+def _ramp(t: float, start: float, seconds: float) -> float:
+    """Quintic smoothstep from 0 at `start` to 1 at `start + seconds`."""
+    f = float(np.clip((t - start) / seconds, 0.0, 1.0))
+    return 6 * f**5 - 15 * f**4 + 10 * f**3
+
+
+def _kinematic_scene(sheet, parts, offsets_at, duration, device) -> Scene:
+    """Sheet plus rigid collider `parts` (trimeshes); `offsets_at(t)` gives one translation per part."""
+    vertices, faces = sheet
+    rest = _to_tensor(vertices, device)
+    part_vertices = [_to_tensor(part.vertices, device) for part in parts]
+    starts = np.cumsum([0] + [len(part.vertices) for part in parts[:-1]])
+    body_faces = _to_tensor(np.concatenate([part.faces + s for part, s in zip(parts, starts)]), device, torch.long)
+
+    def body_at(t: float) -> torch.Tensor:
+        return torch.cat([v + v.new_tensor(o) for v, o in zip(part_vertices, offsets_at(t))])
+
+    return Scene.procedural(
+        rest=rest,
+        faces=_to_tensor(faces, device, torch.long),
+        positions=rest.clone(),
+        velocity=torch.zeros_like(rest),
+        components=np.zeros(len(rest), dtype=np.int64),
+        body_faces=body_faces,
+        times=np.array([0.0, duration]),
+        body_at=body_at,
+        device=device,
+    )
+
+
+def _cup_scene(scene: dict, device) -> Scene:
+    """A punch presses a sheet through a ring and retracts: a plastic sheet keeps the cup."""
+    tube, punch_radius = scene["ring_tube"], scene["punch_radius"]
+    top = scene["ring_height"] + tube
+    ring = trimesh.creation.torus(scene["ring_radius"], tube, major_sections=64, minor_sections=24)
+    ring.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [1, 0, 0]))
+    punch = trimesh.creation.icosphere(subdivisions=4, radius=punch_radius)
+    press, hold, retract = scene["press_seconds"], scene["hold_seconds"], scene["retract_seconds"]
+    clearance = scene["punch_clearance"]
+
+    def offsets_at(t: float):
+        down = _ramp(t, scene["settle_seconds"], press) - _ramp(t, scene["settle_seconds"] + press + hold, retract)
+        return [(0.0, scene["ring_height"], 0.0),
+                (0.0, top + clearance + punch_radius - down * (clearance + scene["punch_depth"]), 0.0)]
+
+    duration = scene["settle_seconds"] + press + hold + retract + scene["rest_seconds"]
+    sheet = _sheet(scene["resolution"], scene["side"], top + scene["sheet_gap"])
+    return _kinematic_scene(sheet, [ring, punch], offsets_at, duration, device)
+
+
+def _crumple_scene(scene: dict, device) -> Scene:
+    """Four walls and a lid close on a sheet lying on the ground, then open: a plastic sheet stays a wad."""
+    reach, thick = scene["wall_reach"], scene["wall_thickness"]
+
+    def box(extents, centre):
+        part = trimesh.creation.box(extents=extents)
+        part.apply_translation(centre)
+        return part
+
+    # Each part is built with its working face on the origin plane; offsets_at slides it along its normal.
+    parts = [
+        box([2 * reach, thick, 2 * reach], [0, -thick / 2, 0]),  # ground, top face y = 0
+        box([thick, reach, 2 * reach], [thick / 2, reach / 2 - thick, 0]),  # +x wall, inner face x = 0
+        box([thick, reach, 2 * reach], [-thick / 2, reach / 2 - thick, 0]),  # -x wall
+        box([2 * reach, reach, thick], [0, reach / 2 - thick, thick / 2]),  # +z wall
+        box([2 * reach, reach, thick], [0, reach / 2 - thick, -thick / 2]),  # -z wall
+        box([2 * reach, thick, 2 * reach], [0, thick / 2, 0]),  # lid, bottom face y = 0
+    ]
+    squeeze, press, hold, release = (scene[k] for k in ("squeeze_seconds", "press_seconds", "hold_seconds",
+                                                        "release_seconds"))
+    t_press = scene["settle_seconds"] + squeeze
+    t_release = t_press + press + hold
+
+    def offsets_at(t: float):
+        opened = _ramp(t, t_release, release)
+        closed = _ramp(t, scene["settle_seconds"], squeeze) * (1.0 - opened)
+        half = 0.5 * (scene["box_start"] + (scene["box_end"] - scene["box_start"]) * closed)
+        lid = scene["lid_start"] + (scene["lid_end"] - scene["lid_start"]) * _ramp(t, t_press, press) * (1.0 - opened)
+        lid += opened * reach  # lift the lid out of view once released
+        return [(0, 0, 0), (half, 0, 0), (-half, 0, 0), (0, 0, half), (0, 0, -half), (0, lid, 0)]
+
+    vertices, faces = _sheet(scene["resolution"], scene["side"], scene["sheet_height"])
+    rng = np.random.default_rng(scene["seed"])
+    vertices[:, 1] += rng.uniform(-1.0, 1.0, len(vertices)) * scene["sheet_noise"]  # break the buckling symmetry
+    duration = t_release + release + scene["rest_seconds"]
+    return _kinematic_scene((vertices, faces), parts, offsets_at, duration, device)
+
+
+def _can_scene(scene: dict, device) -> Scene:
+    """A plate crushes an upright open tube against the ground and lifts: a plastic shell stays crushed.
+    Needs material.bend_rest_shape, or the tube's own curvature counts as bending strain."""
+    sections, rows, radius, height = scene["sections"], scene["rows"], scene["radius"], scene["height"]
+    theta = np.arange(sections) * (2 * np.pi / sections)
+    y = scene["gap"] + np.linspace(0.0, height, rows)
+    ring = np.stack((radius * np.cos(theta), np.zeros(sections), radius * np.sin(theta)), axis=-1)
+    vertices = (ring[None] + np.stack((np.zeros(rows), y, np.zeros(rows)), axis=-1)[:, None]).reshape(-1, 3)
+    a = (np.arange(rows - 1)[:, None] * sections + np.arange(sections)[None]).ravel()
+    b = (np.arange(rows - 1)[:, None] * sections + (np.arange(sections)[None] + 1) % sections).ravel()
+    faces = np.concatenate((np.stack((a, a + sections, b + sections), 1), np.stack((a, b + sections, b), 1)))
+
+    reach, thick = scene["plate_side"], scene["plate_thickness"]
+    ground = trimesh.creation.box(extents=[reach, thick, reach])
+    ground.apply_translation([0, -thick / 2, 0])
+    plate = trimesh.creation.box(extents=[reach, thick, reach])
+    plate.apply_translation([0, thick / 2, 0])  # bottom face y = 0
+    top = scene["gap"] + height + scene["gap"]
+    press, hold, lift = scene["press_seconds"], scene["hold_seconds"], scene["lift_seconds"]
+
+    def offsets_at(t: float):
+        down = _ramp(t, scene["settle_seconds"], press) - _ramp(t, scene["settle_seconds"] + press + hold, lift)
+        return [(0, 0, 0), (0, top - down * (top - scene["crushed_height"]), 0)]
+
+    duration = scene["settle_seconds"] + press + hold + lift + scene["rest_seconds"]
+    return _kinematic_scene((vertices, faces), [ground, plate], offsets_at, duration, device)
+
+
 def generated_scene(plan: dict, directory, dt: float, device) -> Scene:
     kind = plan["scene"]["type"]
+    if kind == "can":
+        return _can_scene(plan["scene"], device)
+    if kind == "cup":
+        return _cup_scene(plan["scene"], device)
+    if kind == "crumple":
+        return _crumple_scene(plan["scene"], device)
     if kind == "cloth_sphere":
         return _cloth_sphere_scene(plan["scene"], device)
     if kind == "twist":

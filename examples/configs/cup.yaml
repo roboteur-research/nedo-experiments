@@ -1,0 +1,39 @@
+base_config: ../../config.yaml
+material:
+  density: 0.2
+  tri_ke: 30.0
+  tri_ka: 60.0
+  edge_ke: 0.03
+  friction: 0.05
+  cloth_friction: 0.4
+  bend_yield: 0.02
+  bend_hardening: 0.3
+physics:
+  body_contact_radius: 0.005
+  body_contact_stiffness: 3000.0
+solver:
+  iterations: 25
+  query_radius: 0.006
+save_stride: 5
+check_stride: 60
+scene:
+  type: cup
+  side: 0.2
+  resolution: 41
+  ring_radius: 0.06
+  ring_tube: 0.012
+  ring_height: 0.1
+  sheet_gap: 0.008
+  punch_radius: 0.035
+  punch_clearance: 0.015
+  punch_depth: 0.05
+  settle_seconds: 0.3
+  press_seconds: 1.0
+  hold_seconds: 0.3
+  retract_seconds: 0.7
+  rest_seconds: 1.5
+render:
+  center: [0, 0.1, 0]
+  parallel_scale: 0.16
+  direction: [2.0, 1.6, 3.0]
+  body_opacity: 0.25

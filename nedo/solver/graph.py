@@ -16,6 +16,7 @@ import warp as wp
 
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
+from ..energy.kernels import plastic_flow
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 from ..warp_utils import from_torch, stream_from_torch
 
@@ -61,6 +62,15 @@ def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3],
     previous_velocity[i] = velocity[i]
     velocity[i] = (candidate[i] - positions[i]) / dt
     positions[i] = candidate[i]
+
+
+@wp.kernel(enable_backward=False)
+def _maybe_plastic_flow(candidate: wp.array[wp.vec3], hinges: wp.array2d[wp.int32], states: wp.array[wp.vec3],
+                        status: wp.array[int], finish_flag: wp.array[int], total_iters: int):
+    # Same gate as `_maybe_finish`; must run before it only by convention (it reads `candidate`, which finish keeps).
+    if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
+        return
+    plastic_flow(wp.tid(), candidate, hinges, states)
 
 
 @wp.kernel
@@ -275,6 +285,20 @@ class IterationGraph:
 
     def _launch_finish(self):
         state = self.state
+        base = self.solver.base_energy
+        if base.plastic:
+            wp.launch(
+                _maybe_plastic_flow,
+                len(base.bending_state),
+                inputs=[
+                    from_torch(state.candidate, dtype=wp.vec3),
+                    base.static[4],
+                    base.bending_state_wp,
+                    self.status_wp,
+                    self.finish_flag_wp,
+                    int(self.solver.config.iterations),
+                ],
+            )
         wp.launch(
             _maybe_finish,
             len(state.positions),

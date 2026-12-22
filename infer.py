@@ -71,8 +71,12 @@ def hold_final_pose(scene: Scene, seconds: float):
     scene.times = np.append(scene.times, scene.times[-1] + seconds)
 
 
-def load_plan_and_scene(path: Path, device: torch.device):
+def load_plan_and_scene(path: Path, device: torch.device, overrides=()):
     plan = yaml.safe_load(path.read_text()) or {}
+    for item in overrides:  # "section.key=value", value parsed as YAML
+        keys, value = item.split("=", 1)
+        section, key = keys.split(".")
+        plan.setdefault(section, {})[key] = yaml.safe_load(value)
     config = load_config(path.parent / plan["base_config"])
     config = replace(
         config,
@@ -174,11 +178,11 @@ class RolloutRecorder:
 
 
 def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
-                collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None):
+                collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None, overrides=()):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
-    plan, config, scene = load_plan_and_scene(path, device)
+    plan, config, scene = load_plan_and_scene(path, device, overrides)
 
     if collision_backend is not None:
         config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
@@ -270,7 +274,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
 
     out = output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    (out / "plan.yaml").write_text(path.read_text())
+    (out / "plan.yaml").write_text(yaml.safe_dump(plan, sort_keys=False) if overrides else path.read_text())
 
     started = time.monotonic()
     state = State(scene.positions.clone(), scene.velocity.clone())
@@ -363,6 +367,8 @@ def main():
     parser.add_argument("--body-membrane-stiffness", type=float, default=800.0)
     parser.add_argument("--body-regularization", choices=("membrane", "laplacian", "none"), default="membrane")
     parser.add_argument("--body-query-radius-scale", type=float, default=1.2)
+    parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                        help="Override a scene YAML entry, e.g. --set material.bend_yield=0.02 (repeatable)")
     args = parser.parse_args()
     if args.deformable_body is True:
         db_cfg = DeformableBodyConfig(
@@ -377,7 +383,7 @@ def main():
         db_cfg = None
     run_rollout(
         args.config, args.weights, args.output,
-        collision_backend=args.collision_backend, deformable_body=db_cfg,
+        collision_backend=args.collision_backend, deformable_body=db_cfg, overrides=args.set,
     )
 
 

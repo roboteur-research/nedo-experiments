@@ -10,8 +10,10 @@ from .kernels import (
     cloth_ee_gradient,
     cloth_vt_gradient,
     elasticity_gradient,
+    hinge_angles,
     physical_energy,
     physical_values,
+    plastic_update,
     vertex_gradient,
     weighted_gradients,
 )
@@ -131,6 +133,33 @@ class Energy:
         )
         self.static = [from_torch(tensor) for tensor in self._static_tensors]
 
+        # Elastoplastic bending. `bending_state[h]` = (rest angle, yield half-width, hardening); it is the only
+        # material state that evolves: `plastic_flow` commits the plastic increment at the end of each step.
+        # It lives here, not in State, so one Energy serves one trajectory. None = flat rest, elastic.
+        material = model.material
+        self.bending_state = None
+        self.bending_state_wp = self._empty_grad_1d
+        self.plastic = material.bend_yield is not None
+        if self.has_cloth_elasticity and (self.plastic or material.bend_rest_shape):
+            state = model.rest.new_zeros((len(model.bending_indices), 3))
+            if material.bend_rest_shape:
+                angles = model.rest.new_zeros(len(state))
+                wp.launch(hinge_angles, len(state), inputs=[
+                    from_torch(model.rest.contiguous(), dtype=wp.vec3), self.static[4], from_torch(angles)])
+                state[:, 0] = angles
+            state[:, 1] = material.bend_yield if self.plastic else 1.0e30
+            state[:, 2] = material.bend_hardening
+            self.bending_state = state.contiguous()
+            self.bending_state_wp = from_torch(self.bending_state, dtype=wp.vec3)
+
+    @torch.no_grad()
+    def plastic_flow(self, positions):
+        """Commit the plastic bending increment at the converged end-of-step `positions`."""
+        if self.plastic:
+            with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+                self.launcher.launch(plastic_update, len(self.bending_state),
+                                     inputs=[(positions, wp.vec3), self.static[4], self.bending_state_wp])
+
     def _body_arrays(self, contact):
         if contact is None:
             return [self._empty_planes, self._empty_planes, self._empty_planes]
@@ -155,6 +184,7 @@ class Energy:
         material = self.model.material
         traj = EnergyTrajectory()
         traj.mass, traj.faces, traj.dm, traj.area, traj.hinges, traj.bending_weight, traj.edges = self.static
+        traj.bending_state = self.bending_state_wp
         traj.points, traj.body_displacement, traj.normals = self._body_arrays(contact)
         traj.vertices, traj.face_ids, traj.first_edges, traj.second_edges = self._pair_arrays(pairs)
         traj.summed_gradient = self._empty_grad_1d
@@ -243,7 +273,8 @@ class Energy:
                 self.launcher.launch(
                     elasticity_gradient,
                     elastic_count,
-                    inputs=[x, faces, dm, area, hinges, bending_weight, material.tri_ke, bulk, slope, grad_arg],
+                    inputs=[x, faces, dm, area, hinges, bending_weight, self.bending_state_wp,
+                            material.tri_ke, bulk, slope, grad_arg],
                 )
             if cloth_pairs is not None and cloth_k != 0.0:
                 counts = self._empty_counts if pair_counts is None else pair_counts

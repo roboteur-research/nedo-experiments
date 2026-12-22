@@ -494,7 +494,7 @@ class _DeformableBodyGraph:
         elastic_count = max(len(solver.model.faces), len(solver.model.bending_indices))
         if elastic_count:
             wp.launch(elasticity_gradient, elastic_count, inputs=[
-                self.cloth_curr_wp, faces, dm, area, hinges, bending_weight,
+                self.cloth_curr_wp, faces, dm, area, hinges, bending_weight, base_energy.bending_state_wp,
                 float(mat.tri_ke), float(bulk), float(slope), self.cloth_grad_wp,
             ])
         if self.stitch is not None:
@@ -656,6 +656,7 @@ class DeformableBody:
 
         self._empty_hinges = from_torch(torch.empty((0, 4), dtype=torch.int32, device=self.device))
         self._empty_bweight = from_torch(torch.empty(0, dtype=torch.float32, device=self.device))
+        self._empty_bstate = from_torch(torch.empty((0, 3), dtype=torch.float32, device=self.device), dtype=wp.vec3)
         self._att_surf_ids_wp = self._att_bary_wp = self._att_offsets_wp = None
         if attachments is not None and attachments[0].numel():
             remapped = local_map[attachments[0]]
@@ -765,7 +766,7 @@ class DeformableBody:
             slope_b = (bulk_b * (1.0e-10 - 1.0) - k_reg) / 2.0e-10
             wp.launch(elasticity_gradient, len(self.surf_faces), inputs=[
                 body_curr_wp, self.surf_faces_wp, body_dm_wp, body_area_wp,
-                self._empty_hinges, self._empty_bweight, k_reg, bulk_b, slope_b, body_grad_wp,
+                self._empty_hinges, self._empty_bweight, self._empty_bstate, k_reg, bulk_b, slope_b, body_grad_wp,
             ])
         elif reg == "laplacian" and k_reg > 0.0:
             wp.launch(_body_laplacian_gradient, len(self.surf_edges),

@@ -21,6 +21,9 @@ class Material:
     edge_ke: float = 1e-3  # 0.5 * edge_ke * rest_length * angle^2
     friction: float = 0.6
     cloth_friction: float | None = None
+    bend_yield: float | None = None  # initial yield angle [rad] of a hinge; None = elastic bending
+    bend_hardening: float = 0.0  # linear isotropic hardening coefficient H (dimensionless)
+    bend_rest_shape: bool = False  # rest dihedral angles from the rest mesh instead of flat
 
 
 @dataclass(frozen=True)
