@@ -427,6 +427,8 @@ network at K = 8–15, better at 30 (also without franka), 8 % behind at K = 5, 
 The drape rests at 0.005–0.009 mm/s (released 0.013–0.032). Curve at K = 15: 0.53 / 0.30 / 0.27 / 0.24 at
 250k / 500k / 750k / 1M. So the shipped 500k recipe is not what produced the release; use 1M as the baseline
 recipe. One crash in ~2M training steps (CUDA illegal memory access at step 665,600, resumed fine; cause unknown).
+The pristine upstream code on the same 500k recipe (`outputs/train-upstream`) scores 2.23 / 0.87 / 0.68 / 0.33 /
+0.127, inside the spread of our two runs: our engine changes cost nothing in training (to within ~10 %).
 
 Recipe experiments (branch `train-exp`, checkout `.cache/wt-trainexp`; options `train.material_log`,
 `train.tri_ka_ratio`, per-episode log `episodes.jsonl`), 500k steps each, against the two 500k re-runs:
