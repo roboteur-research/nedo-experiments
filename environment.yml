@@ -13,3 +13,6 @@ dependencies:
       - warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.18.0/warp_lang-1.18.0%2Bcu12-py3-none-manylinux_2_28_x86_64.whl
       - smplx==0.1.28
       - trimesh==5.1.1
+      - pyvista==0.49.3
+      - imageio-ffmpeg==0.8.2
+      - viser==1.1.1

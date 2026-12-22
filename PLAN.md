@@ -11,8 +11,8 @@ through contact. Newton PR not used.
 
 - [x] Explore and benchmark both codebases (CODE.md).
 - [x] Elastoplastic bending + rest-shape bending; scenes `cup`, `crumple`, `can`; unit tests.
-- [ ] Interactive loop: live viewer driving the captured step graph, real frame pacing, mouse interaction.
-  Needs a viewer dependency — ask first.
+- [x] Interactive viewer (`view.py`, viser): real-time pacing, mouse pull, gizmo-driven probe collider.
+  Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
 - [ ] Cloth + tets in one scene (today a scene is one or the other), so soft bodies and sheets interact.
 - [ ] Rigid coupling: two-way contact between NeDO deformables and MuJoCo bodies. Today colliders are
   kinematic meshes with no force feedback.

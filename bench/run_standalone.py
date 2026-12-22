@@ -1,6 +1,6 @@
 """Run standalone NeDO example configs sequentially; summarise status and throughput.
 
-Run with ext/nedo-standalone/.venv python, CUDA_VISIBLE_DEVICES set.
+Run with the root .venv python, CUDA_VISIBLE_DEVICES set.
 Usage: run_standalone.py [--weights CKPT] [--out DIR] [--render] [names...]
 
 Throughput is taken from metrics.jsonl (wall seconds at every check_stride), so it includes
@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-REPO = Path(__file__).resolve().parent.parent  # our engine (vendored standalone); run with its ext venv python
+REPO = Path(__file__).resolve().parent.parent  # our engine (vendored standalone)
 ORDER = ["cup", "crumple", "can", "beam-mass-ratio", "beam-stiffness-ratio", "teapot-flat", "teapot-random", "twist", "sphere", "franka",
          "jump", "rumba", "ballet", "two-layers", "squishy-ball", "breakdancing", "basketball", "kick"]
 

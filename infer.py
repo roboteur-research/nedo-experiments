@@ -177,143 +177,168 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
+class Simulation:
+    """A loaded scene, built and ready to step.
+
+    `state` is the deformable state (vertices in the solver's Morton order; `inv_perm` maps back to the scene's).
+    `body` holds the collider vertices at the current frame: the scene's schedule, or the co-simulated soft body.
+    """
+
+    def __init__(self, plan: dict, config, scene: Scene, checkpoint_path: Path, *,
+                 deformable_body: DeformableBodyConfig | bool | None = None):
+        device = scene.rest.device
+        self.plan, self.config, self.scene = plan, config, scene
+        weights = inference_weights(load_checkpoint(checkpoint_path))
+        network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
+        network.load_state_dict(weights["network"])
+
+        self.orig_faces = scene.faces
+        self.orig_components = scene.components
+        perm, self.inv_perm = reorder_scene(scene)
+        if plan.get("exclude_hand_contact"):
+            if scene.body_faces_without_hands is None:
+                raise ValueError("exclude_hand_contact requires body_triangles_without_hands in body.npz")
+            collision_faces = scene.body_faces_without_hands
+        else:
+            collision_faces = scene.body_faces
+
+        self.skin = None
+        self.face_components = None
+        if scene.tets is not None:
+            tet_material = TetMaterial(**(plan.get("material") or {}))
+            model = TetModelBuilder(
+                scene.rest,
+                scene.tets,
+                pinned=scene.pin_mask,
+                tet_density=scene.tet_density,
+                tet_stiffness_scale=scene.tet_stiffness_scale,
+            ).build(tet_material, config.physics, filter_rings=config.solver.filter_rings)
+            if scene.skin_tets is not None:
+                self.skin = (scene.skin_tets, scene.skin_weights)
+                self.orig_faces = scene.skin_faces
+                self.orig_components = np.zeros(len(scene.skin_tets), dtype=np.int64)
+            else:
+                self.orig_faces = perm[model.faces] if perm is not None else model.faces
+                if scene.tet_components is not None:
+                    self.face_components = scene.tet_components[model.face_tet_ids.cpu().numpy()]
+        else:
+            model = ModelBuilder(
+                scene.rest,
+                scene.faces,
+                pinned=scene.pin_mask,
+                stitches=(scene.stitch_indices, scene.stitch_ratios),
+            ).build(config.material, config.physics, filter_rings=config.solver.filter_rings)
+        solver = Solver(
+            model,
+            network,
+            collision_faces,
+            config=config.solver,
+            prescribe_pins=scene.prescribe_before_step,
+        )
+        solver.energy = with_scene_constraints(solver.energy, scene, plan)
+
+        self.has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
+        has_attachments = self.has_attachments
+        previous_body = scene.body_at(0)
+        joint_body = None
+        plan_db = plan.get("deformable_body")
+        use_db = (
+            deformable_body is not False
+            and (deformable_body is not None or (plan_db is not None and plan_db is not False))
+        )
+        if use_db:
+            db_cfg = (
+                deformable_body
+                if isinstance(deformable_body, DeformableBodyConfig)
+                else DeformableBodyConfig(**(plan_db if isinstance(plan_db, dict) else {}))
+            )
+            attachments = (
+                (scene.attachment_body_ids, scene.attachment_barycentric, scene.attachment_offsets)
+                if has_attachments
+                else None
+            )
+            joint_body = DeformableBody(
+                solver,
+                previous_body,
+                collision_faces,
+                db_cfg,
+                scene.targets if has_attachments else None,
+                attachments=attachments,
+            )
+        elif "body_motion" in plan:
+            joint_body = JointBody(
+                solver,
+                previous_body,
+                collision_faces,
+                JointBodyConfig(**plan["body_motion"]),
+                scene.targets if has_attachments else None,
+            )
+        self.model, self.solver, self.joint_body = model, solver, joint_body
+        self.dt = config.physics.dt
+        self.state = State(scene.positions.clone(), scene.velocity.clone())
+        self.body = self._scheduled_body = previous_body
+        # Whole-batch graph replay needs the plain or the deformable-body solver; JointBody steps one at a time.
+        self.can_batch = (joint_body is None or isinstance(joint_body, DeformableBody)) and solver.config.cuda_graph
+
+    @torch.no_grad()
+    def advance(self, steps: int, *, measure: bool = False) -> dict:
+        """Step `steps` time steps along the scene's collider/pin schedule; energy terms of the last if `measure`."""
+        scene, solver, joint_body, state = self.scene, self.solver, self.joint_body, self.state
+        controls = []
+        for frame in range(state.frame + 1, state.frame + steps + 1):
+            t = frame * self.dt
+            body = scene.body_at(t)
+            pins = scene.pins_at(t).to(body.device) if solver.has_pins else None
+            att = scene.targets(body) if self.has_attachments and joint_body is None else None
+            controls.append(Control(self._scheduled_body, body, pins, att))
+            self._scheduled_body = body
+        if joint_body is None:
+            terms = solver.step_many(state, controls, compute_last_energy=measure)
+            self.body = self._scheduled_body
+        elif isinstance(joint_body, DeformableBody):
+            terms = joint_body.step_many(state, controls, compute_last_energy=measure)
+            self.body = joint_body.positions
+        else:
+            for index, control in enumerate(controls, 1):
+                terms = joint_body.step(state, control, compute_energy=measure and index == len(controls))
+            self.body = joint_body.positions
+        return terms
+
+
 def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
                 collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None, overrides=()):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
-    device = resolve_device()
-    plan, config, scene = load_plan_and_scene(path, device, overrides)
-
+    plan, config, scene = load_plan_and_scene(path, resolve_device(), overrides)
     if collision_backend is not None:
         config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
-
-    weights = inference_weights(load_checkpoint(checkpoint_path))
-    network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
-    network.load_state_dict(weights["network"])
-
-    orig_faces = scene.faces
-    orig_components = scene.components
-    perm, inv_perm = reorder_scene(scene)
-    if plan.get("exclude_hand_contact"):
-        if scene.body_faces_without_hands is None:
-            raise ValueError("exclude_hand_contact requires body_triangles_without_hands in body.npz")
-        collision_faces = scene.body_faces_without_hands
-    else:
-        collision_faces = scene.body_faces
-
-    skin = None
-    face_components = None
-    if scene.tets is not None:
-        tet_material = TetMaterial(**(plan.get("material") or {}))
-        model = TetModelBuilder(
-            scene.rest,
-            scene.tets,
-            pinned=scene.pin_mask,
-            tet_density=scene.tet_density,
-            tet_stiffness_scale=scene.tet_stiffness_scale,
-        ).build(tet_material, config.physics, filter_rings=config.solver.filter_rings)
-        if scene.skin_tets is not None:
-            skin = (scene.skin_tets, scene.skin_weights)
-            orig_faces = scene.skin_faces
-            orig_components = np.zeros(len(scene.skin_tets), dtype=np.int64)
-        else:
-            orig_faces = perm[model.faces] if perm is not None else model.faces
-            if scene.tet_components is not None:
-                face_components = scene.tet_components[model.face_tet_ids.cpu().numpy()]
-    else:
-        model = ModelBuilder(
-            scene.rest,
-            scene.faces,
-            pinned=scene.pin_mask,
-            stitches=(scene.stitch_indices, scene.stitch_ratios),
-        ).build(config.material, config.physics, filter_rings=config.solver.filter_rings)
-    solver = Solver(
-        model,
-        network,
-        collision_faces,
-        config=config.solver,
-        prescribe_pins=scene.prescribe_before_step,
-    )
-    solver.energy = with_scene_constraints(solver.energy, scene, plan)
-
-    has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
-    previous_body = scene.body_at(0)
-    joint_body = None
-    plan_db = plan.get("deformable_body")
-    use_db = (
-        deformable_body is not False
-        and (deformable_body is not None or (plan_db is not None and plan_db is not False))
-    )
-    if use_db:
-        db_cfg = (
-            deformable_body
-            if isinstance(deformable_body, DeformableBodyConfig)
-            else DeformableBodyConfig(**(plan_db if isinstance(plan_db, dict) else {}))
-        )
-        attachments = (
-            (scene.attachment_body_ids, scene.attachment_barycentric, scene.attachment_offsets)
-            if has_attachments
-            else None
-        )
-        joint_body = DeformableBody(
-            solver,
-            previous_body,
-            collision_faces,
-            db_cfg,
-            scene.targets if has_attachments else None,
-            attachments=attachments,
-        )
-    elif "body_motion" in plan:
-        joint_body = JointBody(
-            solver,
-            previous_body,
-            collision_faces,
-            JointBodyConfig(**plan["body_motion"]),
-            scene.targets if has_attachments else None,
-        )
+    sim = Simulation(plan, config, scene, checkpoint_path, deformable_body=deformable_body)
+    model, solver, joint_body, state = sim.model, sim.solver, sim.joint_body, sim.state
 
     out = output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
     (out / "plan.yaml").write_text(yaml.safe_dump(plan, sort_keys=False) if overrides else path.read_text())
 
     started = time.monotonic()
-    state = State(scene.positions.clone(), scene.velocity.clone())
-    dt = config.physics.dt
+    dt = sim.dt
     save_stride = plan["save_stride"]
     check_stride = plan["check_stride"]
     steps = plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7)))
     max_frames = 1 + (steps + save_stride - 1) // save_stride
     recorder = RolloutRecorder(
-        max_frames, state.positions.shape, previous_body.shape, inv_perm=inv_perm, skin=skin,
+        max_frames, state.positions.shape, sim.body.shape, inv_perm=sim.inv_perm, skin=sim.skin,
     )
-    recorder.record(state.frame, state.positions, previous_body)
+    recorder.record(state.frame, state.positions, sim.body)
 
     failure = None
-    can_batch = (joint_body is None or isinstance(joint_body, DeformableBody)) and solver.config.cuda_graph
-    strides = (save_stride, check_stride) if can_batch else (1,)
+    strides = (save_stride, check_stride) if sim.can_batch else (1,)
     try:
         while state.frame < steps:
             start = state.frame
             step = min(min((start // stride + 1) * stride for stride in strides), steps)
-            controls = []
-            for frame in range(start + 1, step + 1):
-                t = frame * dt
-                body = scene.body_at(t)
-                pins = scene.pins_at(t).to(device) if solver.has_pins else None
-                att = scene.targets(body) if has_attachments and joint_body is None else None
-                controls.append(Control(previous_body, body, pins, att))
-                previous_body = body
-
             measure_step = step % check_stride == 0 or step == steps
-            with torch.no_grad():
-                if joint_body is None:
-                    terms = solver.step_many(state, controls, compute_last_energy=measure_step)
-                elif isinstance(joint_body, DeformableBody):
-                    terms = joint_body.step_many(state, controls, compute_last_energy=measure_step)
-                    body = joint_body.positions
-                else:
-                    terms = joint_body.step(state, controls[0], compute_energy=measure_step)
-                    body = joint_body.positions
+            terms = sim.advance(step - start, measure=measure_step)
+            body = sim.body
 
             if step % save_stride == 0 or step == steps:
                 recorder.record(state.frame, state.positions, body)
@@ -345,10 +370,10 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
         }
         recorder.save(
             out,
-            faces=orig_faces,
+            faces=sim.orig_faces,
             body_faces=scene.body_faces,
-            components=orig_components,
-            face_components=face_components,
+            components=sim.orig_components,
+            face_components=sim.face_components,
             dt=dt,
             save_stride=save_stride,
             result=result,
