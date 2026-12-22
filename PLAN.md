@@ -37,6 +37,10 @@ through contact. Newton PR not used.
   the first step after a rest is under-solved (step scale has to climb back).
 - [ ] A network that converges in fewer iterations: 15 leave 25–60 % of a moving step's correction undone
   (CODE.md). Fine-tune on budgets 5–15 with the remaining budget as an input, our energies in the loop.
+- [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
+  spin and bounce damping of implicit Euler (CODE.md).
+  Open before it can be a default: damping in the tets (mixed scenes break without it), the pinned stiff-membrane
+  energy gain, K ≥ 30 for clean rest; co-sim solvers and training.
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.

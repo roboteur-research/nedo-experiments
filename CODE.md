@@ -15,7 +15,10 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
-- `tests/test_{plastic,mixed,rigid,friction,damping}.py` — plain-python tests (no pytest installed), also pytest-compatible.
+- `tests/test_{plastic,mixed,rigid,friction,damping,integrator}.py` — plain-python tests (no pytest installed), also
+  pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
+- `bench/model_dynamics.py` — integrator vs solver error on bare sheets against a float64 Newton reference
+  (`INTEGRATOR=bdf2`, `KS=15,30,60` env).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
@@ -33,7 +36,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping integrator; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -52,6 +55,20 @@ Inference runs as one CUDA graph per step (`nedo/solver/graph.py`), GPU-resident
 anything that must happen every step has to be a kernel captured in that graph — host-side per-step code does not
 run in the resident path. Step logic exists three times: eager (`Solver.step`), graph (`IterationGraph`), and the
 co-sim solvers (`DeformableBody`, `JointBody`).
+
+Time integrator (`physics.integrator`, default `euler`): implicit Euler minimises |x − x̂|²_M / (2 dt²) + U(x),
+x̂ = x + dt v. `bdf2` (ours, plain solver only; `DeformableBody`, `JointBody` and training raise) minimises the same
+with dt² → β dt², β = 4/9, x̂ = 4/3 x − 1/3 x_prev + dt (8/9 v − 2/9 v_prev), and ends the step with
+v = (3 x_new − 4 x + x_prev) / (2 dt). Gravity stays in U; forces, friction (displacement over the step),
+Kelvin–Voigt damping, stick, plasticity and DAT are per step and unchanged. Mechanics:
+- `Energy.inertia_dt` (dt or ⅔ dt) is the only dt the inertia kernels see; `Solver.prepare` sets it per step,
+  so a captured graph bakes the value it was captured with.
+- The first step has no history: it is implicit Euler, run eagerly (`Solver.step`), so the graph is only
+  ever captured for BDF2 steps. `State.previous_positions` (kept for both integrators) is the history; in the graph
+  it is a resident tensor written by `_maybe_finish`.
+- `body_wrench` gets the step displacement / dt as "velocity" (friction needs the displacement). The wrench is
+  f(x_new); applied over dt it is the change of M (3 v − v_prev) / 2, which sums to the momentum change, so the
+  MuJoCo coupling stays momentum-consistent. The viewer's grab spring is a physical N/m and is unchanged.
 
 Colliders are kinematic triangle meshes (`body_at(t)` vertex positions; MuJoCo bodies are fed in the same way);
 cloth–body contact is penalty against
@@ -282,6 +299,37 @@ can keeps 6.8 cm of 12 cm (crushed to 4.5) while the elastic tube does not stay 
 
 Mixed scenes: no body vertex crosses the cloth (min clearance 1.4 mm at 2 mm contact radius, both scenes); on the
 trampoline the first ball rebounds to 0.37 m from a 0.45 m drop and both settle in the dimple.
+
+BDF2 vs implicit Euler (dt 1/300; "ref" = float64 converged solve of the same scheme; engine K = 15/30/60;
+`bench/model_dynamics.py`, the rest from scratch scripts):
+
+| check | Euler ref / K=15,30,60 | BDF2 ref / K=15,30,60 |
+|---|---|---|
+| hanging sheet 1.09 Hz, energy lost per period | 13.6 / 13.8, 13.6, 13.6 % | 0.1 / −0.2, 0.1, 0.1 % |
+| released at 10° / 60°, lost by the first return | 15.5 / 25.8 % | 0.1 / 1.1 % (engine within 0.5) |
+| 15 Hz stretch: lost per period; period (model 67.0 ms) | 86 %; 69.2 (K=15: 71.4) ms | 12 %; 69.4 (K=15: 69.5) ms |
+| 3.3 Hz transverse: lost per period | 35 % | 0.4 % |
+| free spin, angular momentum after 1 s, 10 / 20 rad/s | 0.78 / 0.53 | 1.00 / 0.99 |
+| soft ball E 5e4, kinetic energy kept by a bounce | 0.27 (0.75 at dt 1/4800) | 0.74 (0.81 at 1/4800) |
+| trampoline, first rebound / drop | 0.83, 0.91, 0.94 | 0.99, 1.14, 1.15 (energy from the 2nd ball) |
+| COM drift after 1 s spinning at 10 rad/s [mm/s] | 39, 15, 3.4 | 33, 1.9, 2.1 |
+
+What BDF2 breaks or makes worse:
+- Mixed cloth + tet scenes: the undamped soft balls invert tets on impact (21–23 steps vs 1) and DAT then lets
+  them through the sheet: trampoline ball through the sheet at ~1 s and then through the ground (every K, also at
+  dt 1/600); jelly −15 mm, rigid-trampoline −11 mm (Euler ≥ +1.35 mm). Euler at dt 1/1200 does the same, and BDF2
+  with a 10/20 sheet does not: it is the undamped model that Euler's damping hid. Needs tet damping first.
+- The pinned stiff-membrane energy gain of the solver (dynamics.md) is no longer absorbed: membrane × 4 gains
+  10–26 % in one swing (Euler: loses 1.5–3 % instead of 15.6), × 10 gains 50–60 %.
+- K = 15 is noisier: a single drape settles in 4–5 s instead of ~1 s, and in 1 of 5 runs had not settled at 8 s
+  (2.5 mm/s rms, 0.2 m/s spikes); rest floor 0.025 vs 0.013 mm/s. K ≥ 20–30 rests. K = 5 scenes (franka) end at
+  7 vs 0.7 mm/s. Stiff bending (edge_ke 0.1) rises on 171/51/13 steps of 345 (Euler 122/7/0).
+- Mechanical energy is not monotone under BDF2 even when converged (spinning sheet: 122 of 300 steps rise, by
+  ≤ 0.05 %), so "steps with an energy rise" no longer isolates solver error.
+- A soft ball resting on the ground keeps bouncing (8 Hz, reaction 0.1–2.5 × weight after 5 s; mean over 3 s =
+  weight to 0.05 %): `test_rigid`'s reaction check fails under BDF2 for that reason.
+Unchanged: gravity/free fall (BDF2 exact to 0.1 mm vs Euler's 9 mm lag), plastic shape retention (cup, can,
+crumple within run-to-run spread), static friction, all 11 example scenes run to the end.
 
 newton-neural PR for reference: 9/9 toy examples pass; matched 5-layer sphere scene 4.8–7.1 ms/step vs 2.7 ms here;
 tied to private SolverVBD internals; inference-only. Not used.

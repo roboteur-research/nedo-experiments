@@ -277,7 +277,7 @@ class IterationGraph:
             net = self.network
             # a force that inertia alone would turn into a `tolerance` displacement of the lightest vertex
             mass = solver.model.vertex_mass
-            floor = (tolerance * float(mass[mass > 0].min()) / solver.model.config.dt ** 2) ** 2
+            floor = (tolerance * float(mass[mass > 0].min()) / solver.base_energy.inertia_dt ** 2) ** 2
             self.calm_reference = torch.zeros(len(net.parts), device=device)
             self.early_exit = [tolerance, wp.from_torch(net.update_peak), wp.from_torch(net.stat), len(net.parts),
                                int(net.parts_padded), wp.from_torch(self.calm_reference), floor]

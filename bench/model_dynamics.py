@@ -12,6 +12,7 @@ The reference runs on the CPU in worker processes (32, one thread each) while th
 3 min on an idle machine, 10 on a busy one.
 
 Run: CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton .venv/bin/python bench/model_dynamics.py
+Env: INTEGRATOR=bdf2 runs the engine and the reference column with BDF2 instead of implicit Euler; KS=15,30,60.
 """
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
@@ -32,7 +33,8 @@ sys.path.insert(0, str(ROOT))
 DEV = torch.device("cpu")  # of the reference; the engine is on cuda
 WEIGHTS = ROOT / "checkpoints/2026-12-08.pt"
 CONFIG = ROOT / "examples/configs/jelly.yaml"
-KS = (15, 30, 60, 120)
+KS = tuple(int(k) for k in os.environ.get("KS", "15,30,60,120").split(","))
+SCHEME = os.environ.get("INTEGRATOR", "euler")  # the engine's physics.integrator, and the reference's scheme
 G = 9.81
 DT = 1 / 300
 # Base material (config.yaml): areal density, shear modulus, Lame lambda [N/m], hinge stiffness.
@@ -76,7 +78,7 @@ class Case:
             "scene.balls=[]", "scene.resolution=3", f"physics.dt={dt!r}", f"physics.gravity={self.gravity!r}",
             f"solver.iterations={K}", f"material.tri_ke={self.mu!r}", f"material.tri_ka={self.lam!r}",
             f"material.edge_ke={self.bend!r}", f"material.density={RHO!r}", "material.damping=0.0",
-            f"material.bend_damping={bend_damping!r}", *overrides])
+            f"material.bend_damping={bend_damping!r}", f"physics.integrator={SCHEME}", *overrides])
         tensor = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=cuda)
         pin_mask = pin_targets = None
         if self.pins is not None:
@@ -274,8 +276,9 @@ class Reference:
                 return x
             previous = size if scale == 1.0 else math.inf
         # Where the sheet is under compression the Hessian is indefinite (it wants to wrinkle) and the regularised
-        # steps only creep along that direction: accept once they are far below the engine's float32 resolution.
-        if size < 1e-9:
+        # steps only creep along that direction: accept once they are below the engine's float32 resolution
+        # (BDF2 on the stiffer pendulum sheets stalled at 9e-8 m).
+        if size < 2e-7:
             return x
         raise RuntimeError(f"reference Newton did not converge: last step {size:.3e} m")
 
@@ -291,8 +294,10 @@ class Reference:
                     target, h = x + dt * v, dt
                 else:
                     target, h = 4 / 3 * x - xs[-2] / 3 + dt * (8 / 9 * v - 2 / 9 * vs[-2]), 2 / 3 * dt
-                guess = target if step == 0 else 2 * x - xs[-2] if step == 1 else 3 * x - 3 * xs[-2] + xs[-3]
-                new = self.solve(guess, target, h)
+                # A fresh Hessian per step, from x_hat: reusing the factor (or starting from an extrapolation) made
+                # Newton stall on the 60 deg swing.
+                self._factor = None
+                new = self.solve(target, target, h)
                 v = (new - x) / dt if step == 0 else (3 * new - 4 * x + xs[-2]) / (2 * dt)
                 x = new
                 xs.append(x)
@@ -323,7 +328,8 @@ class Reference:
 
 # ---------------------------------------------------------------------------------------------------- output
 
-COLUMNS = ("theory", "IE th.", "model", "IE", *(f"K={K}" for K in KS))
+REF = "IE" if SCHEME == "euler" else "BDF2"  # the converged reference of the engine's scheme
+COLUMNS = ("theory", f"{REF} th.", "model", REF, *(f"K={K}" for K in KS))
 
 
 def section(title: str):
@@ -331,10 +337,10 @@ def section(title: str):
 
 
 def row(label: str, fmt: str = ".4f", **cells):
-    """One table row. Cells: theory (textbook, continuous time), ie_theory (closed-form implicit Euler), model,
-    ie (the reference), engine (dict K -> value)."""
-    values = {"theory": cells.get("theory"), "IE th.": cells.get("ie_theory"), "model": cells.get("model"),
-              "IE": cells.get("ie"), **{f"K={K}": v for K, v in cells.get("engine", {}).items()}}
+    """One table row. Cells: theory (textbook, continuous time), ie_theory (closed form of the scheme), model,
+    ie (the reference: the scheme, converged), engine (dict K -> value)."""
+    values = {"theory": cells.get("theory"), f"{REF} th.": cells.get("ie_theory"), "model": cells.get("model"),
+              REF: cells.get("ie"), **{f"K={K}": v for K, v in cells.get("engine", {}).items()}}
     text = lambda v: "-" if v is None else v if isinstance(v, str) else "nan" if math.isnan(v) else format(v, fmt)
     print(f"{label:58s}" + "".join(f"{text(values.get(c)):>9s}" for c in COLUMNS), flush=True)
 
@@ -356,9 +362,28 @@ def mode_fit(q, dt):
 
 
 def euler_mode(omega, dt):
-    """Implicit Euler on a linear oscillator: (period, fraction of the energy lost per period)."""
+    """The scheme (SCHEME) on a linear oscillator: (period, fraction of the energy lost per period).
+    Implicit Euler: closed form. BDF2: the principal root (2 + sqrt(1 + 2z)) / (3 - 2z), z = i omega dt."""
     theta = omega * dt
+    if SCHEME == "bdf2":
+        root = (2 + np.sqrt(1 + 2j * theta)) / (3 - 2j * theta)
+        phase = float(np.angle(root))
+        return 2 * math.pi * dt / phase, 1 - abs(root) ** (4 * math.pi / phase)
     return 2 * math.pi * dt / math.atan(theta), 1 - (1 + theta * theta) ** (-2 * math.pi / math.atan(theta))
+
+
+def scheme_fall(steps, dt=DT):
+    """Displacement under gravity alone after each step of SCHEME, from rest (BDF2: Euler first step)."""
+    x = np.zeros(steps + 1)
+    v = np.zeros(steps + 1)
+    for n in range(steps):
+        if SCHEME == "euler" or n == 0:
+            v[n + 1] = v[n] - G * dt
+            x[n + 1] = x[n] + dt * v[n + 1]
+        else:
+            x[n + 1] = 4 / 3 * x[n] - x[n - 1] / 3 + dt * (8 / 9 * v[n] - 2 / 9 * v[n - 1]) - 4 / 9 * G * dt * dt
+            v[n + 1] = (3 * x[n + 1] - 4 * x[n] + x[n - 1]) / (2 * dt)
+    return x
 
 
 def midpoint_omega(q, dt):
@@ -438,7 +463,7 @@ def check_free_flight():
     time = index * DT
     runs = {K: throw.engine(K, steps) for K in KS}
     start = centre(mass, tilted)
-    euler = start + launch * time[:, None] - np.array([0, 0.5 * G * DT**2, 0]) * (index * (index + 1))[:, None]
+    euler = start + launch * time[:, None] + np.array([0, 1.0, 0]) * scheme_fall(steps)[:, None]
     momentum = lambda vs: (mass[:, None] * vs).sum(1)
     exact_momentum = total * (launch - np.array([0, G, 0]) * time[:, None])
     row("COM fall below the straight line [m]", theory=-0.5 * G * time[-1] ** 2, ie_theory=euler[-1, 1] - start[1] - launch[1] * time[-1],
@@ -531,7 +556,7 @@ def check_pendulum():
     curtain_coordinate = lambda xs: ((mass * shape) * (xs[..., 0] - rest_state[:, 0])).sum(-1) / (mass * shape**2).sum()
     curtain_steps = lambda dt: round(1.15 / dt)
     curtain_jobs = {(scheme, dt): curtain.exact(scheme, curtain_steps(dt), dt)
-                    for scheme, dt in (("midpoint", DT), ("euler", DT), ("euler", 1 / 150), ("euler", 1 / 600))}
+                    for scheme, dt in (("midpoint", DT), (SCHEME, DT), (SCHEME, 1 / 150), (SCHEME, 1 / 600))}
 
     # (b) The hanging shape turned about the hinge and released: the default cloth from 10 and 60 degrees, then
     # stiffer materials, up to a plate (bending x 1e4, membrane x 10).
@@ -542,13 +567,13 @@ def check_pendulum():
         releases[f"{name}, {angle:g} deg"] = (
             replace(case, x0=_swung(at_rest, angle)), float(case.reference().potential_terms(at_rest).sum()))
     steps = 345
-    release_jobs = {(label, scheme): case.exact(scheme, steps) for label, (case, _) in releases.items() for scheme in ("midpoint", "euler")}
+    release_jobs = {(label, scheme): case.exact(scheme, steps) for label, (case, _) in releases.items() for scheme in ("midpoint", SCHEME)}
     yield
 
     section("2. Pendulum: the 0.3 m sheet hinged along its top edge")
     curtain_omega = midpoint_omega(curtain_coordinate(curtain_jobs["midpoint", DT].result()[0]), DT)
     for dt in (DT, 1 / 150, 1 / 600):
-        mode_rows(f"curtain mode 1, dt 1/{round(1 / dt)}", curtain_coordinate, dt, curtain_omega, curtain_jobs["euler", dt].result(),
+        mode_rows(f"curtain mode 1, dt 1/{round(1 / dt)}", curtain_coordinate, dt, curtain_omega, curtain_jobs[SCHEME, dt].result(),
                   {K: curtain.engine(K, curtain_steps(dt), dt=dt) for K in KS}, theory_omega=root / 2 * math.sqrt(G / SIDE))
     damped = {K: curtain.engine(K, curtain_steps(DT), bend_damping=0.02) for K in KS}
     row("   same at dt 1/300 with bend_damping 0.02 [%]", ".1f", engine={K: 100 * mode_fit(curtain_coordinate(xs), DT)[1] for K, (xs, _) in damped.items()})
@@ -557,7 +582,7 @@ def check_pendulum():
     for label, (case, rest_energy) in releases.items():
         reference = case.reference()
         energy_of = lambda run: reference.energy(*run) - rest_energy  # above hanging at rest
-        model, euler = (_first_swing(mass, job.result()[0], energy_of(job.result()), DT) for job in (release_jobs[label, "midpoint"], release_jobs[label, "euler"]))
+        model, euler = (_first_swing(mass, job.result()[0], energy_of(job.result()), DT) for job in (release_jobs[label, "midpoint"], release_jobs[label, SCHEME]))
         runs = {K: case.engine(K, steps) for K in KS}
         engine = {K: _first_swing(mass, run[0], energy_of(run), DT) for K, run in runs.items()}
         is_plate = "plate" in label
@@ -588,7 +613,7 @@ def check_elastic():
         x0 = taut.x0.copy()
         x0[:, axis] += amplitude * shape
         cases[name] = (replace(taut, x0=x0), axis, seconds)
-        for scheme, dt in (("midpoint", DT), ("euler", DT), ("euler", 1 / 150), ("euler", 1 / 600)):
+        for scheme, dt in (("midpoint", DT), (SCHEME, DT), (SCHEME, 1 / 150), (SCHEME, 1 / 600)):
             jobs[name, scheme, dt] = cases[name][0].exact(scheme, round(seconds / dt), dt)
     yield
 
@@ -600,7 +625,7 @@ def check_elastic():
         coordinate = lambda xs: ((mass * shape) * (xs[..., axis] - taut.x0[:, axis])).sum(-1) / (mass * shape**2).sum()
         omega = midpoint_omega(coordinate(jobs[name, "midpoint", DT].result()[0]), DT)
         for dt in (DT, 1 / 150, 1 / 600):
-            mode_rows(f"{name}, dt 1/{round(1 / dt)}", coordinate, dt, omega, jobs[name, "euler", dt].result(),
+            mode_rows(f"{name}, dt 1/{round(1 / dt)}", coordinate, dt, omega, jobs[name, SCHEME, dt].result(),
                       {K: case.engine(K, round(seconds / dt), dt=dt) for K in KS}, theory_omega=theory[name], unit="ms")
 
 
@@ -629,11 +654,11 @@ def check_rotation():
     spinning = lambda rate: Case(rest, faces, rest, travel + rate * np.stack((rest[:, 2], 0 * rest[:, 0], -rest[:, 0]), 1), gravity=TINY_G)
     variants = [(10.0, DT), (10.0, 1 / 150), (10.0, 1 / 600), (20.0, DT)]
     jobs = {(rate, dt, scheme): spinning(rate).exact(scheme, round(1 / dt), dt)
-            for rate, dt in variants for scheme in (("midpoint", "euler") if dt == DT else ("euler",))}
+            for rate, dt in variants for scheme in (("midpoint", SCHEME) if dt == DT else (SCHEME,))}
     # A closed system with nothing rigid about it: the resting sheet poked in the middle (1 m/s, 5 cm wide).
     poke = np.exp(-(rest**2).sum(1) / (2 * 0.05**2))
     poked = Case(rest, faces, rest, np.stack((0 * poke, poke, 0 * poke), 1), gravity=TINY_G)
-    jobs["poke"] = poked.exact("euler", 300)
+    jobs["poke"] = poked.exact(SCHEME, 300)
     yield
 
     reference = poked.reference()
@@ -643,10 +668,10 @@ def check_rotation():
     for rate, dt in variants:
         case, steps = spinning(rate), round(1 / dt)
         runs = {K: case.engine(K, steps, dt=dt) for K in KS}
-        euler = jobs[rate, dt, "euler"].result()
+        euler = jobs[rate, dt, SCHEME].result()
         model = jobs[rate, dt, "midpoint"].result() if dt == DT else None
         spins = {name: _spin(mass, run) for name, run in (("model", model), ("ie", euler), *runs.items()) if run is not None}
-        rigid = _euler_rigid_spin(rate, dt, steps)
+        rigid = _euler_rigid_spin(rate, dt, steps) if SCHEME == "euler" else (None, None)
         tag = f"{rate:g} rad/s, dt 1/{round(1 / dt)}"
         cells = lambda value: dict(model=value(spins["model"]) if model is not None else None, ie=value(spins["ie"]),
                                    engine={K: value(spins[K]) for K in KS})
