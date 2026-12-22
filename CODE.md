@@ -17,6 +17,11 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   illegal memory access); fewer host syncs, since every sync costs ms on a time-shared GPU — SMPL `parents`
   stays on the CPU (smplx indexed a list with it, 23 syncs per call), small host→GPU copies are pinned + async
   (`batch.device_tensor`). 32 → ~4 syncs per step; 3k–15k steps at 30–145 steps/s depending on GPU neighbours.
+  CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
+  graphs captured on that stream replay with (`CUDAGraph::reset`). The batch buckets share one capture stream, so
+  the optimizer graph (recaptured whenever the gradient tensors change, i.e. after each dynamic-path step) keeps
+  one stream of its own; a pool stream per capture wrapped onto the buckets' stream after 32 captures and crashed
+  1M-step runs (Xid 31 write fault at the workspace). `tests/test_train_bounds.py`.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
