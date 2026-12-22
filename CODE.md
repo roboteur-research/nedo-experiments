@@ -257,6 +257,11 @@ Solver (learned optimizer at the iteration counts we use):
 - A pinned sheet with a stiffer membrane gains energy, more so with more iterations (tri_ke/ka 25/50 and up;
   trampoline scenes are at 100/200).
 - Stiff bending (edge_ke 0.1 and up) and plates do not converge.
+- Stiffer cloth (`bench/stiffness_limits.py`, tri_ka = 2 tri_ke): nothing blows up to Y = 9000 N/m, but the
+  residual in motion grows with stiffness (K = 15: 0.06 / 0.18 / 0.8 / 3.3 / 13 / 38 vertex weights at
+  Y = 30 / 90 / 300 / 900 / 3000 / 9000). Statics stay right to Y = 900; at 9000 a hanging strip is 20 % short
+  even at K = 60 and jitters. 4× the iterations buys ~3× the stiffness. Low density acts like high stiffness:
+  the number that matters is about Y dt²/(ρ h²).
 
 Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real knits ~1e2–5e3, wovens
 ~1e3–1e5, recalled not looked up), a hanging metre stretches 1–3 cm, and the law softens with strain where
