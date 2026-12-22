@@ -277,13 +277,14 @@ class FusedOptimizer:
         self.pool = torch.zeros(128, dtype=torch.int64, device=device)
         self.direction = torch.zeros(padded, 4, device=device)
 
-    def __call__(self, *, gradient, history, pinned, graph):
+    def __call__(self, *, gradient, history, pinned, graph, out=None):
+        """`out` = (raw, update, log_scale) tensors to write into; allocated when None."""
         if gradient.shape[0] != 1:
             raise ValueError(f"fused inference requires batch size 1, got {gradient.shape[0]}")
         n = self.vertices
-        raw = torch.empty_like(gradient)
-        update = torch.empty_like(gradient)
-        log_scale = torch.empty_like(history.log_scale)
+        if out is None:
+            out = (torch.empty_like(gradient), torch.empty_like(gradient), torch.empty_like(history.log_scale))
+        raw, update, log_scale = out
         pinned_u8 = pinned.view(torch.uint8)
         fused_reduce[(self.parts,)](
             gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded,
@@ -299,4 +300,32 @@ class FusedOptimizer:
         fused_finish[(triton.cdiv(n, 512),)](
             self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
             update, log_scale, n, 512, num_warps=4)
+        return update, History(raw, update, log_scale)
+
+
+class GroupedOptimizer:
+    """One FusedOptimizer per vertex group, each with its own gradient normalisation and step scale.
+
+    Equivalent to solving the groups as a batch of separate graphs (what the network was trained on), so a stiff,
+    heavy body does not drown out a light one sharing the mesh. `bounds` are the groups' contiguous vertex ranges
+    [(start, end), ...]; `graphs` their MeshGraphs in local indices. `history.log_scale` is (1, groups, 3).
+    """
+
+    def __init__(self, network, graphs, bounds):
+        self.bounds = bounds
+        self.parts = [FusedOptimizer(network, graph, end - start) for graph, (start, end) in zip(graphs, bounds)]
+
+    def __call__(self, *, gradient, history, pinned, graph):
+        raw = torch.empty_like(gradient)
+        update = torch.empty_like(gradient)
+        log_scale = torch.empty_like(history.log_scale)
+        for group, (part, (start, end)) in enumerate(zip(self.parts, self.bounds)):
+            span, row = slice(start, end), slice(group, group + 1)
+            part(
+                gradient=gradient[:, span],
+                history=History(history.last_gradient[:, span], history.last_update[:, span], history.log_scale[:, row]),
+                pinned=pinned[span],
+                graph=None,
+                out=(raw[:, span], update[:, span], log_scale[:, row]),
+            )
         return update, History(raw, update, log_scale)

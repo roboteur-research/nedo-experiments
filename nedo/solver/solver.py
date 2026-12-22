@@ -7,7 +7,7 @@ import warp as wp
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
-from ..nn.fused import FusedOptimizer
+from ..nn.fused import FusedOptimizer, GroupedOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
@@ -80,6 +80,9 @@ class Solver:
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
+        # Optimizer groups: contiguous vertex ranges, each normalised and step-scaled on its own (GroupedOptimizer).
+        self.group_bounds = [(0, len(model.rest))]
+        self.group_graphs = None
         if graph is not None:
             self.graph = graph
         else:
@@ -87,6 +90,18 @@ class Solver:
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
             self.graph = MeshGraph.build(edges, len(model.rest))
+            if model.groups is not None:
+                ids, counts = torch.unique_consecutive(model.groups, return_counts=True)
+                if len(ids.unique()) != len(ids):
+                    raise ValueError("vertices of an optimizer group must be contiguous")
+                if (model.groups[edges[0]] != model.groups[edges[1]]).any():
+                    raise ValueError("optimizer groups must not share an edge")
+                ends = counts.cumsum(0).tolist()
+                self.group_bounds = list(zip([0] + ends[:-1], ends))
+                self.group_graphs = []
+                for start, end in self.group_bounds:
+                    inside = (edges[0] >= start) & (edges[0] < end)
+                    self.group_graphs.append(MeshGraph.build(edges[:, inside] - start, end - start))
 
         if not network.training:
             self.inference_network()
@@ -130,10 +145,16 @@ class Solver:
 
     def inference_network(self):
         if not FusedOptimizer.supports(self.network):
+            if self.group_graphs is not None:
+                raise NotImplementedError("optimizer groups need the fused network (width 96, depth 1)")
             return self.network
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
         if self._fused_cache is None or self._fused_cache[0] != version:
-            self._fused_cache = (version, FusedOptimizer(self.network, self.graph, len(self.model.rest)))
+            if self.group_graphs is None:
+                fused = FusedOptimizer(self.network, self.graph, len(self.model.rest))
+            else:
+                fused = GroupedOptimizer(self.network, self.group_graphs, self.group_bounds)
+            self._fused_cache = (version, fused)
             self.iteration_graph = None
         return self._fused_cache[1]
 
@@ -204,6 +225,7 @@ class Solver:
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
+            state.history.log_scale = state.history.log_scale.repeat(1, len(self.group_bounds), 1)
 
     def network_inputs(self, state: State, candidate, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(

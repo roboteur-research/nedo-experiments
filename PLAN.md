@@ -13,7 +13,9 @@ through contact. Newton PR not used.
 - [x] Elastoplastic bending + rest-shape bending; scenes `cup`, `crumple`, `can`; unit tests.
 - [x] Interactive viewer (`view.py`, viser): real-time pacing, mouse pull, gizmo-driven probe collider.
   Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
-- [ ] Cloth + tets in one scene (today a scene is one or the other), so soft bodies and sheets interact.
+- [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
+  Open: fuse the per-group network launches if many small bodies get slow; a proper tet mesher for round bodies;
+  try groups on upstream's multi-body scenes (teapots, two-layers).
 - [ ] Rigid coupling: two-way contact between NeDO deformables and MuJoCo bodies. Today colliders are
   kinematic meshes with no force feedback.
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; resolution-independent bending stiffness and

@@ -30,6 +30,9 @@ class Model:
     tet_material: TetMaterial | None = None
     face_tet_ids: torch.Tensor | None = None
     graph_edges: torch.Tensor | None = None
+    # Per-vertex optimizer group id, in contiguous runs: each group gets its own gradient normalisation and step
+    # scale in the learned optimizer. Groups must not share an edge. None = the whole mesh is one group.
+    groups: torch.Tensor | None = None
 
     def edge_ratios(self, positions: torch.Tensor) -> torch.Tensor:
         start, end = self.edges.T
@@ -123,29 +126,38 @@ def _unique_edges(cells: torch.Tensor) -> torch.Tensor:
 
 
 class TetModelBuilder:
-    """Precompute tetrahedral rest geometry, surface topology, and collision filters."""
+    """Precompute tetrahedral rest geometry, surface topology, and collision filters.
 
-    def __init__(self, rest, tets, *, pinned=None, tet_density=None, tet_stiffness_scale=None):
+    With `cloth_faces` (triangles on the same vertex array) the model is mixed: cloth and tets in one mesh, solved
+    and collided together. `Model.faces` is then the cloth triangles followed by the tets' boundary triangles.
+    """
+
+    def __init__(self, rest, tets, *, pinned=None, tet_density=None, tet_stiffness_scale=None, cloth_faces=None,
+                 groups=None):
         self.rest = rest
         self.tets = tets
+        self.cloth_faces = cloth_faces
+        self.groups = groups
         self.pinned = pinned
         self.tet_density = tet_density
         self.tet_stiffness_scale = tet_stiffness_scale
         self._geometry = None
         self._filters = {}
 
-    def build(self, material=None, config=None, *, filter_rings: int = 2) -> Model:
+    def build(self, material=None, config=None, *, filter_rings: int = 2, cloth_material=None) -> Model:
+        """`cloth_material` is the cloth's material in a mixed model; its friction then applies to all contact."""
         material = material or TetMaterial()
         config = config or PhysicsConfig()
         if self._geometry is None:
             self._geometry = self._build_geometry()
-        geometry, vertex_volume = self._geometry
+        geometry, vertex_volume, vertex_area, hinge_length = self._geometry
         if filter_rings not in self._filters:
             self._filters[filter_rings] = contact_filter_keys(
                 geometry["faces"], geometry["edges"], len(geometry["rest"]), filter_rings,
             )
         vt_filter, ee_filter = self._filters[filter_rings]
-        cloth_material = Material(friction=material.friction, cloth_friction=material.cloth_friction)
+        if cloth_material is None:
+            cloth_material = Material(friction=material.friction, cloth_friction=material.cloth_friction)
         if self.tet_density is not None:
             density = self.tet_density.to(device=geometry["rest"].device, dtype=geometry["rest"].dtype)
             vertex_mass = geometry["rest"].new_zeros(len(geometry["rest"]))
@@ -154,6 +166,7 @@ class TetModelBuilder:
                 vertex_mass.index_add_(0, geometry["tets"][:, corner], tet_mass)
         else:
             vertex_mass = vertex_volume * material.density
+        vertex_mass = vertex_mass + vertex_area * cloth_material.density
         stiffness_scale = None
         if self.tet_stiffness_scale is not None:
             stiffness_scale = self.tet_stiffness_scale.to(
@@ -162,12 +175,14 @@ class TetModelBuilder:
         return Model(
             **geometry,
             vertex_mass=vertex_mass,
+            bending_weight=cloth_material.edge_ke * hinge_length,
             vertex_triangle_filter=vt_filter,
             edge_edge_filter=ee_filter,
             material=cloth_material,
             config=config,
             tet_stiffness_scale=stiffness_scale,
             tet_material=material,
+            groups=self.groups,
         )
 
     def _build_geometry(self):
@@ -182,8 +197,6 @@ class TetModelBuilder:
         vertex_volume = rest.new_zeros(len(rest))
         for corner in range(4):
             vertex_volume.index_add_(0, tets[:, corner], volume / 4.0)
-        if (vertex_volume <= 0).any():
-            raise ValueError("every vertex must belong to a tetrahedron")
 
         # Boundary triangles belong to a single tetrahedron; winding points outward.
         faces = tets[:, [[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]]].reshape(-1, 3)
@@ -194,6 +207,24 @@ class TetModelBuilder:
         edges = _unique_edges(faces)
         graph_edges = _unique_edges(tets)
 
+        bending_indices = tets.new_empty((0, 4))
+        dm_inverse = torch.eye(2, dtype=rest.dtype, device=rest.device).expand(len(faces), 2, 2)
+        face_area = rest.new_zeros(len(faces))
+        vertex_area = rest.new_zeros(len(rest))
+        hinge_length = rest.new_empty(0)
+        if self.cloth_faces is not None:
+            cloth, vertex_area, hinge_length = ModelBuilder(rest, self.cloth_faces)._build_geometry()
+            # Cloth triangles lead: Energy applies membrane and bending terms to the leading faces with area > 0.
+            face_tet_ids = torch.cat((face_tet_ids.new_full((len(cloth["faces"]),), -1), face_tet_ids))
+            faces = torch.cat((cloth["faces"], faces))
+            edges = torch.cat((cloth["edges"], edges)).sort(dim=1).values.unique(dim=0)
+            graph_edges = torch.cat((cloth["edges"], graph_edges)).sort(dim=1).values.unique(dim=0)
+            bending_indices = cloth["bending_indices"]
+            dm_inverse = torch.cat((cloth["dm_inverse"], dm_inverse))
+            face_area = torch.cat((cloth["face_area"], face_area))
+        if (vertex_volume + vertex_area <= 0).any():
+            raise ValueError("every vertex must belong to a tetrahedron or a cloth triangle")
+
         if self.pinned is None:
             pinned = torch.zeros(len(rest), dtype=torch.bool, device=rest.device)
         else:
@@ -203,10 +234,9 @@ class TetModelBuilder:
             "rest": rest,
             "faces": faces,
             "edges": edges,
-            "bending_indices": tets.new_empty((0, 4)),
-            "bending_weight": rest.new_empty(0),
-            "dm_inverse": torch.eye(2, dtype=rest.dtype, device=rest.device).expand(len(faces), 2, 2).contiguous(),
-            "face_area": rest.new_zeros(len(faces)),
+            "bending_indices": bending_indices,
+            "dm_inverse": dm_inverse.contiguous(),
+            "face_area": face_area,
             "rest_edge_length": (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1),
             "pinned": pinned,
             "tets": tets,
@@ -215,4 +245,4 @@ class TetModelBuilder:
             "face_tet_ids": face_tet_ids,
             "graph_edges": graph_edges,
         }
-        return geometry, vertex_volume
+        return geometry, vertex_volume, vertex_area, hinge_length

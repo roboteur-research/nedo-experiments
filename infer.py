@@ -29,7 +29,9 @@ def reorder_scene(scene: Scene):
     if scene.pin_mask is not None and bool(scene.pin_mask.any()):
         return None, None
     elements = scene.tets if scene.tets is not None else scene.faces
-    perm, inv_perm, elem_order = morton_mesh_permutation(scene.rest, elements)
+    perm, inv_perm, elem_order = morton_mesh_permutation(scene.rest, elements, scene.groups)
+    if scene.groups is not None:
+        scene.groups = scene.groups[perm].contiguous()
     scene.rest = scene.rest[perm].contiguous()
     scene.positions = scene.positions[perm].contiguous()
     scene.velocity = scene.velocity[perm].contiguous()
@@ -44,6 +46,9 @@ def reorder_scene(scene: Scene):
             scene.tet_components = scene.tet_components[elem_order.cpu().numpy()]
         if scene.skin_tets is not None:
             scene.skin_tets = inv_perm[scene.skin_tets].contiguous()
+        if len(scene.faces):  # mixed scene: the cloth triangles follow the tets' vertex order
+            faces = inv_perm[scene.faces]
+            scene.faces = faces[torch.argsort(faces.amin(1))].contiguous()
     else:
         scene.faces = inv_perm[scene.faces][elem_order].contiguous()
     if scene.stitch_indices.numel():
@@ -87,7 +92,8 @@ def load_plan_and_scene(path: Path, device: torch.device, overrides=()):
         scene = generated_scene(plan, path.parent, config.physics.dt, device)
     else:
         scene = Scene.from_dir((path.parent / plan["sequence"]).resolve(), device)
-    if scene.tets is None:
+    # `material` is the cloth's, or the tets' in a tet-only scene; a mixed scene adds `tet_material`.
+    if scene.tets is None or len(scene.faces):
         config = replace(config, material=replace(config.material, **(plan.get("material") or {})))
     if plan.get("hold_seconds", 0.0):
         hold_final_pose(scene, plan["hold_seconds"])
@@ -205,14 +211,18 @@ class Simulation:
         self.skin = None
         self.face_components = None
         if scene.tets is not None:
-            tet_material = TetMaterial(**(plan.get("material") or {}))
+            mixed = len(scene.faces) > 0
+            tet_material = TetMaterial(**(plan.get("tet_material" if mixed else "material") or {}))
             model = TetModelBuilder(
                 scene.rest,
                 scene.tets,
                 pinned=scene.pin_mask,
                 tet_density=scene.tet_density,
                 tet_stiffness_scale=scene.tet_stiffness_scale,
-            ).build(tet_material, config.physics, filter_rings=config.solver.filter_rings)
+                cloth_faces=scene.faces if mixed else None,
+                groups=scene.groups,
+            ).build(tet_material, config.physics, filter_rings=config.solver.filter_rings,
+                    cloth_material=config.material if mixed else None)
             if scene.skin_tets is not None:
                 self.skin = (scene.skin_tets, scene.skin_weights)
                 self.orig_faces = scene.skin_faces

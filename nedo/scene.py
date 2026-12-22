@@ -66,6 +66,7 @@ class Scene:
     skin_tets: torch.Tensor | None = None
     skin_weights: torch.Tensor | None = None
     skin_faces: torch.Tensor | None = None
+    groups: torch.Tensor | None = None  # per-vertex optimizer group (see Model.groups); mixed cloth + tet scenes
 
     @classmethod
     def from_dir(cls, path: str | Path, device="cuda") -> "Scene":
@@ -123,7 +124,7 @@ class Scene:
                    faces=None, body_faces=None, body_at=None,
                    pin_mask=None, pins_at=None, prescribe_before_step=False,
                    tets=None, tet_density=None, tet_stiffness_scale=None, tet_components=None,
-                   skin_tets=None, skin_weights=None, skin_faces=None) -> "Scene":
+                   skin_tets=None, skin_weights=None, skin_faces=None, groups=None) -> "Scene":
         empty_faces = torch.empty((0, 3), dtype=torch.long, device=device)
         if body_at is None:
             empty_body = torch.empty((0, 3), dtype=torch.float32, device=device)
@@ -153,6 +154,7 @@ class Scene:
             skin_tets=skin_tets,
             skin_weights=skin_weights,
             skin_faces=skin_faces,
+            groups=groups,
         )
 
     def body_at(self, time: float) -> torch.Tensor:

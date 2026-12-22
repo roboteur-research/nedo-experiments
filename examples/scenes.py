@@ -346,8 +346,66 @@ def _can_scene(scene: dict, device) -> Scene:
     return _kinematic_scene((vertices, faces), [ground, plate], offsets_at, duration, device)
 
 
+def _soft_ball(cells: int, radius: float):
+    """Tetrahedral ball: a Kuhn-split cube with every vertex pushed radially from its cube shell onto a sphere."""
+    vertices, tets = _cuboid_tets(cells, cells, cells, 2.0 / cells)
+    vertices -= 1.0
+    shell = np.abs(vertices).max(1, keepdims=True)
+    length = np.linalg.norm(vertices, axis=1, keepdims=True)
+    return vertices * radius * shell / np.maximum(length, 1e-12), tets
+
+
+def _jelly_scene(scene: dict, device) -> Scene:
+    """Mixed cloth + tets: soft balls and a sheet fall onto the ground in the order of their heights."""
+    n = scene["resolution"]
+    vertices, faces = _sheet(n, scene["side"], scene["sheet_height"])
+    vertices[:, [0, 2]] += scene.get("sheet_centre", [0.0, 0.0])
+    pinned = np.zeros(len(vertices), dtype=bool)
+    pin = scene.get("pin")  # None (free sheet), "two_corners" (hanging), "four_corners" (hammock), "border" (trampoline)
+    if pin == "border":
+        grid = np.arange(n * n).reshape(n, n)
+        pinned[np.concatenate((grid[0], grid[-1], grid[:, 0], grid[:, -1]))] = True
+    elif pin is not None:
+        pinned[[0, n - 1, n * (n - 1), n * n - 1][:{"two_corners": 2, "four_corners": 4}[pin]]] = True
+    parts, tets, components = [vertices], [], [np.zeros(len(vertices), dtype=np.int64)]
+    count = len(vertices)
+    for index, ball in enumerate(scene["balls"], 1):
+        ball_vertices, ball_tets = _soft_ball(ball["cells"], ball["radius"])
+        parts.append(ball_vertices + np.asarray(ball["centre"]))
+        tets.append(ball_tets + count)
+        components.append(np.full(len(ball_vertices), index, dtype=np.int64))
+        count += len(ball_vertices)
+    rest = _to_tensor(np.concatenate(parts), device)
+    pin_mask = torch.zeros(len(rest), dtype=torch.bool, device=device)
+    pin_mask[:len(pinned)] = _to_tensor(pinned, device, torch.bool)
+    pin_targets = rest[pin_mask].clone()
+
+    ground = trimesh.creation.box(extents=[scene["ground_side"], scene["ground_thickness"], scene["ground_side"]])
+    ground.apply_translation([0, -scene["ground_thickness"] / 2, 0])
+    ground_vertices = _to_tensor(ground.vertices, device)
+
+    return Scene.procedural(
+        rest=rest,
+        faces=_to_tensor(faces, device, torch.long),
+        positions=rest.clone(),
+        velocity=torch.zeros_like(rest),
+        components=np.concatenate(components),
+        body_faces=_to_tensor(ground.faces, device, torch.long),
+        times=np.array([0.0, scene["duration"]]),
+        body_at=lambda _t: ground_vertices,
+        device=device,
+        pin_mask=pin_mask if pinned.any() else None,
+        pins_at=lambda _t: pin_targets,
+        tets=_to_tensor(np.concatenate(tets), device, torch.long) if tets else None,
+        # The sheet and each ball are separate optimizer groups unless `scene.groups: false`.
+        groups=_to_tensor(np.concatenate(components), device, torch.long) if tets and scene.get("groups", True) else None,
+    )
+
+
 def generated_scene(plan: dict, directory, dt: float, device) -> Scene:
     kind = plan["scene"]["type"]
+    if kind == "jelly":
+        return _jelly_scene(plan["scene"], device)
     if kind == "can":
         return _can_scene(plan["scene"], device)
     if kind == "cup":

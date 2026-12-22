@@ -136,11 +136,14 @@ def _spread_bits_10(n: torch.Tensor) -> torch.Tensor:
     return n
 
 
-def morton_mesh_permutation(rest: torch.Tensor, faces: torch.Tensor):
+def morton_mesh_permutation(rest: torch.Tensor, faces: torch.Tensor, groups: torch.Tensor | None = None):
+    """Morton order of the vertices; with per-vertex `groups`, Morton order within each group, groups ascending."""
     lo = rest.amin(0)
     span = (rest.amax(0) - lo).clamp_min(1e-6)
     q = ((rest - lo) / span * 1023.0).clamp(0, 1023).to(torch.int64)
     code = _spread_bits_10(q[:, 0]) | (_spread_bits_10(q[:, 1]) << 1) | (_spread_bits_10(q[:, 2]) << 2)
+    if groups is not None:
+        code = code | (groups.to(torch.int64) << 30)
     perm = torch.argsort(code)
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(len(perm), device=rest.device)

@@ -99,12 +99,10 @@ class Viewer:
         scene_api.reset()
         self.positions = sim.state.positions.cpu().numpy()
         faces = sim.model.faces.cpu().numpy()
-        if sim.model.tets is None:
-            face_component = scene.components[faces[:, 0]]
-        elif scene.tet_components is not None:
+        if scene.tet_components is not None:
             face_component = scene.tet_components[sim.model.face_tet_ids.cpu().numpy()]
         else:
-            face_component = np.zeros(len(faces), dtype=np.int64)
+            face_component = scene.components[faces[:, 0]]
         self.meshes = []  # (handle, vertex ids into the solver's positions)
         for component in np.unique(face_component):
             ids, local = np.unique(faces[face_component == component], return_inverse=True)

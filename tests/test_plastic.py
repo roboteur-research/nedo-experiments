@@ -1,6 +1,6 @@
 """Elastoplastic bending: gradient consistency and return-map semantics.
 
-Run: CUDA_VISIBLE_DEVICES=3 ext/nedo-standalone/.venv/bin/python tests/test_plastic.py  (also pytest-compatible)
+Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_plastic.py  (also pytest-compatible)
 """
 import math
 import sys

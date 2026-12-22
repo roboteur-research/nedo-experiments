@@ -1,0 +1,35 @@
+base_config: ../../config.yaml
+# Mixed scene: `material` is the cloth, `tet_material` the soft balls. Friction comes from `material`.
+material:
+  density: 0.2
+  tri_ke: 10.0
+  tri_ka: 20.0
+  edge_ke: 0.001
+  friction: 0.6
+tet_material:
+  density: 1000.0
+  young_modulus: 50000.0
+  poisson_ratio: 0.4
+physics:
+  body_contact_radius: 0.002
+  cloth_contact_radius: 0.002
+solver:
+  iterations: 15
+  query_radius: 0.005
+save_stride: 5
+check_stride: 60
+scene:
+  type: jelly
+  side: 0.4
+  resolution: 61
+  sheet_height: 0.22
+  balls:
+    - {radius: 0.06, cells: 10, centre: [0.0, 0.07, 0.0]}
+    - {radius: 0.045, cells: 8, centre: [0.03, 0.40, 0.01]}
+  ground_side: 3.0
+  ground_thickness: 0.5
+  duration: 4.0
+render:
+  center: [0, 0.08, 0]
+  parallel_scale: 0.3
+  direction: [2.0, 1.4, 3.0]

@@ -93,7 +93,8 @@ class Energy:
         self.contact_launch_size = sm_count * 12 * 256
         if sm_count == 0:  # the CPU reports 0 SMs, which made the contact gradient launch empty
             self.contact_launch_size = 1 << 30
-        self.has_cloth_elasticity = model.tets is None
+        # Cloth triangles have rest area > 0 and lead `model.faces`; a tet model's boundary triangles follow with 0.
+        self.cloth_faces = int((model.face_area > 0).sum())
 
         dev = model.rest.device
         self._empty_grad_table = model.rest.new_empty((0, 0, 3))
@@ -140,7 +141,7 @@ class Energy:
         self.bending_state = None
         self.bending_state_wp = self._empty_grad_1d
         self.plastic = material.bend_yield is not None
-        if self.has_cloth_elasticity and (self.plastic or material.bend_rest_shape):
+        if self.cloth_faces and (self.plastic or material.bend_rest_shape):
             state = model.rest.new_zeros((len(model.bending_indices), 3))
             if material.bend_rest_shape:
                 angles = model.rest.new_zeros(len(state))
@@ -268,7 +269,7 @@ class Energy:
                     grad_arg, self._drift_stats_wp,
                 ],
             )
-            elastic_count = max(len(model.faces), len(model.bending_indices)) if self.has_cloth_elasticity else 0
+            elastic_count = max(self.cloth_faces, len(model.bending_indices)) if self.cloth_faces else 0
             if elastic_count:
                 self.launcher.launch(
                     elasticity_gradient,
