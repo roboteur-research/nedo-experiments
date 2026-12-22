@@ -213,16 +213,15 @@ class Solver:
         else:
             if not self.config.reuse_contacts or state.collision_snapshot is None:
                 state.collision_snapshot = self.detect(state.positions)
-            if target is not state.inertial:
-                state.candidate = state.positions.detach()
-                for _ in range(8):
-                    projection = self.dat.project(state.collision_snapshot, target, state.candidate)
-                    state.candidate = projection.positions.detach()
-                    if not projection.needs_refresh[0]:
-                        break
-                    state.collision_snapshot = self.detect(state.candidate)
-            else:
-                state.candidate = self._truncate(state, state.inertial).detach()
+            # Walk to the start guess through DAT, re-detecting on the way: one projection stops at the DAT ball
+            # around the snapshot's reference, short of the guess (also when the guess is the inertial position).
+            state.candidate = state.positions.detach()
+            for _ in range(8):
+                projection = self.dat.project(state.collision_snapshot, target, state.candidate)
+                state.candidate = projection.positions.detach()
+                if not projection.needs_refresh[0]:
+                    break
+                state.collision_snapshot = self.detect(state.candidate)
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])

@@ -253,9 +253,17 @@ Time integrator (implicit Euler at 1/300 s; independent of the solver):
 Solver (learned optimizer at the iteration counts we use):
 - K = 15 on the base material: linear momentum drifts (a sheet spinning at 10 rad/s gains 43 mm/s per second),
   energy rises on ~10 % of the steps of a poked free sheet; clean from K = 30–60.
-- Gravity exactly 0 (twist, teapots) or `initialization: inertial`: a coasting sheet loses most of its momentum.
-- A pinned sheet with a stiffer membrane gains energy, more so with more iterations (tri_ke/ka 25/50 and up;
-  trampoline scenes are at 100/200).
+- Fixed: with gravity exactly 0 (twist, teapots) or `initialization: inertial` a coasting sheet lost most of
+  its momentum. DAT keeps every vertex within 0.425 `query_radius` of the last contact detection; the
+  start-of-step guess was walked there through re-detections only when it included gravity, otherwise it got
+  one projection and stopped at that ball. Now always walked (≤ 8 rounds). `JointBody` still projects once.
+- Open: a stiff membrane gains energy, more so with more iterations. It is the network's own step-scale control:
+  the scale climbs to its only bound, `max_log_scale` = log(DAT ball) (unbounded without DAT), the potential
+  goes up within the step and the step ends 50–150 µm off. Pinned swing at density 0.2: sound at tri_ke/ka
+  10/20 for any K, 20/40 only at K = 15, 25/50 and up at none; it follows stiffness over density, and dt 1/600
+  is clean. More K is worse because the scale only comes back after ~40 iterations (trained on budgets ≤ 30).
+  A lower cap cures a given case (−9 for 25/50) but under-solves other scenes; needs retraining.
+  `bench/solver_defects.py`, `tests/test_solver_defects.py`.
 - Stiff bending (edge_ke 0.1 and up) and plates do not converge.
 - Stiffer cloth (`bench/stiffness_limits.py`, tri_ka = 2 tri_ke): nothing blows up to Y = 9000 N/m, but the
   residual in motion grows with stiffness (K = 15: 0.06 / 0.18 / 0.8 / 3.3 / 13 / 38 vertex weights at
