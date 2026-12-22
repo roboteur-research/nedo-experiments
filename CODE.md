@@ -397,9 +397,9 @@ Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + sl
   crumple, trampoline, franka, jump) at free fall / impact / sliding / squeeze / rest, from the released
   network at K = 60. A snapshot = positions, velocity, previous velocity, frame, plus the state kept in `Energy`
   (plastic `bending_state`, stick `body_slip` and the `stick_*` table tensors, written in place: the graph
-  holds their pointers). The bank on disk predates the per-pair stick points (it has per-vertex anchors):
-  restored from it, cloth-cloth contacts start unstuck (one step of rate friction); not re-scored, the bank
-  was not rebuilt. Not the network history: each checkpoint starts its own and
+  holds their pointers). The bank on disk was rebuilt at f71d00b and carries live stick points (the one from
+  before the stick points and the new ball mesh is `ext/eval_bank_fcf52f0`; scores on the two are not
+  comparable). Not the network history: each checkpoint starts its own and
   gets 10 unscored steps, then 20 scored. Restart = rebuild the scene, put a new `State` in `Simulation`.
   Checked: restored + history reproduces the continued run to the run-to-run noise; dropping stick or plastic
   state does not.
@@ -411,18 +411,18 @@ Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + sl
   parameters) against it; the code is not frozen, so compare checkpoints scored with the same commit.
 - Automatic GC is off in that process: a CUDA graph freed by a GC during a later capture crashed it.
 
-Baseline (code 865c629), geomean residual [vertex weights] at K = 5 / 8 / 10 / 15 / 30:
-2026-12-08 2.58 / 0.98 / 0.70 / 0.35 / 0.12; 2026-12-05 3.04 / 1.21 / 0.91 / 0.54 / 0.23. 12-05 also slips on
-the 20° slope at K ≥ 15 (0.2–0.6 mm in 2 s), never rests the drape below 0.08 mm/s, and franka diverges at
-K ≥ 15 (stretch 10–32, 68–76 mm into the collider).
+Baseline on the current bank (code f71d00b, `out/eval/v2/`), geomean residual [vertex weights] at
+K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. Noise between identical runs:
+headline up to 4 % (15 % at K = 30, one drape landing state), step medians up to 4 %. On the old bank the older
+release 2026-12-05 was 20–90 % worse than 12-08 and diverged on franka at K ≥ 15.
 
-Upstream's recipe re-run unchanged (`outputs/train-repro`, 500k steps, 101 min on the shared GPU; scored at
-fcf52f0, `out/eval/repro/`): 3.02 / 1.22 / 0.93 / 0.43 / 0.18 against 2.60 / 0.98 / 0.67 / 0.37 / 0.12 for
-2026-12-08 in the same session, i.e. 16–45 % worse, about level with 2026-12-05 at low K. Worse on crumple,
-franka and the single drape at rest (0.04–0.06 mm/s vs 0.01); equal on trampoline and jump; slightly better
-on the slide. All scenes complete. It was still improving at 500k (K = 15: 0.67 / 0.60 / 0.62 / 0.49 / 0.44
-at 100k…500k). One seed: a second seed and a 1M-step run are the check on whether this is run-to-run
-variance or a recipe difference from the released network.
+Upstream's recipe re-run unchanged, twice (`outputs/train-repro` seed 317, `train-seed2` seed 318; 500k steps,
+~100 min each): 2.34 / 0.93 / 0.72 / 0.31 / 0.12 and 2.38 / 0.91 / 0.62 / 0.34 / 0.12, i.e. 16–37 % worse than
+the released network at K ≤ 15 and ~20 % at 30, with the two seeds within 8 % of each other: a real gap, not
+seed variance. Consistently worse on crumple (1.2–1.8×), franka (1.2–4×) and the resting drape (0.04–0.06
+mm/s vs 0.013–0.03); no consistent gap on trampoline, jump, slide, swing, free fall. All scenes complete.
+Still improving at 500k. Open: is it the shipped recipe or our code (runs with 1M steps and with the pristine
+upstream code are the check).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
