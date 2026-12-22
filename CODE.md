@@ -428,6 +428,23 @@ The drape rests at 0.005–0.009 mm/s (released 0.013–0.032). Curve at K = 15:
 250k / 500k / 750k / 1M. So the shipped 500k recipe is not what produced the release; use 1M as the baseline
 recipe. One crash in ~2M training steps (CUDA illegal memory access at step 665,600, resumed fine; cause unknown).
 
+Recipe experiments (branch `train-exp`, checkout `.cache/wt-trainexp`; options `train.material_log`,
+`train.tri_ka_ratio`, per-episode log `episodes.jsonl`), 500k steps each, against the two 500k re-runs:
+- `train_budgets.yaml` (budgets 5–60, low ones doubled; materials as upstream): 2.22 / 0.85 / 0.56 / 0.27 /
+  0.086, i.e. 6–8 % better at K = 5–8 (inside the seed spread) and 15–27 % at 10–30; sound at K = 45 and 60
+  (franka residual 0.5 / 0.07 where the released network has 6.3 / 3.3); drape rests at 0.010 mm/s. But it is
+  broken on stiff cloth: a hanging strip at tri_ke 3000 comes out shorter than its rest length, and the
+  stiff pinned swing gains more energy than before (×1.9–2.8 at 100/200).
+- `train_stiff.yaml` (tri_ke 5–300 log-uniform, tri_ka 1–3× tri_ke, density 0.05–1; budgets as upstream):
+  costs on the soft-cloth bank (2.84 / 0.97 / 0.65 / 0.35 / 0.136, mostly K = 5 and franka), fixes the stiff
+  strip (1.03 of theory at 3000) and the pinned swing at K ≥ 30 (0.80–0.83 with 0–12 rising steps; released
+  1.05–1.20). The swing at K = 15 stays wrong for every network (0.86–1.9).
+- `train_both.yaml`: 2.88 / 1.04 / 0.70 / 0.37 / 0.124; stiff strip and swing as `stiff`, drape rest as
+  `budgets` (0.012 mm/s), K = 45 / 60 sound except franka.
+- Stiff cloth in motion is not helped by any of them: drape residual at tri_ke 300 / 1000 is 2.7–3.6 / 12–13
+  for all five networks. Training on it makes the solve stable, not faster.
+In training: `train_budgets_1m.yaml` and `train_both_1m.yaml` (1M steps).
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
 | scene | verts | iters | × real time |

@@ -44,8 +44,12 @@ through contact. Newton PR not used.
   Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius.
   Open: contact re-detection is the largest cost outside the iterations (3–4 per step in fast scenes);
   the first step after a rest is under-solved (step scale has to climb back).
-- [ ] A network that converges in fewer iterations: 15 leave 25–60 % of a moving step's correction undone
-  (CODE.md). Fine-tune on budgets 5–15 with the remaining budget as an input, our energies in the loop.
+- [ ] A better network (CODE.md "Network evaluation"). Done: pipeline reproduces the released network at 1M
+  steps; budgets 5–60 help on the soft-cloth bank and at long budgets; a stiffer material range fixes the
+  stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
+  Open: stiff cloth in motion is as slow to converge as before (needs more than a wider range: the remaining
+  budget as an input, a deeper or two-level network); the stiff swing at K = 15; K = 5; our energies in the
+  loop (tets, plasticity, DAT, stick); training data of our own; the rare CUDA crash in training.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
