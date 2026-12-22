@@ -62,6 +62,13 @@ class PhysicsConfig:
     # friction_eps * dt) instead of on the slip of one step, so loaded contacts can hold still. Against colliders
     # in the collider's frame; cloth on cloth only where both are at rest in the world. Plain solver only.
     friction_stick: bool = False
+    # Time integrator: "euler" (implicit Euler, first order, damps oscillations by ~1 - exp(-4 pi^2 f dt) per
+    # period) or "bdf2" (second order, BDF2 with an implicit-Euler first step; plain solver only, not training).
+    integrator: str = "euler"
+
+    def __post_init__(self):
+        if self.integrator not in ("euler", "bdf2"):
+            raise ValueError(f"Unknown integrator: {self.integrator!r}")
 
 
 @dataclass(frozen=True)

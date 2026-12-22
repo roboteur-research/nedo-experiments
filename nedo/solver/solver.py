@@ -13,6 +13,7 @@ from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
+BDF2_BETA = 4.0 / 9.0  # BDF2 step: x - x_hat = BDF2_BETA dt^2 M^-1 f(x)
 
 
 @wp.kernel(enable_backward=False)
@@ -20,23 +21,35 @@ def _predict_step(
     positions: wp.array[wp.vec3],
     velocity: wp.array[wp.vec3],
     previous_velocity: wp.array[wp.vec3],
+    previous_positions: wp.array[wp.vec3],
     vel_scale: float,
     dt: float,
     gravity_step: float,
     mode: int,
+    bdf2: int,
+    damping: float,
+    beta: float,
     inertial: wp.array[wp.vec3],
     target: wp.array[wp.vec3],
 ):
+    """Inertial prediction x_hat and the start of the iterations (`target`). Implicit Euler: x_hat = x + dt v.
+    BDF2: x_hat = 4/3 x - 1/3 x_prev + dt (8/9 v - 2/9 v_prev); `damping` (of `damping_rate`) scales its departure
+    from x. A force f moves the solution by beta dt^2 M^-1 f from x_hat: beta = 1 (Euler), 4/9 (BDF2);
+    `gravity_step` = beta g dt^2."""
     i = wp.tid()
     v = velocity[i]
-    inert = positions[i] + vel_scale * v
+    if bdf2 != 0:
+        x = positions[i]
+        inert = x + damping * ((x - previous_positions[i]) / 3.0 + dt * (8.0 / 9.0 * v - 2.0 / 9.0 * previous_velocity[i]))
+    else:
+        inert = positions[i] + vel_scale * v
     inertial[i] = inert
     if mode == 0 or gravity_step == 0.0:
         target[i] = inert
     elif mode == 2:
         target[i] = wp.vec3(inert[0], inert[1] - gravity_step, inert[2])
     else:
-        dy = wp.clamp((previous_velocity[i][1] - v[1]) * dt, 0.0, gravity_step)
+        dy = wp.clamp((previous_velocity[i][1] - v[1]) * dt * beta, 0.0, gravity_step)
         target[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
 
 
@@ -59,6 +72,9 @@ class Solver:
         self.has_pins = self.pin_indices.numel() > 0
         self.prescribe_pins = prescribe_pins
         self.config = config or SolverConfig()
+        self.bdf2 = model.config.integrator == "bdf2"
+        if self.bdf2 and network.training:
+            raise NotImplementedError("physics.integrator=bdf2 is inference only (training uses implicit Euler)")
         self._fused_cache = None
         self.iteration_graph = None
         self.last_body_contact = None  # body-contact planes of the last finished step, for `body_wrench`
@@ -158,11 +174,17 @@ class Solver:
             self.iteration_graph = None
         return self._fused_cache[1]
 
+    def is_bdf2_step(self, state: State) -> bool:
+        """BDF2 needs the previous step; the first step (no `previous_positions`) is implicit Euler."""
+        return self.bdf2 and state.previous_positions is not None
+
     def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None):
         dt = self.model.config.dt
         damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
         mode = _INIT_MODES[self.config.initialization]
-        gravity_step = self.model.config.gravity * (dt * dt)
+        bdf2 = self.is_bdf2_step(state)
+        beta = BDF2_BETA if bdf2 else 1.0
+        gravity_step = self.model.config.gravity * (dt * dt) if not bdf2 else self.model.config.gravity * beta * dt * dt
         if inertial_out is None:
             inertial_out = torch.empty_like(state.positions)
         if target_out is None:
@@ -176,10 +198,14 @@ class Solver:
                     (state.positions, wp.vec3),
                     (state.velocity, wp.vec3),
                     (prev_vel, wp.vec3),
+                    (state.positions if state.previous_positions is None else state.previous_positions, wp.vec3),
                     float(dt * damping),
                     float(dt),
                     float(gravity_step),
                     int(mode),
+                    int(bdf2),
+                    float(damping),
+                    float(beta),
                     (inertial_out, wp.vec3),
                     (target_out, wp.vec3),
                 ],
@@ -203,6 +229,8 @@ class Solver:
             state.body_contact = None
         if state.previous_velocity is None:
             state.previous_velocity = state.velocity.clone()
+        dt = self.model.config.dt
+        self.base_energy.inertia_dt = dt * math.sqrt(BDF2_BETA) if self.is_bdf2_step(state) else dt
         state.inertial, target = self.predict(state, control)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
@@ -298,13 +326,22 @@ class Solver:
         state.history = result.history.detach()
         state.iteration += 1
 
+    def end_velocity(self, end, start, previous):
+        """Velocity at the end of a step from `start` to `end`; `previous` = start of the step before (None: none).
+        Implicit Euler (end - start) / dt; BDF2 (3 end - 4 start + previous) / (2 dt)."""
+        dt = self.model.config.dt
+        if self.bdf2 and previous is not None:
+            return (3.0 * end - 4.0 * start + previous) / (2.0 * dt)
+        return (end - start) / dt
+
     @torch.no_grad()
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
         if velocity is None:
-            velocity = (state.candidate - state.positions) / self.model.config.dt
+            velocity = self.end_velocity(state.candidate, state.positions, state.previous_positions)
         self.last_body_contact = state.body_contact
         self.base_energy.plastic_flow(state.candidate)
         self.base_energy.stick_commit(state.candidate, state.positions, state.body_contact)
+        state.previous_positions = state.positions.detach()
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
         state.positions = state.candidate.detach()
@@ -319,7 +356,9 @@ class Solver:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        if self.config.cuda_graph and not self.network.training:
+        # The first step of BDF2 is an implicit-Euler step, run eagerly so that the graph is only ever BDF2.
+        first_bdf2 = self.bdf2 and state.previous_positions is None
+        if self.config.cuda_graph and not self.network.training and not first_bdf2:
             from .graph import ITER_INDEX
 
             self.inference_network()
@@ -339,6 +378,7 @@ class Solver:
                 state.positions = graph.state.positions.clone()
                 state.velocity = graph.state.velocity.clone()
                 state.previous_velocity = graph.state.previous_velocity.clone()
+                state.previous_positions = graph.state.previous_positions.clone()
                 graph.store(state, materialize_snapshot=False)
                 if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
                     self.energy.targets = control.attachment_targets
@@ -383,12 +423,13 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
             )
             terms = scalar_terms(raw_terms)
-            dt = self.model.config.dt
-            self.base_energy.plastic_flow(graph.state.candidate)
-            self.base_energy.stick_commit(graph.state.candidate, graph.state.positions, graph.body)
-            graph.state.previous_velocity.copy_(graph.state.velocity)
-            graph.state.velocity.copy_((graph.state.candidate - graph.state.positions) / dt)
-            graph.state.positions.copy_(graph.state.candidate)
+            g = graph.state
+            self.base_energy.plastic_flow(g.candidate)
+            self.base_energy.stick_commit(g.candidate, g.positions, graph.body)
+            g.previous_velocity.copy_(g.velocity)
+            g.velocity.copy_(self.end_velocity(g.candidate, g.positions, g.previous_positions))
+            g.previous_positions.copy_(g.positions)
+            g.positions.copy_(g.candidate)
             graph.store_snapshot(state)
         else:
             # Latest contact snapshot remains resident inside `graph`; clear host snapshot so it cannot go stale.
@@ -396,6 +437,7 @@ class Solver:
         state.positions = graph.state.positions.clone()
         state.velocity = graph.state.velocity.clone()
         state.previous_velocity = graph.state.previous_velocity.clone()
+        state.previous_positions = graph.state.previous_positions.clone()
         state.history = graph.state.history.clone()
         state.candidate = None
         state.inertial = None
@@ -408,9 +450,14 @@ class Solver:
 
     @torch.no_grad()
     def body_wrench(self, state: State, *, body_stiffness=None):
-        """Reaction of the last step's body contact on each collider component (see `Energy.body_wrench`)."""
+        """Reaction of the last step's body contact on each collider component (see `Energy.body_wrench`).
+        It is f(x_end), the force of the step's equation; applied over dt it is the impulse the deformables took
+        (BDF2: the change of M (3 v_n - v_n-1) / 2, which sums to the momentum change over many steps)."""
+        velocity = state.velocity  # friction needs the step's displacement: Euler's velocity is that over dt
+        if self.bdf2 and state.previous_positions is not None:
+            velocity = (state.positions - state.previous_positions) / self.model.config.dt
         return self.base_energy.body_wrench(
-            state.positions, state.velocity, self.last_body_contact, body_stiffness=body_stiffness)
+            state.positions, velocity, self.last_body_contact, body_stiffness=body_stiffness)
 
     @torch.no_grad()
     def step_many(self, state: State, controls, *, body_stiffness=None, cloth_stiffness=None,
@@ -502,5 +549,6 @@ class Solver:
             graph.state.positions.copy_(state.positions)
             graph.state.velocity.copy_(state.velocity)
             graph.state.previous_velocity.copy_(state.previous_velocity)
+            graph.state.previous_positions.copy_(state.previous_positions)
             graph.mark_resident(state)
         return scalar_terms(terms) if compute_energy else {}

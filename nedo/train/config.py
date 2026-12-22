@@ -101,12 +101,15 @@ def load_train_config(path: str | Path) -> TrainingConfig:
     if not is_train_parent:
         data = replace(data, **{key: str((root / getattr(data, key)).resolve()) for key in _DATA_PATH_FIELDS})
 
+    physics = replace(parent.physics, **(raw.get("physics") or {}))
+    if physics.integrator != "euler":
+        raise NotImplementedError(f"training supports physics.integrator=euler only, not {physics.integrator!r}")
     return TrainingConfig(
         seed=raw.get("seed", parent.seed),
         data=data,
         network=replace(parent.network, **(raw.get("network") or {})),
         material=replace(parent.material, **(raw.get("material") or {})),
-        physics=replace(parent.physics, **(raw.get("physics") or {})),
+        physics=physics,
         solver=replace(parent.solver, **(raw.get("solver") or {})),
         train=replace(parent.train, **(raw.get("train") or {})),
     )

@@ -97,6 +97,7 @@ class State:
     positions: torch.Tensor
     velocity: torch.Tensor
     previous_velocity: torch.Tensor | None = None
+    previous_positions: torch.Tensor | None = None  # start of the previous step; None before the first (BDF2)
     history: History | None = None
     candidate: torch.Tensor | None = None
     inertial: torch.Tensor | None = None

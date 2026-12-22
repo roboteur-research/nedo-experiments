@@ -58,12 +58,17 @@ def _reset_step_status(status: wp.array[int], prepare_pending: wp.array[int], fi
 @wp.kernel(enable_backward=False)
 def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3],
                   velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
-                  status: wp.array[int], finish_flag: wp.array[int], dt: float, total_iters: int):
+                  previous_positions: wp.array[wp.vec3],
+                  status: wp.array[int], finish_flag: wp.array[int], dt: float, total_iters: int, bdf2: int):
     if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
         return
     i = wp.tid()
     previous_velocity[i] = velocity[i]
-    velocity[i] = (candidate[i] - positions[i]) / dt
+    if bdf2 != 0:  # `Solver.end_velocity`
+        velocity[i] = (3.0 * candidate[i] - 4.0 * positions[i] + previous_positions[i]) / (2.0 * dt)
+    else:
+        velocity[i] = (candidate[i] - positions[i]) / dt
+    previous_positions[i] = positions[i]
     positions[i] = candidate[i]
 
 
@@ -195,11 +200,15 @@ class IterationGraph:
         self._capture_graph(state, control)
 
     def _init_state(self, solver, state, control):
+        if solver.bdf2 and state.previous_positions is None:
+            raise RuntimeError("the captured graph runs BDF2 steps only; the first (Euler) step must run eagerly")
         prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
+        prev_pos = state.positions if state.previous_positions is None else state.previous_positions
         self.state = State(
             state.positions.clone(),
             state.velocity.clone(),
             previous_velocity=prev_vel.clone(),
+            previous_positions=prev_pos.clone(),
             history=state.history.clone(),
             candidate=state.candidate.clone(),
             inertial=state.inertial.clone(),
@@ -366,10 +375,12 @@ class IterationGraph:
                 from_torch(state.positions, dtype=wp.vec3),
                 from_torch(state.velocity, dtype=wp.vec3),
                 from_torch(state.previous_velocity, dtype=wp.vec3),
+                from_torch(state.previous_positions, dtype=wp.vec3),
                 self.status_wp,
                 self.finish_flag_wp,
                 float(self.solver.model.config.dt),
                 int(self.solver.config.iterations),
+                int(self.solver.bdf2),
             ],
         )
 
@@ -451,6 +462,7 @@ class IterationGraph:
             self.state.positions,
             self.state.velocity,
             self.state.previous_velocity,
+            self.state.previous_positions,
             self.state.history.last_gradient,
             self.state.history.last_update,
             self.state.history.log_scale,
@@ -458,10 +470,12 @@ class IterationGraph:
             self.state.inertial,
         ]
         prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
+        prev_pos = state.positions if state.previous_positions is None else state.previous_positions
         sources = [
             state.positions,
             state.velocity,
             prev_vel,
+            prev_pos,
             state.history.last_gradient,
             state.history.last_update,
             state.history.log_scale,

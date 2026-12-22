@@ -162,6 +162,10 @@ class Energy:
         self.body_slip_wp = self._empty_planes
         self.stick_started = False
 
+        # The inertia term is |x - inertial|^2_M / (2 inertia_dt^2): dt for implicit Euler, sqrt(4/9) dt for a BDF2
+        # step. Set by the solver per step (`Solver.prepare`); a captured graph keeps the value it was captured with.
+        self.inertia_dt = model.config.dt
+
     def enable_stick(self, components: int):
         """Turn on static friction. The owner must then call `start_stick` before the first gradient and
         `stick_commit` at the end of every step."""
@@ -249,7 +253,7 @@ class Energy:
         traj.body_slip = self.body_slip_wp
         traj.vertices, traj.face_ids, traj.first_edges, traj.second_edges = self._pair_arrays(pairs)
         traj.summed_gradient = self._empty_grad_1d
-        traj.dt = config.dt
+        traj.dt = self.inertia_dt
         traj.epsilon = config.friction_eps * config.dt
         traj.gravity = config.gravity
         traj.mu = material.tri_ke
@@ -327,7 +331,7 @@ class Energy:
                 vertex_gradient,
                 len(candidate),
                 inputs=[
-                    x, inertia, previous, mass, config.dt, config.gravity,
+                    x, inertia, previous, mass, self.inertia_dt, config.gravity,
                     *body, config.body_contact_radius, body_k, material.friction, epsilon,
                     self.body_slip_wp if body_contact is not None else self._empty_planes,
                     grad_arg, self._drift_stats_wp,

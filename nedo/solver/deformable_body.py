@@ -446,9 +446,10 @@ class _DeformableBodyGraph:
         dt = solver.model.config.dt
         damping = math.exp(-solver.model.config.damping_rate * dt) if solver.model.config.damping_rate else 1.0
         wp.launch(_predict_step, nv, inputs=[
-            self.cloth_prev_wp, self.cloth_vel_wp, self.cloth_prev_vel_wp,
+            self.cloth_prev_wp, self.cloth_vel_wp, self.cloth_prev_vel_wp, self.cloth_prev_wp,  # (no BDF2 here)
             float(dt * damping), float(dt), float(solver.model.config.gravity * dt * dt),
-            int(_INIT_MODES[solver.config.initialization]), self.cloth_inertial_wp, self.cloth_pred_wp,
+            int(_INIT_MODES[solver.config.initialization]), 0, float(damping), 1.0,
+            self.cloth_inertial_wp, self.cloth_pred_wp,
         ])
         if solver.has_pins and self.pin_targets_wp is not None:
             wp.launch(_apply_pins, len(solver.pin_indices), inputs=[self.cloth_inertial_wp, self.pin_indices_wp, self.pin_targets_wp])
@@ -629,6 +630,8 @@ class DeformableBody:
                  config: DeformableBodyConfig | None = None, targets=None, attachments=None):
         if not len(body_faces):
             raise ValueError("DeformableBody requires a non-empty body surface mesh")
+        if solver.bdf2:
+            raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not DeformableBody")
         wp.init()
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
