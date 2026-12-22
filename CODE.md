@@ -332,6 +332,14 @@ Baseline (code 865c629), geomean residual [vertex weights] at K = 5 / 8 / 10 / 1
 the 20° slope at K ≥ 15 (0.2–0.6 mm in 2 s), never rests the drape below 0.08 mm/s, and franka diverges at
 K ≥ 15 (stretch 10–32, 68–76 mm into the collider).
 
+Upstream's recipe re-run unchanged (`outputs/train-repro`, 500k steps, 101 min on the shared GPU; scored at
+fcf52f0, `out/eval/repro/`): 3.02 / 1.22 / 0.93 / 0.43 / 0.18 against 2.60 / 0.98 / 0.67 / 0.37 / 0.12 for
+2026-12-08 in the same session, i.e. 16–45 % worse, about level with 2026-12-05 at low K. Worse on crumple,
+franka and the single drape at rest (0.04–0.06 mm/s vs 0.01); equal on trampoline and jump; slightly better
+on the slide. All scenes complete. It was still improving at 500k (K = 15: 0.67 / 0.60 / 0.62 / 0.49 / 0.44
+at 100k…500k). One seed: a second seed and a 1M-step run are the check on whether this is run-to-run
+variance or a recipe difference from the released network.
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
 | scene | verts | iters | × real time |
