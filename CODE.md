@@ -338,6 +338,14 @@ Baseline (code 865c629), geomean residual [vertex weights] at K = 5 / 8 / 10 / 1
 the 20° slope at K ≥ 15 (0.2–0.6 mm in 2 s), never rests the drape below 0.08 mm/s, and franka diverges at
 K ≥ 15 (stretch 10–32, 68–76 mm into the collider).
 
+Training recipe options (ours; defaults = upstream): `train.material_log` (names in `material_ranges` sampled
+log-uniformly, default `[edge_ke]`), `train.tri_ka_ratio: [lo, hi]` (tri_ka = tri_ke × ratio, replaces the tri_ka
+range). Recipes `train_budgets.yaml` (K 5–60), `train_stiff.yaml` (tri_ke 5–300 log, ratio 1–3, density 0.05–1
+log: median Y/ρ 640 vs 86 upstream), `train_both.yaml`. The run also writes `episodes.jsonl` (one line per ended
+episode: reason done/stretch/dropped/nonfinite, K, horizon, material) and logs `loss_max`, `accepted_mean`,
+`ends`, `max_memory_gb`. An episode costs horizon × K × pool/batch training steps (128 × 60 × 1.5 = 11.5k).
+The edge-ratio check rejects mostly at high K (K = 60: 8–20 % of episodes), not at high stiffness.
+
 Upstream's recipe re-run unchanged (`outputs/train-repro`, 500k steps, 101 min on the shared GPU; scored at
 fcf52f0, `out/eval/repro/`): 3.02 / 1.22 / 0.93 / 0.43 / 0.18 against 2.60 / 0.98 / 0.67 / 0.37 / 0.12 for
 2026-12-08 in the same session, i.e. 16–45 % worse, about level with 2026-12-05 at low K. Worse on crumple,
