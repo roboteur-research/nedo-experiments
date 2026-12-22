@@ -9,7 +9,8 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 ## Layout
 
 - `nedo/` — the engine (upstream + our changes). `infer.py` runs a scene YAML → `outputs/<name>/rollout.npz`;
-  its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4.
+  its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4, fixed camera
+  (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
   `train.py`/`nedo/train` = upstream cloth-only training (needs SMPL/HOOD data; untouched).
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
@@ -223,6 +224,14 @@ What still does not rest, and why:
 | kick (+soft body) | 30.5K | 40 | 0.17 |
 
 Cost is ~linear in iterations; crumple is stable from 10 (2.9×) to 30 (1.25×) iterations. Peak VRAM ≤ 5 GB.
+
+Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step):
+- Small scenes are bound by a fixed ~85 µs per iteration (kernel launch latency inside the graph, more with
+  optimizer groups or many contacts: trampoline 168, 5-layer sphere 186), not by GPU throughput. Above ~15K
+  vertices it is ~10 ns per vertex per iteration. Not profiled further.
+- Host traffic is small: positions to the host 0.01–0.1 ms; a separate `advance` call per step +0.1–0.3 ms.
+- Rigid coupling: +0.8 ms per step (3.1 vs 2.3): predict, wrench, correct and `body_at` are 0.2 ms together, the
+  rest is stepping one step per call instead of a batch.
 
 Shape retention after release, mean |dihedral| (rad), plastic vs elastic: crumple 0.25 vs 0.00 (0.15–0.21 before
 the collider got friction; rollouts are not bitwise deterministic and crumpling is chaotic, so it varies run to

@@ -14,10 +14,16 @@ _PALETTE = [
 ]
 
 
-def _frame_center(render: dict, framing: np.ndarray, index: int) -> np.ndarray:
-    if "center" in render:
-        return np.asarray(render["center"])
-    return (framing[index].min(0) + framing[index].max(0)) / 2
+def _fit_view(trajectories: list, direction: np.ndarray):
+    """A fixed camera that keeps the (T, N, 3) `trajectories` in view for the whole rollout, looking along
+    -`direction`. Returns (center, extent across the screen [m], extent up the screen [m])."""
+    back = direction / np.linalg.norm(direction)
+    right = np.cross((0.0, 1.0, 0.0), back)
+    right /= np.linalg.norm(right)
+    axes = np.stack([right, np.cross(back, right), back])
+    low = np.min([[(points @ axis).min() for axis in axes] for points in trajectories], axis=0)
+    high = np.max([[(points @ axis).max() for axis in axes] for points in trajectories], axis=0)
+    return (low + high) / 2 @ axes, high[0] - low[0], high[1] - low[1]
 
 
 def main():
@@ -36,11 +42,19 @@ def main():
     body_faces = data["body_faces"]
     components = data["component_id"]
 
-    direction = np.array(render.get("direction", [0.0, 0.0, 3.0]))
-    width, height = render.get("resolution", [1080, 1080])
+    direction = np.array(render.get("direction", [0.0, 0.0, 3.0]), dtype=float)
+    # The camera never moves (one that follows the subject's bounding box shakes with every limb).
+    if "center" in render:
+        center = np.asarray(render["center"], dtype=float)
+        width, height = render.get("resolution", [1080, 1080])
+        framing = body if body.shape[1] else cloth
+        scale = max(float(np.ptp(framing[0, :, 1])) * 0.65, 0.1)
+    else:  # fitted to the whole rollout, on a wide frame if the motion travels sideways
+        center, across, along = _fit_view([part for part in (body, cloth) if part.shape[1]], direction)
+        width, height = render.get("resolution", [1920 if across > 1.4 * along else 1080, 1080])
+        scale = 0.54 * max(along, across * height / width)
     plot = pv.Plotter(window_size=(width, height), off_screen=True)
     plot.set_background("#ffffff")
-    framing = body if body.shape[1] else cloth
 
     # render.body_opacity < 1 keeps colliders that enclose the cloth from hiding it
     surfaces = [(body, body_faces, "#b8bfc7", render.get("body_opacity", 1.0))] if len(body_faces) else []
@@ -59,11 +73,9 @@ def main():
         actor.prop.interpolation = "phong"
         items.append((mesh, verts, ids))
 
-    center = _frame_center(render, framing, 0)
     plot.camera_position = [center + direction, center, (0, 1, 0)]
     plot.enable_parallel_projection()
-    default_scale = max(float(np.ptp(framing[0, :, 1])) * 0.65, 0.1)
-    plot.camera.parallel_scale = render.get("parallel_scale", default_scale)
+    plot.camera.parallel_scale = render.get("parallel_scale", scale)
     plot.enable_anti_aliasing("ssaa")
 
     output_path = args.output or (args.folder / "rollout.mp4")
@@ -85,8 +97,6 @@ def main():
                 mesh.points = verts[index, ids]
                 mesh.clear_point_data()
                 mesh.compute_normals(cell_normals=False, consistent_normals=False, inplace=True)
-            center = _frame_center(render, framing, index)
-            plot.camera_position = [center + direction, center, (0, 1, 0)]
             plot.reset_camera_clipping_range()
             plot.render()
             frame = np.ascontiguousarray(plot.screenshot(return_img=True)[:, :, :3])

@@ -19,7 +19,7 @@ through contact. Newton PR not used.
   try groups on upstream's multi-body scenes (teapots, two-layers).
 - [x] Rigid coupling: MuJoCo bodies as colliders, contact wrench fed back, predictor–corrector per step;
   scene `rigid-trampoline`.
-  Open: per-step host round trip is the cost (find where the time goes, batch if possible); articulated/actuated
+  Open: coupling costs 0.8 ms per step, mostly from stepping one step per call (CODE.md); articulated/actuated
   MuJoCo models (a robot handling cloth); drag rigid bodies in the viewer; stiff stacks; edge/corner contact.
 - [x] Cloth at rest: static friction (`physics.friction_stick`) and strain-rate bending damping
   (`material.bend_damping`), both on in the base config.
