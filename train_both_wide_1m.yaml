@@ -1,0 +1,9 @@
+# train_both_1m.yaml with a wider stiffness range (tri_ke up to 1000, Y up to ~3000 N/m: the stiff end of knits).
+base_config: train_both_1m.yaml
+
+train:
+  material_ranges:
+    density: [0.05, 1.0]
+    tri_ke: [5.0, 1000.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]

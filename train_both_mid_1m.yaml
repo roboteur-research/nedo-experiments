@@ -1,0 +1,10 @@
+# train_both_1m.yaml with a narrower stiffness range (tri_ke up to 100 instead of 300): how much of the
+# soft-cloth cost of training on stiff cloth comes back.
+base_config: train_both_1m.yaml
+
+train:
+  material_ranges:
+    density: [0.05, 1.0]
+    tri_ke: [5.0, 100.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
