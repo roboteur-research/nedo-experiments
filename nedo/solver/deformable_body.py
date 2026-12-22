@@ -727,6 +727,7 @@ class DeformableBody:
         ])
         cf = mat.friction if mat.cloth_friction is None else mat.cloth_friction
         eps = float(cfg.friction_eps * cfg.dt)
+        no_stick = self.solver.base_energy.stick  # the empty table: static friction is off here (`disable_stick`)
         same = (cfg.cloth_contact_radius == cfg.body_contact_radius
                 and cfg.cloth_contact_stiffness == cfg.body_contact_stiffness and cf == mat.friction)
         if vt_cap:
@@ -735,7 +736,7 @@ class DeformableBody:
                 wp.launch(cloth_vt_gradient, s, inputs=[
                     x_curr_wp, x_prev_wp, self.joint.faces_wp, vhx, vhyz, fhx, fhyz, vt_v_wp, vt_f_wp,
                     float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf), eps,
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
+                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), no_stick, grad_wp,
                 ])
             else:
                 wp.launch(combined_vt_gradient, s, inputs=[
@@ -752,7 +753,7 @@ class DeformableBody:
                     x_curr_wp, x_prev_wp, self.joint.edges_wp, ehx, ehyz, ee_a_wp, ee_b_wp,
                     float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf), eps,
                     float(self.solver.config.edge_eps),
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
+                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), no_stick, grad_wp,
                 ])
             else:
                 wp.launch(combined_ee_gradient, s, inputs=[

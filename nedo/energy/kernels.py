@@ -598,8 +598,11 @@ def stick_pair_update(
     """Commit the stick point of a cloth-cloth pair at the converged positions `x` (end of a time step) into the
     table's other buffer. Only pairs in contact get an entry. The slip (since the pair stuck, or over this step if
     it had no entry) is kept within `length`, the friction smoothing length: a sliding contact drags its stick
-    point along, a new one starts with this step's slip. An entry within `length` is copied bit for bit, so a
-    contact at rest keeps its stick point exactly."""
+    point along, a new one starts with this step's slip. The stick point is also kept at the reference point's
+    level along the contact normal: an offset along the normal (the gap closed or opened since) would read as
+    slip once the normal turns against the frame (edge pairs, clamped closest points).
+    An entry within `length`, and within a quarter of it along the normal, is copied bit for bit, so a contact
+    at rest keeps its stick point exactly."""
     hit, separation, ids, weights = _resolve_cloth_pair(
         pair, vertex_count, x, faces, edges, vertices, face_ids, first_edges, second_edges, radius, edge_epsilon)
     if not hit:
@@ -618,11 +621,12 @@ def stick_pair_update(
         slip = _stick_slip(table, key, flip, coords, ids, x)
     else:
         slip = _step_slip(ids, weights, x, current)
-    slip -= wp.dot(slip, normal) * normal
+    across = wp.dot(slip, normal)
+    slip -= across * normal
     size = wp.length(slip)
     if not wp.isfinite(size):
         return
-    if not found or size > length:
+    if not found or size > length or wp.abs(across) > 0.25 * length:
         if size > length:
             slip *= length / size
         parameter = float(0.0)
