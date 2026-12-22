@@ -178,7 +178,8 @@ class Ref:
 # ---------------------------------------------------------------- engine
 
 def material(**changes):
-    return {"density": 0.2, "tri_ke": 10.0, "tri_ka": 20.0, "edge_ke": 1e-3, **changes}
+    # bend_stiffness=null: these checks are of the legacy hinge weights (edge_ke * L)
+    return {"density": 0.2, "tri_ke": 10.0, "tri_ka": 20.0, "edge_ke": 1e-3, "bend_stiffness": "null", **changes}
 
 
 def build(rest, faces, pinned, mat, gravity, damping, iterations=60):

@@ -143,7 +143,7 @@ class Energy:
         material = model.material
         self.bending_state = None
         self.bending_state_wp = self._empty_grad_1d
-        self.plastic = material.bend_yield is not None
+        self.plastic = model.bend_yield is not None
         if self.cloth_faces and (self.plastic or material.bend_rest_shape):
             state = model.rest.new_zeros((len(model.bending_indices), 3))
             if material.bend_rest_shape:
@@ -151,7 +151,7 @@ class Energy:
                 wp.launch(hinge_angles, len(state), inputs=[
                     from_torch(model.rest.contiguous(), dtype=wp.vec3), self.static[4], from_torch(angles)])
                 state[:, 0] = angles
-            state[:, 1] = material.bend_yield if self.plastic else 1.0e30
+            state[:, 1] = model.bend_yield if self.plastic else 1.0e30
             state[:, 2] = material.bend_hardening
             self.bending_state = state.contiguous()
             self.bending_state_wp = from_torch(self.bending_state, dtype=wp.vec3)

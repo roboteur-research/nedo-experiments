@@ -33,10 +33,23 @@ class Model:
     # Per-vertex optimizer group id, in contiguous runs: each group gets its own gradient normalisation and step
     # scale in the learned optimizer. Groups must not share an edge. None = the whole mesh is one group.
     groups: torch.Tensor | None = None
+    # Per-hinge initial yield angle [rad] (from Material.bend_yield); None = elastic bending.
+    bend_yield: torch.Tensor | None = None
 
     def edge_ratios(self, positions: torch.Tensor) -> torch.Tensor:
         start, end = self.edges.T
         return (positions[..., end, :] - positions[..., start, :]).norm(dim=-1) / self.rest_edge_length
+
+
+def _hinges(material: Material, length: torch.Tensor, area: torch.Tensor):
+    """Per-hinge bending weight and initial yield angle (None = elastic), from the rest edge length and the rest
+    area of the edge's two triangles; see Material.bend_stiffness / bend_yield."""
+    if material.bend_stiffness is None:
+        weight, yield_scale = material.edge_ke * length, torch.ones_like(length)
+    else:
+        # A cylinder of curvature k along the edge bends the hinge by k * A / L; weight * angle^2 / 2 = D k^2 A / 2.
+        weight, yield_scale = material.bend_stiffness * length.square() / area, area / length
+    return weight, None if material.bend_yield is None else material.bend_yield * yield_scale
 
 
 class ModelBuilder:
@@ -56,7 +69,8 @@ class ModelBuilder:
         config = config or PhysicsConfig()
         if self._geometry is None:
             self._geometry = self._build_geometry()
-        geometry, vertex_area, hinge_length = self._geometry
+        geometry, vertex_area, hinge_length, hinge_area = self._geometry
+        bending_weight, bend_yield = _hinges(material, hinge_length, hinge_area)
         if filter_rings not in self._filters:
             mesh = (geometry["faces"], geometry["edges"], len(geometry["rest"]), filter_rings)
             if self._stitches is None:
@@ -67,11 +81,12 @@ class ModelBuilder:
         return Model(
             **geometry,
             vertex_mass=vertex_area * material.density,
-            bending_weight=material.edge_ke * hinge_length,
+            bending_weight=bending_weight,
             vertex_triangle_filter=vt_filter,
             edge_edge_filter=ee_filter,
             material=material,
             config=config,
+            bend_yield=bend_yield,
         )
 
     def _build_geometry(self):
@@ -100,6 +115,7 @@ class ModelBuilder:
         ].reshape(-1, 2)
         bending_indices = torch.cat((opposite, shared_edges), dim=-1)
         hinge_length = (rest[shared_edges[:, 1]] - rest[shared_edges[:, 0]]).norm(dim=-1)
+        hinge_area = area[face_pairs].sum(dim=-1)
 
         if self.pinned is None:
             pinned = torch.zeros(len(rest), dtype=torch.bool, device=rest.device)
@@ -116,7 +132,7 @@ class ModelBuilder:
             "rest_edge_length": (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1),
             "pinned": pinned,
         }
-        return geometry, vertex_area, hinge_length
+        return geometry, vertex_area, hinge_length, hinge_area
 
 
 def _unique_edges(cells: torch.Tensor) -> torch.Tensor:
@@ -150,7 +166,7 @@ class TetModelBuilder:
         config = config or PhysicsConfig()
         if self._geometry is None:
             self._geometry = self._build_geometry()
-        geometry, vertex_volume, vertex_area, hinge_length = self._geometry
+        geometry, vertex_volume, vertex_area, hinge_length, hinge_area = self._geometry
         if filter_rings not in self._filters:
             self._filters[filter_rings] = contact_filter_keys(
                 geometry["faces"], geometry["edges"], len(geometry["rest"]), filter_rings,
@@ -158,6 +174,7 @@ class TetModelBuilder:
         vt_filter, ee_filter = self._filters[filter_rings]
         if cloth_material is None:
             cloth_material = Material(friction=material.friction, cloth_friction=material.cloth_friction)
+        bending_weight, bend_yield = _hinges(cloth_material, hinge_length, hinge_area)
         if self.tet_density is not None:
             density = self.tet_density.to(device=geometry["rest"].device, dtype=geometry["rest"].dtype)
             vertex_mass = geometry["rest"].new_zeros(len(geometry["rest"]))
@@ -175,7 +192,7 @@ class TetModelBuilder:
         return Model(
             **geometry,
             vertex_mass=vertex_mass,
-            bending_weight=cloth_material.edge_ke * hinge_length,
+            bending_weight=bending_weight,
             vertex_triangle_filter=vt_filter,
             edge_edge_filter=ee_filter,
             material=cloth_material,
@@ -183,6 +200,7 @@ class TetModelBuilder:
             tet_stiffness_scale=stiffness_scale,
             tet_material=material,
             groups=self.groups,
+            bend_yield=bend_yield,
         )
 
     def _build_geometry(self):
@@ -211,9 +229,9 @@ class TetModelBuilder:
         dm_inverse = torch.eye(2, dtype=rest.dtype, device=rest.device).expand(len(faces), 2, 2)
         face_area = rest.new_zeros(len(faces))
         vertex_area = rest.new_zeros(len(rest))
-        hinge_length = rest.new_empty(0)
+        hinge_length = hinge_area = rest.new_empty(0)
         if self.cloth_faces is not None:
-            cloth, vertex_area, hinge_length = ModelBuilder(rest, self.cloth_faces)._build_geometry()
+            cloth, vertex_area, hinge_length, hinge_area = ModelBuilder(rest, self.cloth_faces)._build_geometry()
             # Cloth triangles lead: Energy applies membrane and bending terms to the leading faces with area > 0.
             face_tet_ids = torch.cat((face_tet_ids.new_full((len(cloth["faces"]),), -1), face_tet_ids))
             faces = torch.cat((cloth["faces"], faces))
@@ -245,4 +263,4 @@ class TetModelBuilder:
             "face_tet_ids": face_tet_ids,
             "graph_edges": graph_edges,
         }
-        return geometry, vertex_volume, vertex_area, hinge_length
+        return geometry, vertex_volume, vertex_area, hinge_length, hinge_area

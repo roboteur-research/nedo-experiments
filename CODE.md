@@ -12,14 +12,15 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4, fixed camera
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
   `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
-  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Only change: the training batch sets
-  `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an illegal memory access).
-  Slow on a shared GPU: SMPL forward kinematics (`smplx` `batch_rigid_transform`, per episode reset) indexes
-  with on-GPU `parents`, 23 host syncs per call.
+  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving:
+  the training batch sets `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an
+  illegal memory access); fewer host syncs, since every sync costs ms on a time-shared GPU — SMPL `parents`
+  stays on the CPU (smplx indexed a list with it, 23 syncs per call), small host→GPU copies are pinned + async
+  (`batch.device_tensor`). 32 → ~4 syncs per step; 3k–15k steps at 30–145 steps/s depending on GPU neighbours.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
-- `tests/test_{plastic,mixed,rigid,friction,damping}.py` — plain-python tests (no pytest installed), also pytest-compatible.
+- `tests/test_{plastic,mixed,rigid,friction,damping,bending}.py` — plain-python tests (no pytest installed), also pytest-compatible.
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
@@ -128,8 +129,17 @@ Paper eq. 16, per hinge: `Φ = min_dp k/2 (θ − p − dp)² + kH/2 (α + |dp|)
   batch is replayed from the host state with plastic state already advanced; harmless (flow is idempotent at a
   fixed configuration) but not exact.
 - Not wired into `DeformableBody`/`JointBody` (they get the energy but never commit flow).
-- Yield is an angle per hinge, so it is mesh-resolution dependent — as is upstream's bending stiffness
-  (`½ edge_ke · L · θ²`). At 5 mm cells θy = 0.02 rad ≈ 25 cm bend radius (foil-like).
+- `Material.bend_stiffness` D [N m], opt-in (None = upstream `½ edge_ke L θ²`, bit for bit, what the network
+  was trained on): hinge weight `D L²/A`, A = rest area of the edge's two triangles (`model.py::_hinges`, both
+  builders). Resolution independent. With it `bend_yield` is a curvature κ_y [1/m]; the per-hinge yield angle
+  `κ_y A/L` is in `Model.bend_yield`, copied by `Energy` into `bending_state[:,1]`; a hinge yields at moment
+  D κ_y per length; H unchanged. In legacy mode both stiffness and yield angle scale with the mesh size.
+- The effective rigidity is still a mesh property. One-diagonal grid: 0.67–2 D (0.8 along the axes), with
+  bend–twist coupling. Criss-cross grid (`_sheet`, can tube: all our scenes): 0.80 D along the axes, 1.00 along
+  the diagonals, no coupling, first yield at D κ_y. Measured: `bench/bending_resolution.py`,
+  `tests/test_bending.py` (valid where D dt²/(ρ h⁴) ≲ 1.7; stiffer and the solver stops settling).
+- Our scenes were converted at equal stiffness and yield moment along the grid axes (D = 0.924 edge_ke h).
+  Crumple springs back more on the new mesh (radius of gyration 90 vs 81 mm; squeezed 55, flat 122).
 - Membrane stays elastic: shapes are held by creases only, so expect partial springback.
 
 ## Interactive viewer (`view.py`, ours)
@@ -227,6 +237,8 @@ Right:
 Wrong or missing in the model:
 - Bending: weight `edge_ke · L` makes the rigidity D = c · edge_ke · h: it halves when the mesh is refined, and
   on a one-diagonal grid c runs 0.52–2.0 with direction, with bend–twist coupling. `bend_yield` likewise.
+  Fixed for our scenes by `bend_stiffness` and criss-cross sheets (see "Elastoplastic bending"); upstream's
+  scenes and the dancer garments still use the legacy weights.
 - `lame_shift: false` (the two beam scenes and the teapots) is a different material: ν 0.3 acts as 0.167.
 - Colliders: the 2 mm penalty layer is no barrier and DAT does not cover colliders. A stiff ball passes a 10 mm
   plate. The penalty is per vertex, so the resting gap depends on the mesh.

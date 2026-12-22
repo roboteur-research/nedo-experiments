@@ -75,7 +75,8 @@ class Case:
         plan, config, _ = load_plan_and_scene(CONFIG, cuda, [
             "scene.balls=[]", "scene.resolution=3", f"physics.dt={dt!r}", f"physics.gravity={self.gravity!r}",
             f"solver.iterations={K}", f"material.tri_ke={self.mu!r}", f"material.tri_ka={self.lam!r}",
-            f"material.edge_ke={self.bend!r}", f"material.density={RHO!r}", "material.damping=0.0",
+            f"material.edge_ke={self.bend!r}", "material.bend_stiffness=null",  # legacy hinge weights
+            f"material.density={RHO!r}", "material.damping=0.0",
             f"material.bend_damping={bend_damping!r}", *overrides])
         tensor = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=cuda)
         pin_mask = pin_targets = None
