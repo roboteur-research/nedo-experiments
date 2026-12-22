@@ -3,10 +3,11 @@ material:
   density: 0.3
   tri_ke: 200.0
   tri_ka: 400.0
-  edge_ke: 0.2
+  # = legacy edge_ke 0.2, bend_yield 0.02 rad at 2.17 mm cells (one-diagonal grid), matched along the grid axes
+  bend_stiffness: 4.0e-4  # N m
   friction: 0.3
   cloth_friction: 0.3
-  bend_yield: 0.02
+  bend_yield: 10.0  # 1/m, yield moment bend_stiffness * bend_yield
   bend_hardening: 0.3
   bend_rest_shape: true
 physics:

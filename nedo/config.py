@@ -18,7 +18,13 @@ class Material:
     density: float = 0.2
     tri_ke: float = 10.0  # N/m (includes thickness)
     tri_ka: float = 20.0
-    edge_ke: float = 1e-3  # 0.5 * edge_ke * rest_length * angle^2
+    edge_ke: float = 1e-3  # legacy hinge energy 0.5 * edge_ke * rest_length * angle^2: stiffness ~ mesh size
+    # Bending rigidity D [N m]. Set: hinge energy 0.5 * D * L^2 / A * angle^2 (L rest edge length, A rest area of
+    # the edge's two triangles), i.e. 0.5 * D * curvature^2 per area with the vertices on a cylinder; independent
+    # of mesh size. Effective (beam) rigidity, from the mesh: criss-cross grid (examples/scenes.py::_sheet) 0.8 D
+    # along its axes, 1.0 D along the diagonals; one-diagonal grid 0.67-2 D with bend-twist coupling. edge_ke is
+    # then unused. None: legacy edge_ke weights, bit for bit (what the released network was trained on).
+    bend_stiffness: float | None = None
     friction: float = 0.6
     cloth_friction: float | None = None
     # Kelvin-Voigt relaxation times [s] of the membrane and of bending: stress = stiffness (strain + time * rate).
@@ -26,7 +32,11 @@ class Material:
     # convergence (a sheet sliding on a slope at 15 iterations: 91 % of the right acceleration at 0, 73 % at 0.003).
     damping: float = 0.0
     bend_damping: float = 0.0
-    bend_yield: float | None = None  # initial yield angle [rad] of a hinge; None = elastic bending
+    # Initial bending yield; None = elastic. With bend_stiffness: curvature k_y [1/m]; a hinge yields at the angle
+    # k_y * A / L (its angle on a cylinder of curvature k_y across the edge), i.e. at the moment D * k_y per length
+    # (on the criss-cross grid first yield is at D * k_y along axes and diagonals). Without bend_stiffness: yield
+    # angle [rad] of every hinge (resolution dependent).
+    bend_yield: float | None = None
     bend_hardening: float = 0.0  # linear isotropic hardening coefficient H (dimensionless)
     bend_rest_shape: bool = False  # rest dihedral angles from the rest mesh instead of flat
 

@@ -6,7 +6,7 @@ import torch
 from ..model import Material, ModelBuilder
 from ..solver.solver import Solver
 from ..state import Control, History, State
-from .batch import EpisodeCache, cache_episode_trajectory, prepare_batch
+from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch
 from .dataset import GarmentDataset, Sequence
 
 
@@ -198,7 +198,7 @@ class EpisodePool:
                       > self.config.train.max_bad_edge_fraction)
             checks.append(failed)
             checked_indices.extend(indices)
-            timesteps = positions.new_tensor([self.episodes[i].solver.model.config.dt for i in indices])[:, None, None]
+            timesteps = device_tensor([self.episodes[i].solver.model.config.dt for i in indices], positions)[:, None, None]
             velocities.update(zip(indices, (positions - previous) / timesteps))
         if checks:
             bad.update(zip(checked_indices, torch.cat(checks).cpu().tolist()))

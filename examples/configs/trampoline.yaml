@@ -4,7 +4,7 @@ material:
   density: 0.2
   tri_ke: 100.0
   tri_ka: 200.0
-  edge_ke: 0.001
+  bend_stiffness: 6.2e-6  # N m; = legacy edge_ke 0.001 at 6.7 mm cells (one-diagonal grid), along the grid axes
   friction: 0.6
 tet_material:
   density: 1000.0

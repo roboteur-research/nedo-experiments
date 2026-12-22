@@ -79,7 +79,8 @@ def _model_on_device(path: Path, gender: str, device_str: str) -> dict[str, torc
     device = torch.device(device_str)
     if device.type == "cpu":
         return model
-    return {key: value.to(device) for key, value in model.items()}
+    # `parents` stays on the CPU: smplx's kinematic chain indexes a Python list with `parents[i]`, a GPU sync each.
+    return {key: value if key == "parents" else value.to(device) for key, value in model.items()}
 
 
 @torch.no_grad()

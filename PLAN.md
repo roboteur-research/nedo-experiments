@@ -28,8 +28,13 @@ through contact. Newton PR not used.
   Damping for tets: the same strain-rate term (gradient verified) blew up the mixed trampoline scene at every
   value while tet-only was fine; removed, cause not found. Membrane damping exists but costs convergence, so off.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).
-- [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; resolution-independent bending stiffness and
-  yield (curvature-based); in-plane plasticity if springback of formed shapes is too strong.
+- [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; in-plane plasticity if springback of formed
+  shapes is too strong (crumple opens more on the criss-cross mesh).
+- [ ] Model validity (CODE.md "Is the model physical"). Done: bending independent of resolution
+  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect. In progress: the pinned-sheet
+  solver defect, how stiff a cloth the network handles. Open: colliders are no barrier (thin ones are
+  tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
+  (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
   `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest).
   Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius.

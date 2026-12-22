@@ -220,13 +220,19 @@ def _layered_beam_scene(plan: dict, device) -> Scene:
 
 
 def _sheet(n: int, side: float, height: float):
-    """Flat n x n square sheet in the xz-plane, centred on the y-axis."""
+    """Flat n x n square sheet in the xz-plane, centred on the y-axis; vertex (i, j) is i * n + j.
+    The cells' diagonals alternate (criss-cross): no bend-twist coupling, beam rigidity 0.8 bend_stiffness along
+    the axes and 1.0 along the diagonals (all diagonals one way: 0.67-2, coupled to twist)."""
     u = np.linspace(-side / 2, side / 2, n)
     x, z = np.meshgrid(u, u, indexing="ij")
     vertices = np.stack((x, np.full_like(x, height), z), axis=-1).reshape(-1, 3)
-    a = np.arange(n * n).reshape(n, n)[:-1, :-1].ravel()
+    i, j = np.meshgrid(np.arange(n - 1), np.arange(n - 1), indexing="ij")
+    a = (i * n + j).ravel()
     b = a + n
-    faces = np.stack((np.stack((a, b + 1, b), 1), np.stack((a, a + 1, b + 1), 1)), 1).reshape(-1, 3)
+    odd = ((i + j) % 2 == 1).ravel()
+    first = np.where(odd[:, None], np.stack((a, a + 1, b), 1), np.stack((a, b + 1, b), 1))
+    second = np.where(odd[:, None], np.stack((a + 1, b + 1, b), 1), np.stack((a, a + 1, b + 1), 1))
+    faces = np.stack((first, second), 1).reshape(-1, 3)
     return vertices, faces
 
 
@@ -328,7 +334,11 @@ def _can_scene(scene: dict, device) -> Scene:
     vertices = (ring[None] + np.stack((np.zeros(rows), y, np.zeros(rows)), axis=-1)[:, None]).reshape(-1, 3)
     a = (np.arange(rows - 1)[:, None] * sections + np.arange(sections)[None]).ravel()
     b = (np.arange(rows - 1)[:, None] * sections + (np.arange(sections)[None] + 1) % sections).ravel()
-    faces = np.concatenate((np.stack((a, a + sections, b + sections), 1), np.stack((a, b + sections, b), 1)))
+    # criss-cross diagonals, as in `_sheet` (with an odd section count two cells at the seam share a direction)
+    odd = ((np.arange(rows - 1)[:, None] + np.arange(sections)[None]) % 2 == 1).ravel()[:, None]
+    u = a + sections
+    faces = np.concatenate((np.where(odd, np.stack((a, u, b), 1), np.stack((a, u, b + sections), 1)),
+                            np.where(odd, np.stack((b, u, b + sections), 1), np.stack((a, b + sections, b), 1))))
 
     reach, thick = scene["plate_side"], scene["plate_thickness"]
     ground = trimesh.creation.box(extents=[reach, thick, reach])

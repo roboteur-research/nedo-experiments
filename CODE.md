@@ -11,18 +11,25 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `nedo/` — the engine (upstream + our changes). `infer.py` runs a scene YAML → `outputs/<name>/rollout.npz`;
   its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4, fixed camera
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
-  `train.py`/`nedo/train` = upstream cloth-only training (needs SMPL/HOOD data; untouched).
+  `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
+  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving:
+  the training batch sets `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an
+  illegal memory access); fewer host syncs, since every sync costs ms on a time-shared GPU — SMPL `parents`
+  stays on the CPU (smplx indexed a list with it, 23 syncs per call), small host→GPU copies are pinned + async
+  (`batch.device_tensor`). 32 → ~4 syncs per step; 3k–15k steps at 30–145 steps/s depending on GPU neighbours.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
-- `tests/test_{plastic,mixed,rigid,friction,damping,integrator}.py` — plain-python tests (no pytest installed), also
-  pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
-- `bench/model_dynamics.py` — integrator vs solver error on bare sheets against a float64 Newton reference
-  (`INTEGRATOR=bdf2`, `KS=15,30,60` env).
+- `tests/test_{plastic,mixed,rigid,friction,damping,bending,integrator}.py` — plain-python tests (no pytest
+  installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
+  - `model_dynamics.py` — dynamics checks (free flight, pendulum, elastic modes, spin, energy, mass) as a
+    measured-vs-theory table: engine at K = 15…120 against its own float64 reference (same model, converged
+    implicit Euler / implicit midpoint), which splits integrator damping from solver error. ~5–10 min.
+    `INTEGRATOR=bdf2` runs engine and reference with BDF2; `KS=15,30,60` picks the iteration counts.
   - `bench_newton.py`, `newton_sphere_layers.py` — newton-neural timing (comparison only).
 - `.venv/` (gitignored) — what we run with: py3.14, exact pins in `environment.yml` (torch 2.14.1+cu126,
   warp 1.18.0, viser 1.1.1, mujoco-core 4.2.0, …).
@@ -36,7 +43,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping integrator; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -138,8 +145,17 @@ Paper eq. 16, per hinge: `Φ = min_dp k/2 (θ − p − dp)² + kH/2 (α + |dp|)
   batch is replayed from the host state with plastic state already advanced; harmless (flow is idempotent at a
   fixed configuration) but not exact.
 - Not wired into `DeformableBody`/`JointBody` (they get the energy but never commit flow).
-- Yield is an angle per hinge, so it is mesh-resolution dependent — as is upstream's bending stiffness
-  (`½ edge_ke · L · θ²`). At 5 mm cells θy = 0.02 rad ≈ 25 cm bend radius (foil-like).
+- `Material.bend_stiffness` D [N m], opt-in (None = upstream `½ edge_ke L θ²`, bit for bit, what the network
+  was trained on): hinge weight `D L²/A`, A = rest area of the edge's two triangles (`model.py::_hinges`, both
+  builders). Resolution independent. With it `bend_yield` is a curvature κ_y [1/m]; the per-hinge yield angle
+  `κ_y A/L` is in `Model.bend_yield`, copied by `Energy` into `bending_state[:,1]`; a hinge yields at moment
+  D κ_y per length; H unchanged. In legacy mode both stiffness and yield angle scale with the mesh size.
+- The effective rigidity is still a mesh property. One-diagonal grid: 0.67–2 D (0.8 along the axes), with
+  bend–twist coupling. Criss-cross grid (`_sheet`, can tube: all our scenes): 0.80 D along the axes, 1.00 along
+  the diagonals, no coupling, first yield at D κ_y. Measured: `bench/bending_resolution.py`,
+  `tests/test_bending.py` (valid where D dt²/(ρ h⁴) ≲ 1.7; stiffer and the solver stops settling).
+- Our scenes were converted at equal stiffness and yield moment along the grid axes (D = 0.924 edge_ke h).
+  Crumple springs back more on the new mesh (radius of gyration 90 vs 81 mm; squeezed 55, flat 122).
 - Membrane stays elastic: shapes are held by creases only, so expect partial springback.
 
 ## Interactive viewer (`view.py`, ours)
@@ -222,6 +238,59 @@ What still does not rest, and why:
   compact, and keeps more shape (mean |dihedral| 0.25 vs 0.15–0.21).
 - `jelly`: the second ball rolls off the ground slab (~3.3 s).
 - Dropping 5 vertex-aligned sheets 4 mm apart tunnels while landing (worse with upstream settings).
+
+## Is the model physical (checked against theory; `bench/model_*.py`, reports in `out/model/`, not in git)
+
+Each check compares the engine with a closed form and with a float64 re-implementation of the energy solved to
+convergence, so model, time integrator and solver errors are told apart.
+
+Right:
+- Membrane: 2D Lamé μ = `tri_ke`, λ = `tri_ka`; Y = 4μ(μ+λ)/(2μ+λ), ν = λ/(2μ+λ), to 0.1 %, independent of mesh
+  direction and resolution. Mass, gravity, energy terms.
+- Tets with `lame_shift: true`: E and ν as configured (0.5 %). Contact penalty: resting gaps as the formula
+  says; ground reaction = weight. Friction: tests/test_friction.py.
+
+Wrong or missing in the model:
+- Bending: weight `edge_ke · L` makes the rigidity D = c · edge_ke · h: it halves when the mesh is refined, and
+  on a one-diagonal grid c runs 0.52–2.0 with direction, with bend–twist coupling. `bend_yield` likewise.
+  Fixed for our scenes by `bend_stiffness` and criss-cross sheets (see "Elastoplastic bending"); upstream's
+  scenes and the dancer garments still use the legacy weights.
+- `lame_shift: false` (the two beam scenes and the teapots) is a different material: ν 0.3 acts as 0.167.
+- Colliders: the 2 mm penalty layer is no barrier and DAT does not cover colliders. A stiff ball passes a 10 mm
+  plate. The penalty is per vertex, so the resting gap depends on the mesh.
+- Positions are absolute float32: a few metres from the origin forces lose resolution (gravity off by 0.7 % at
+  8 m; stiff beams never rest).
+
+Time integrator (implicit Euler at 1/300 s; independent of the solver):
+- An oscillation of frequency f loses 1 − exp(−4π² f dt) of its energy per period: a swinging cloth 14 % per
+  swing (26 % from 60°), a 15 Hz stretch mode 86 %. A free spin at 10 rad/s loses 22 % of its angular momentum
+  per second. A soft ball keeps 27 % of its energy in a bounce (~80 % as dt → 0), a stiffer one less.
+
+Solver (learned optimizer at the iteration counts we use):
+- K = 15 on the base material: linear momentum drifts (a sheet spinning at 10 rad/s gains 43 mm/s per second),
+  energy rises on ~10 % of the steps of a poked free sheet; clean from K = 30–60.
+- Fixed: with gravity exactly 0 (twist, teapots) or `initialization: inertial` a coasting sheet lost most of
+  its momentum. DAT keeps every vertex within 0.425 `query_radius` of the last contact detection; the
+  start-of-step guess was walked there through re-detections only when it included gravity, otherwise it got
+  one projection and stopped at that ball. Now always walked (≤ 8 rounds). `JointBody` still projects once.
+- Open: a stiff membrane gains energy, more so with more iterations. It is the network's own step-scale control:
+  the scale climbs to its only bound, `max_log_scale` = log(DAT ball) (unbounded without DAT), the potential
+  goes up within the step and the step ends 50–150 µm off. Pinned swing at density 0.2: sound at tri_ke/ka
+  10/20 for any K, 20/40 only at K = 15, 25/50 and up at none; it follows stiffness over density, and dt 1/600
+  is clean. More K is worse because the scale only comes back after ~40 iterations (trained on budgets ≤ 30).
+  A lower cap cures a given case (−9 for 25/50) but under-solves other scenes; needs retraining.
+  `bench/solver_defects.py`, `tests/test_solver_defects.py`.
+- Stiff bending (edge_ke 0.1 and up) and plates do not converge.
+- Stiffer cloth (`bench/stiffness_limits.py`, tri_ka = 2 tri_ke): nothing blows up to Y = 9000 N/m, but the
+  residual in motion grows with stiffness (K = 15: 0.06 / 0.18 / 0.8 / 3.3 / 13 / 38 vertex weights at
+  Y = 30 / 90 / 300 / 900 / 3000 / 9000). Statics stay right to Y = 900; at 9000 a hanging strip is 20 % short
+  even at K = 60 and jitters. 4× the iterations buys ~3× the stiffness. Low density acts like high stiffness:
+  the number that matters is about Y dt²/(ρ h²).
+
+Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real knits ~1e2–5e3, wovens
+~1e3–1e5, recalled not looked up), a hanging metre stretches 1–3 cm, and the law softens with strain where
+fabric stiffens. Tets at E = 5e4–1e5 Pa are gelatin-like; linear tets lock in bending (a beam 2 cells thick
+bends 30–50 % of the right amount).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
@@ -319,8 +388,8 @@ What BDF2 breaks or makes worse:
   them through the sheet: trampoline ball through the sheet at ~1 s and then through the ground (every K, also at
   dt 1/600); jelly −15 mm, rigid-trampoline −11 mm (Euler ≥ +1.35 mm). Euler at dt 1/1200 does the same, and BDF2
   with a 10/20 sheet does not: it is the undamped model that Euler's damping hid. Needs tet damping first.
-- The pinned stiff-membrane energy gain of the solver (dynamics.md) is no longer absorbed: membrane × 4 gains
-  10–26 % in one swing (Euler: loses 1.5–3 % instead of 15.6), × 10 gains 50–60 %.
+- The pinned stiff-membrane energy gain of the solver ("Is the model physical") is no longer absorbed:
+  membrane × 4 gains 10–26 % in one swing (Euler: loses 1.5–3 % instead of 15.6), × 10 gains 50–60 %.
 - K = 15 is noisier: a single drape settles in 4–5 s instead of ~1 s, and in 1 of 5 runs had not settled at 8 s
   (2.5 mm/s rms, 0.2 m/s spikes); rest floor 0.025 vs 0.013 mm/s. K ≥ 20–30 rests. K = 5 scenes (franka) end at
   7 vs 0.7 mm/s. Stiff bending (edge_ke 0.1) rises on 171/51/13 steps of 345 (Euler 122/7/0).
