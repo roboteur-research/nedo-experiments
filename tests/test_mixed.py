@@ -112,8 +112,8 @@ def test_cloth_unaffected_by_distant_ball():
 
     # Measured: 0.3 mm between two identical runs (the solve is not bitwise deterministic), 0.3 mm grouped.
     assert rms(grouped) < 2e-3, rms(grouped)
-    # Without groups the ball's impact drowns the cloth's gradient (measured 8 mm): the failure the groups fix.
-    assert rms(_hanging_sheet(ball, groups=False)) > 4e-3
+    # Without groups the ball's impact drowns the cloth's gradient (measured 3.5-8 mm): the failure the groups fix.
+    assert rms(_hanging_sheet(ball, groups=False)) > 5 * rms(grouped)
 
 
 if __name__ == "__main__":

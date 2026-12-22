@@ -699,6 +699,7 @@ class JointBody:
     """Coupled cloth-and-body stepper using joint DAT to keep fast-moving colliders intersection-free."""
 
     def __init__(self, solver, body, body_faces, config, targets=None):
+        solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         self.solver = solver
         self.config = config
         self.positions = body.clone()

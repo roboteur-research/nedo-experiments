@@ -4,7 +4,7 @@ material:
   tri_ke: 30.0
   tri_ka: 60.0
   edge_ke: 0.03
-  friction: 0.0
+  friction: 0.3
   cloth_friction: 0.6
   bend_yield: 0.02
   bend_hardening: 0.3

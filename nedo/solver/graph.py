@@ -16,7 +16,7 @@ import warp as wp
 
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
-from ..energy.kernels import plastic_flow
+from ..energy.kernels import plastic_flow, stick_update
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 from ..warp_utils import from_torch, stream_from_torch
 
@@ -71,6 +71,17 @@ def _maybe_plastic_flow(candidate: wp.array[wp.vec3], hinges: wp.array2d[wp.int3
     if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
         return
     plastic_flow(wp.tid(), candidate, hinges, states)
+
+
+@wp.kernel(enable_backward=False)
+def _maybe_stick_commit(status: wp.array[int], finish_flag: wp.array[int], total_iters: int,
+                        candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3], anchor: wp.array[wp.vec3],
+                        points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3],
+                        normals: wp.array2d[wp.vec3], body_radius: float, slip: wp.array2d[wp.vec3], length: float):
+    # Same gate as `_maybe_finish`, and it must run before it: it reads the start-of-step `positions`.
+    if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
+        return
+    stick_update(wp.tid(), candidate, positions, anchor, points, body_displacement, normals, body_radius, slip, length)
 
 
 @wp.kernel
@@ -299,6 +310,10 @@ class IterationGraph:
                     int(self.solver.config.iterations),
                 ],
             )
+        if base.anchor is not None:
+            gate = [self.status_wp, self.finish_flag_wp, int(self.solver.config.iterations)]
+            wp.launch(_maybe_stick_commit, len(state.positions),
+                      inputs=gate + base.stick_inputs(state.candidate, state.positions, self.body))
         wp.launch(
             _maybe_finish,
             len(state.positions),

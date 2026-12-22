@@ -77,6 +77,8 @@ class Solver:
             self.body_query = body_query
         else:
             self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
+        if model.config.friction_stick and not network.training:
+            base_energy.enable_stick(len(self.body_query.components) if self.body_query is not None else 0)
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
@@ -197,6 +199,7 @@ class Solver:
             self.energy.targets = control.attachment_targets
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
+        self.base_energy.start_stick(state.positions)
         if self.body_query is not None:
             state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
         else:
@@ -304,6 +307,7 @@ class Solver:
             velocity = (state.candidate - state.positions) / self.model.config.dt
         self.last_body_contact = state.body_contact
         self.base_energy.plastic_flow(state.candidate)
+        self.base_energy.stick_commit(state.candidate, state.positions, state.body_contact)
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
         state.positions = state.candidate.detach()
@@ -384,6 +388,7 @@ class Solver:
             terms = scalar_terms(raw_terms)
             dt = self.model.config.dt
             self.base_energy.plastic_flow(graph.state.candidate)
+            self.base_energy.stick_commit(graph.state.candidate, graph.state.positions, graph.body)
             graph.state.previous_velocity.copy_(graph.state.velocity)
             graph.state.velocity.copy_((graph.state.candidate - graph.state.positions) / dt)
             graph.state.positions.copy_(graph.state.candidate)

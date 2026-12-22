@@ -8,6 +8,8 @@ material:
   tri_ka: 20.0
   edge_ke: 0.001
   friction: 0.6
+  damping: 0.0
+  bend_damping: 0.02
 physics:
   dt: 0.0033333333333333335
   gravity: 9.81
@@ -16,6 +18,7 @@ physics:
   cloth_contact_radius: 0.002
   cloth_contact_stiffness: 1000.0
   friction_eps: 0.01
+  friction_stick: true
 solver:
   collision_backend: counting
   iterations: 30

@@ -21,6 +21,11 @@ class Material:
     edge_ke: float = 1e-3  # 0.5 * edge_ke * rest_length * angle^2
     friction: float = 0.6
     cloth_friction: float | None = None
+    # Kelvin-Voigt relaxation times [s] of the membrane and of bending: stress = stiffness (strain + time * rate).
+    # The solver sees the stiffness scaled by (1 + time / dt): harmless for bending, but membrane damping slows
+    # convergence (a sheet sliding on a slope at 15 iterations: 91 % of the right acceleration at 0, 73 % at 0.003).
+    damping: float = 0.0
+    bend_damping: float = 0.0
     bend_yield: float | None = None  # initial yield angle [rad] of a hinge; None = elastic bending
     bend_hardening: float = 0.0  # linear isotropic hardening coefficient H (dimensionless)
     bend_rest_shape: bool = False  # rest dihedral angles from the rest mesh instead of flat
@@ -52,7 +57,11 @@ class PhysicsConfig:
     body_contact_stiffness: float = 1000.0
     cloth_contact_radius: float = 0.002
     cloth_contact_stiffness: float = 1000.0
-    friction_eps: float = 0.01
+    friction_eps: float = 0.01  # slip speed [m/s] below which friction is smoothed
+    # Static friction: friction acts on the slip accumulated since a contact last stuck (kept within
+    # friction_eps * dt) instead of on the slip of one step, so loaded contacts can hold still. Against colliders
+    # in the collider's frame; cloth on cloth only where both are at rest in the world. Plain solver only.
+    friction_stick: bool = False
 
 
 @dataclass(frozen=True)

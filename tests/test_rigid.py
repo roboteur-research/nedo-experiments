@@ -34,7 +34,10 @@ def test_ground_reaction_is_weight():
     assert float(force[[0, 2]].abs().max()) < 0.02 * weight
     centre = (sim.state.positions * mass[:, None]).sum(0) / mass.sum()
     about_centre = torque - torch.linalg.cross(centre, force)
-    assert float(about_centre.abs().max()) < 0.02 * weight * 0.06  # 2 % of weight x ball radius
+    # The ball and the sheet are 1.4 m apart, so the 1 % allowed on the force (they still bounce a little) is this
+    # much torque. Measured: up to 0.5 % of weight x 1.4 m; a wrong point of application would show up as the
+    # lighter body's share of the weight.
+    assert float(about_centre.abs().max()) < 0.01 * weight * 1.4, float(about_centre.abs().max()) / (weight * 1.4)
 
 
 def _drop_sphere(density: float, seconds: float = 2.0, height: float = 0.45):

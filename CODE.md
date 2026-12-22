@@ -14,7 +14,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
-- `tests/test_{plastic,mixed,rigid}.py` — plain-python tests (no pytest installed), also pytest-compatible.
+- `tests/test_{plastic,mixed,rigid,friction,damping}.py` — plain-python tests (no pytest installed), also pytest-compatible.
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
@@ -32,7 +32,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -44,7 +44,8 @@ GPU 3 is shared; timings only count when no foreign process is active. `infer.py
 Per step: inertial prediction → K fixed iterations of {analytic energy gradient → GNN (1 mean-aggregation block,
 width 96, 113,574 params, FP16 fused Triton) → `exp(log_scale)·direction` update → DAT truncation
 (penetration-free)} → `v=(x_new-x)/dt`. No line search, no Hessian. The net sees only gradients and its own last
-update, so new energies work zero-shot. Contact = cubic penalty + smoothed Coulomb friction.
+update, so new energies work zero-shot. Contact = cubic penalty + smoothed Coulomb friction
+(with a static regime, ours, see "Coming to rest").
 
 Inference runs as one CUDA graph per step (`nedo/solver/graph.py`), GPU-resident across steps. Consequence:
 anything that must happen every step has to be a kernel captured in that graph — host-side per-step code does not
@@ -152,22 +153,56 @@ schedule keeps playing and holds its last pose.
 - Checked headless: `--frames N` prints timing; synthetic drag/probe events; headless-Chrome screenshot. Not yet
   tried by a human with a real mouse.
 
-## Why draped cloth does not come to rest (investigated, not fixed)
+## Coming to rest: static friction and bending damping (ours)
 
-It is the model, not the solver: mechanical energy never rises, a flat sheet on the ground rests at 5 µm/s, and
-the 15-iteration solve is within ~0.1 mm/s of a converged one (a 300-iteration re-solve reproduces the motion).
+Upstream cloth never rests, and it is the model, not the solver (energy never rises; a 300-iteration re-solve
+reproduces the motion). Its friction is Coulomb smoothed over a slip speed `friction_eps` = 1 cm/s and viscous
+below, so a loaded contact creeps at `eps · (1 − √(1 − T/μN))`; and nothing damps the cloth (`damping_rate` is
+global drag, terminal fall speed g/rate). A smaller `friction_eps` is not a fix: the 15-iteration solve goes
+inexact (energy rises on a quarter of the steps).
 
-- Friction has no static regime. `friction_work` (`nedo/energy/contact.py`) is Coulomb smoothed over a slip speed
-  `friction_eps` = 1 cm/s; below that it is viscous, so any sustained tangential load creeps at
-  `eps · (1 − √(1 − T/μN))`. A sheet over a sphere with its skirt on the ground still moves at 1.4–15 mm/s after
-  30 s. A sheet lying entirely on the sphere (equilibrium without friction) rests at 0.04 mm/s.
-- Nothing damps the cloth: `damping_rate` = 0 and there is no material damping, only implicit-Euler numerical
-  damping. The creep keeps triggering fold snaps (a few vertices at 0.2–1 m/s), and slow modes ring for seconds.
-- Scene settings: `crumple` has zero collider friction, so the crumpled sheet coasts rigidly (26 mm/s, 5°/s);
-  with `material.friction=0.6` it rests at 0.13 mm/s. In `jelly` the second ball rolls off the ground slab (~3.3 s).
-- Diagnostic only: `friction_eps=1e-4` + `damping_rate=20` brings the sphere drape to 0.2 mm/s. Neither is a fix:
-  that damping is global drag (terminal fall speed g/20 = 0.5 m/s), and a smaller `friction_eps` alone makes the
-  15-iteration solve inexact (energy rises on a quarter of the steps, more jitter).
+**Static friction** (`physics.friction_stick`; dataclass default off = upstream, base `config.yaml` on).
+Friction acts on the tangential displacement since the contact last stuck instead of on one step's; that
+displacement is kept within the smoothing length `friction_eps·dt` (33 µm), so a sliding contact drags its
+reference along and sliding friction is unchanged. State lives in `Energy` (`anchor`, `body_slip`), committed at
+the end of each step by `stick_update` (eager `finish`, `_finalize_resident`, in-graph `_maybe_stick_commit`).
+- Collider contact: per (vertex, collider component) stored slip, relative to the collider's own motion. Exact in
+  a moving frame (sheet rides a slab accelerating to 0.3 m/s with < 0.1 mm slip). `body_wrench` uses it too.
+- Cloth on cloth (also cloth on tet surface): per-vertex world-space anchor on a leash of that length; the pair
+  kernels read `anchor` in place of the start-of-step positions. Holds only where both sides are at rest in the
+  world. Contacts moving together trail equal offsets that cancel, which leaves exactly upstream's rate friction
+  (a stack on a moving slab creeps 3.7 mm/s per layer at 20°, as before).
+  Tried and rejected: anchors fixed in the world with a per-pair clamp. Exact under translation, but every pair
+  accumulates `separation × rotation angle` (pairs that touch at an angle have mm of lateral separation), and a
+  stack on a 1 rad/s turntable slid apart by 9–21 cm (rate friction: 2 mm). Collapsing the anchors of a pair
+  onto each other fixes face-on pairs and makes angled ones leak. Per-vertex storage cannot do this; it needs
+  per-pair stick points in material coordinates.
+- Off while training and in the co-sim solvers (`disable_stick`), which do not commit the state.
+
+**Damping** is Kelvin–Voigt, i.e. on strain rate, so rigid motion and free fall are untouched: a dissipation
+potential in the strain change since the start of the step, added in the gradient path only (not in `evaluate`,
+so energy values and training do not see it). `material.bend_damping` and `material.damping` (membrane) are
+relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
+- Base config: `bend_damping: 0.02`, `damping: 0`. Bending damping is free (no measurable cost in speed or
+  accuracy). Membrane damping settles trampoline-like scenes faster but costs convergence: a sheet sliding at 40°
+  reaches 91 % of the right acceleration at 15 iterations without it, 73 % with 0.003 s. Above ~0.01 s it adds
+  solver noise instead.
+- The same term for tets (gradient checked against autograd) blew up the mixed trampoline scene at every value
+  tried (0.0003–0.01 s) while tet-only `squishy-ball` was fine. Removed; cause not found.
+
+Measured, last second of the run, v_rms, new vs stick and damping off:
+sheet draped over the sphere 0.014 mm/s by 4 s vs 1.7–9 at 8 s; the 5-layer drape 0.10 at 8 s vs 4.6;
+sheet on a 20° slope < 20 µm in 2 s vs 3.7 mm/s; 3 and 5 (non-aligned) stacked sheets on it 0.000 mm/s.
+No cost in speed (13 scenes, 0.95–1.08× of before, inside the noise), no scene fails.
+
+What still does not rest, and why:
+- Soft balls on the trampoline: 36 mm/s at 10 s (before: 10–29, it varies). They roll, and rolling without slip
+  dissipates nothing; what stopped them before was friction creep. Needs damping in the tets (see above);
+  `material.damping=0.003` (the sheet's membrane) gets it to 5 mm/s.
+- `crumple` had zero collider friction, so the released ball coasted (33 mm/s). Now 0.3: rests at 0.3 mm/s, stays
+  compact, and keeps more shape (mean |dihedral| 0.25 vs 0.15–0.21).
+- `jelly`: the second ball rolls off the ground slab (~3.3 s).
+- Dropping 5 vertex-aligned sheets 4 mm apart tunnels while landing (worse with upstream settings).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
@@ -189,8 +224,9 @@ the 15-iteration solve is within ~0.1 mm/s of a converged one (a 300-iteration r
 
 Cost is ~linear in iterations; crumple is stable from 10 (2.9×) to 30 (1.25×) iterations. Peak VRAM ≤ 5 GB.
 
-Shape retention after release, mean |dihedral| (rad), plastic vs elastic: crumple 0.15–0.20 vs 0.00 (rollouts are
-not bitwise deterministic and crumpling is chaotic, so it varies run to run), cup 0.14 vs 0.006,
+Shape retention after release, mean |dihedral| (rad), plastic vs elastic: crumple 0.25 vs 0.00 (0.15–0.21 before
+the collider got friction; rollouts are not bitwise deterministic and crumpling is chaotic, so it varies run to
+run), cup 0.14 vs 0.006,
 can keeps 6.8 cm of 12 cm (crushed to 4.5) while the elastic tube does not stay crushed.
 
 Mixed scenes: no body vertex crosses the cloth (min clearance 1.4 mm at 2 mm contact radius, both scenes); on the

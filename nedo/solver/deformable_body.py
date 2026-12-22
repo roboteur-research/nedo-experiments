@@ -489,13 +489,14 @@ class _DeformableBodyGraph:
             float(cfg.dt), float(cfg.gravity),
             base_energy._empty_planes, base_energy._empty_planes, base_energy._empty_planes,
             float(cfg.body_contact_radius), 0.0, float(mat.friction), float(cfg.friction_eps * cfg.dt),
-            self.cloth_grad_wp, self.drift_stats_wp,
+            base_energy._empty_planes, self.cloth_grad_wp, self.drift_stats_wp,
         ])
         elastic_count = max(len(solver.model.faces), len(solver.model.bending_indices))
         if elastic_count:
             wp.launch(elasticity_gradient, elastic_count, inputs=[
-                self.cloth_curr_wp, faces, dm, area, hinges, bending_weight, base_energy.bending_state_wp,
-                float(mat.tri_ke), float(bulk), float(slope), self.cloth_grad_wp,
+                self.cloth_curr_wp, self.cloth_prev_wp, faces, dm, area, hinges, bending_weight,
+                base_energy.bending_state_wp, float(mat.tri_ke), float(bulk), float(slope),
+                float(mat.damping / cfg.dt), float(mat.bend_damping / cfg.dt), self.cloth_grad_wp,
             ])
         if self.stitch is not None:
             if self.att_targets_wp is not None and owner._att_surf_ids_wp is not None:
@@ -629,6 +630,7 @@ class DeformableBody:
         if not len(body_faces):
             raise ValueError("DeformableBody requires a non-empty body surface mesh")
         wp.init()
+        solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
         self.device, self.nv, self.nb = body.device, len(solver.model.rest), len(body)
         self.positions = body.clone()
@@ -765,8 +767,9 @@ class DeformableBody:
             bulk_b = 3.0 * k_reg
             slope_b = (bulk_b * (1.0e-10 - 1.0) - k_reg) / 2.0e-10
             wp.launch(elasticity_gradient, len(self.surf_faces), inputs=[
-                body_curr_wp, self.surf_faces_wp, body_dm_wp, body_area_wp,
-                self._empty_hinges, self._empty_bweight, self._empty_bstate, k_reg, bulk_b, slope_b, body_grad_wp,
+                body_curr_wp, body_curr_wp, self.surf_faces_wp, body_dm_wp, body_area_wp,
+                self._empty_hinges, self._empty_bweight, self._empty_bstate, k_reg, bulk_b, slope_b, 0.0, 0.0,
+                body_grad_wp,
             ])
         elif reg == "laplacian" and k_reg > 0.0:
             wp.launch(_body_laplacian_gradient, len(self.surf_edges),
