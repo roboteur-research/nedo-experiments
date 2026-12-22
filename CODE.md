@@ -11,7 +11,11 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `nedo/` — the engine (upstream + our changes). `infer.py` runs a scene YAML → `outputs/<name>/rollout.npz`;
   its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4, fixed camera
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
-  `train.py`/`nedo/train` = upstream cloth-only training (needs SMPL/HOOD data; untouched).
+  `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
+  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Only change: the training batch sets
+  `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an illegal memory access).
+  Slow on a shared GPU: SMPL forward kinematics (`smplx` `batch_rigid_transform`, per episode reset) indexes
+  with on-GPU `parents`, 23 host syncs per call.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
@@ -20,6 +24,9 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
+  - `model_dynamics.py` — dynamics checks (free flight, pendulum, elastic modes, spin, energy, mass) as a
+    measured-vs-theory table: engine at K = 15…120 against its own float64 reference (same model, converged
+    implicit Euler / implicit midpoint), which splits integrator damping from solver error. ~5–10 min.
   - `bench_newton.py`, `newton_sphere_layers.py` — newton-neural timing (comparison only).
 - `.venv/` (gitignored) — what we run with: py3.14, exact pins in `environment.yml` (torch 2.14.1+cu126,
   warp 1.18.0, viser 1.1.1, mujoco-core 4.2.0, …).
@@ -205,6 +212,44 @@ What still does not rest, and why:
   compact, and keeps more shape (mean |dihedral| 0.25 vs 0.15–0.21).
 - `jelly`: the second ball rolls off the ground slab (~3.3 s).
 - Dropping 5 vertex-aligned sheets 4 mm apart tunnels while landing (worse with upstream settings).
+
+## Is the model physical (checked against theory; `bench/model_*.py`, reports in `out/model/`, not in git)
+
+Each check compares the engine with a closed form and with a float64 re-implementation of the energy solved to
+convergence, so model, time integrator and solver errors are told apart.
+
+Right:
+- Membrane: 2D Lamé μ = `tri_ke`, λ = `tri_ka`; Y = 4μ(μ+λ)/(2μ+λ), ν = λ/(2μ+λ), to 0.1 %, independent of mesh
+  direction and resolution. Mass, gravity, energy terms.
+- Tets with `lame_shift: true`: E and ν as configured (0.5 %). Contact penalty: resting gaps as the formula
+  says; ground reaction = weight. Friction: tests/test_friction.py.
+
+Wrong or missing in the model:
+- Bending: weight `edge_ke · L` makes the rigidity D = c · edge_ke · h: it halves when the mesh is refined, and
+  on a one-diagonal grid c runs 0.52–2.0 with direction, with bend–twist coupling. `bend_yield` likewise.
+- `lame_shift: false` (the two beam scenes and the teapots) is a different material: ν 0.3 acts as 0.167.
+- Colliders: the 2 mm penalty layer is no barrier and DAT does not cover colliders. A stiff ball passes a 10 mm
+  plate. The penalty is per vertex, so the resting gap depends on the mesh.
+- Positions are absolute float32: a few metres from the origin forces lose resolution (gravity off by 0.7 % at
+  8 m; stiff beams never rest).
+
+Time integrator (implicit Euler at 1/300 s; independent of the solver):
+- An oscillation of frequency f loses 1 − exp(−4π² f dt) of its energy per period: a swinging cloth 14 % per
+  swing (26 % from 60°), a 15 Hz stretch mode 86 %. A free spin at 10 rad/s loses 22 % of its angular momentum
+  per second. A soft ball keeps 27 % of its energy in a bounce (~80 % as dt → 0), a stiffer one less.
+
+Solver (learned optimizer at the iteration counts we use):
+- K = 15 on the base material: linear momentum drifts (a sheet spinning at 10 rad/s gains 43 mm/s per second),
+  energy rises on ~10 % of the steps of a poked free sheet; clean from K = 30–60.
+- Gravity exactly 0 (twist, teapots) or `initialization: inertial`: a coasting sheet loses most of its momentum.
+- A pinned sheet with a stiffer membrane gains energy, more so with more iterations (tri_ke/ka 25/50 and up;
+  trampoline scenes are at 100/200).
+- Stiff bending (edge_ke 0.1 and up) and plates do not converge.
+
+Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real knits ~1e2–5e3, wovens
+~1e3–1e5, recalled not looked up), a hanging metre stretches 1–3 cm, and the law softens with strain where
+fabric stiffens. Tets at E = 5e4–1e5 Pa are gelatin-like; linear tets lock in bending (a beam 2 cells thick
+bends 30–50 % of the right amount).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
