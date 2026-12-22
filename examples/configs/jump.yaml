@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/jump
+sequence: ../../ext/nedo-examples/jump
 material:
   density: 0.2
   tri_ke: 12.0

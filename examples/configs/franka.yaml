@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/franka
+sequence: ../../ext/nedo-examples/franka
 material:
   density: 0.4
   tri_ke: 25.0

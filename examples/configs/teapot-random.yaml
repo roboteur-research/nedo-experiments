@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/teapot/pot.npz
+sequence: ../../ext/nedo-examples/teapot/pot.npz
 material:
   density: 1000.0
   young_modulus: 100000.0

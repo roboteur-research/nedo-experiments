@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/twist
+sequence: ../../ext/nedo-examples/twist
 material:
   density: 0.4
   tri_ke: 50.0

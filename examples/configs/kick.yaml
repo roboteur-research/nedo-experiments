@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/kick
+sequence: ../../ext/nedo-examples/kick
 material:
   tri_ke: 22.0
   tri_ka: 41.0

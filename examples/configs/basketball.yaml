@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/basketball
+sequence: ../../ext/nedo-examples/basketball
 material:
   cloth_friction: 0.6
 solver:

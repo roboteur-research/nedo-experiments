@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/ballet
+sequence: ../../ext/nedo-examples/ballet
 material:
   density: 0.25
   tri_ke: 12.0

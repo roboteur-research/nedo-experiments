@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/rumba
+sequence: ../../ext/nedo-examples/rumba
 material:
   density: 0.15
   tri_ke: 12.0

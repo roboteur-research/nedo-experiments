@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/two-layers
+sequence: ../../ext/nedo-examples/two-layers
 material:
   density: 0.25
   tri_ke: 15.0

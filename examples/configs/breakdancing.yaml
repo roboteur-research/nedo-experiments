@@ -1,5 +1,5 @@
 base_config: ../../config.yaml
-sequence: ../../../nedo-examples/breakdancing
+sequence: ../../ext/nedo-examples/breakdancing
 material:
   cloth_friction: 0.6
 physics:
