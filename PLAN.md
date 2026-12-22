@@ -29,8 +29,8 @@ through contact. Newton PR not used.
   while set down, then hang over the edge and never quite rest; fine at K = 30); a sheet set on a fully pinned
   sheet never rests at K = 15 with stick on; the stick table does not grow when it is full; rebuild the
   evaluation state bank (it holds per-vertex anchors, not stick points, and the trampoline's old ball mesh).
-  Damping for tets: the same strain-rate term (gradient verified) blew up the mixed trampoline scene at every
-  value while tet-only was fine; removed, cause not found. Membrane damping exists but costs convergence, so off.
+  Damping for tets exists (`tet_material.damping`, capped), off by default: under Euler it only costs bounce.
+  Membrane damping exists but costs convergence, so off.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; in-plane plasticity if springback of formed
   shapes is too strong (crumple opens more on the criss-cross mesh).
@@ -48,8 +48,9 @@ through contact. Newton PR not used.
   (CODE.md). Fine-tune on budgets 5–15 with the remaining budget as an input, our energies in the loop.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
-  Open before it can be a default: damping in the tets (mixed scenes break without it), the pinned stiff-membrane
-  energy gain, K ≥ 30 for clean rest; co-sim solvers and training.
+  Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
+  for clean rest, mixed scenes need `tet_material.damping` 0.003 (else balls bounce off the trampoline);
+  co-sim solvers and training.
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.
