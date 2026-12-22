@@ -284,7 +284,9 @@ class Viewer:
             spent = time.perf_counter() - started
             for handle, ids in self.meshes:
                 handle.vertices = self.positions[ids]
-            if self.body_handle is not None and self.sim.body is not self.shown_body:
+            # A co-simulated body is one tensor updated in place; scheduled colliders come as a new tensor when moved.
+            if self.body_handle is not None and (
+                    self.sim.joint_body is not None or self.sim.body is not self.shown_body):
                 self.shown_body = self.sim.body
                 self.body_handle.vertices = self.shown_body.cpu().numpy()
             if self.probe_handle is not None:
