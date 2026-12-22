@@ -151,7 +151,7 @@ def check_material_kernel():
         g = torch.zeros_like(x)
         wp.launch(_tet_gradient, len(energy._tets_i32), device=str(DEV), inputs=[
             wp.from_torch(x, dtype=wp.vec3), energy._tets_wp, energy._dm_inv_wp, energy._volume_wp, mu, lam,
-            wp.from_torch(g, dtype=wp.vec3)])
+            wp.from_torch(x, dtype=wp.vec3), 0.0, 0.0, wp.from_torch(g, dtype=wp.vec3)])
         wp.synchronize()
         return float(g[top, 1].double().sum()) / side ** 2, float(g[right, 0].double().sum()) / side ** 2
 

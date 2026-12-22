@@ -11,9 +11,11 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from nedo.config import Material, PhysicsConfig, SolverConfig
-from nedo.energy import Energy
-from nedo.model import ModelBuilder
+from examples.scenes import _soft_ball
+from nedo.config import Material, PhysicsConfig, SolverConfig, TetMaterial
+from nedo.energy import Energy, TetEnergy
+from nedo.energy.tet import DAMPING_STRAIN_CAP
+from nedo.model import ModelBuilder, TetModelBuilder
 from tests.test_plastic import grid
 
 DEV = torch.device("cuda")
@@ -94,6 +96,47 @@ def test_bending_damping():
 
     _check(_damping_gradient(build, start, end), potential, end)
     assert float(_damping_gradient(build, start, _rigid_motion(start)).abs().max()) < 1e-4
+
+
+def test_tet_damping():
+    ball, tets = _soft_ball(3, 0.05)
+    rest = torch.as_tensor(ball, dtype=torch.float32, device=DEV)
+    tets = torch.as_tensor(tets, device=DEV)
+    start = rest + 0.004 * torch.randn(rest.shape, generator=torch.Generator().manual_seed(3)).to(DEV)
+    time = 0.002
+    mu, lam = TetMaterial(young_modulus=5e4, lame_shift=False).lame
+    shear, bulk = 2.0 * mu * time / PHYSICS.dt, (lam + 2.0 * mu / 3.0) * time / PHYSICS.dt
+    q0 = shear * DAMPING_STRAIN_CAP ** 2
+
+    def build(damped):
+        material = TetMaterial(young_modulus=5e4, damping=time if damped else 0.0)
+        return TetEnergy(Energy(TetModelBuilder(rest, tets).build(material, PHYSICS), SolverConfig()))
+
+    model = build(True).model
+
+    def q(x):  # dE : S of every tet, S uncapped
+        def strain(p):
+            corners = p[model.tets]
+            f = (corners[:, 1:] - corners[:, :1]).transpose(1, 2) @ model.tet_dm_inverse.double()
+            return 0.5 * (f.transpose(-1, -2) @ f)
+        change = strain(x) - strain(start.double())
+        trace = change.diagonal(dim1=-1, dim2=-2).sum(-1)
+        deviator = change - trace[:, None, None] / 3.0 * torch.eye(3, dtype=x.dtype, device=x.device)
+        return shear * deviator.square().sum((-1, -2)) + bulk * trace.square()
+
+    def potential(x):
+        value = q(x)
+        density = torch.where(value > q0, (q0 * value).sqrt() - 0.5 * q0, 0.5 * value)
+        return (model.tet_volume.double() * density).sum()
+
+    for size, capped in ((5e-5, False), (2e-3, True)):  # below the cap everywhere; above it in ~40 % of the tets
+        end = start + size * torch.randn(rest.shape, generator=torch.Generator().manual_seed(4)).to(DEV)
+        assert bool((q(end.double()) > q0).any()) == capped
+        gradient = _damping_gradient(build, start, end)
+        _check(gradient, potential, end)
+    # rigid motion: float32 round-off only (2e-5 of the gradient of the last deformation)
+    rigid = _damping_gradient(build, start, _rigid_motion(start))
+    assert float(rigid.abs().max()) < 1e-3 * float(gradient.abs().max())
 
 
 if __name__ == "__main__":

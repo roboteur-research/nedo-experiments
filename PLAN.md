@@ -15,8 +15,7 @@ through contact. Newton PR not used.
   config dropdown and parameter editing with in-process rebuild.
   Open: hands-on feel/tuning by a human; grab on co-simulated body scenes.
 - [x] Cloth + tets in one scene (one mesh, one solve, per-body optimizer groups); scenes `jelly`, `trampoline`.
-  Open: a proper tet mesher for round bodies;
-  try groups on upstream's multi-body scenes (teapots, two-layers).
+  Open: try groups on upstream's multi-body scenes (teapots, two-layers).
 - [x] Rigid coupling: MuJoCo bodies as colliders, contact wrench fed back, predictor–corrector per step;
   scene `rigid-trampoline`.
   Open: coupling costs 0.8 ms per step, mostly from stepping one step per call (CODE.md); articulated/actuated
@@ -26,8 +25,10 @@ through contact. Newton PR not used.
   Cloth on cloth sticks per contact pair, in material coordinates: stacks of any depth, moving and turning
   frames (CODE.md).
   Open: collider contact under rotation (its displacement is taken one step off, and its stored slip does not
-  turn with the collider: a sheet creeps on a turntable); a sheet set on a fully pinned sheet never rests at
-  K = 15 with stick on; the K = 15 solver lets the top of a deep stack slide a few cm while it is set down.
+  turn with the collider: a sheet creeps on a turntable); deep stacks at K = 15 (the top sheets slide a few cm
+  while set down, then hang over the edge and never quite rest; fine at K = 30); a sheet set on a fully pinned
+  sheet never rests at K = 15 with stick on; the stick table does not grow when it is full; rebuild the
+  evaluation state bank (it holds per-vertex anchors, not stick points, and the trampoline's old ball mesh).
   Damping for tets: the same strain-rate term (gradient verified) blew up the mixed trampoline scene at every
   value while tet-only was fine; removed, cause not found. Membrane damping exists but costs convergence, so off.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).

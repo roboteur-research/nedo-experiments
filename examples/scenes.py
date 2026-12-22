@@ -1,6 +1,8 @@
 import math
 
 import numpy as np
+from scipy.spatial import ConvexHull, Delaunay
+from scipy.spatial.transform import Rotation
 import torch
 import trimesh
 
@@ -356,13 +358,95 @@ def _can_scene(scene: dict, device) -> Scene:
     return _kinematic_scene((vertices, faces), [ground, plate], offsets_at, duration, device)
 
 
+def _radius_ratio(p):
+    """3 inradius / circumradius of tets `p` (M, 4, 3): 1 regular, 0 flat, negative inverted."""
+    a, b, c = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]
+    bc, ca, ab = np.cross(b, c), np.cross(c, a), np.cross(a, b)
+    vol6 = (a * bc).sum(1)
+    centre = (a * a).sum(1)[:, None] * bc + (b * b).sum(1)[:, None] * ca + (c * c).sum(1)[:, None] * ab
+    area = sum(np.sqrt((n * n).sum(1)) for n in (bc, ca, ab, bc + ca + ab))  # twice the surface area
+    return 6.0 * vol6 * np.abs(vol6) / (area * np.sqrt((centre * centre).sum(1)))  # circumradius = |centre| / 2 vol6
+
+
 def _soft_ball(cells: int, radius: float):
-    """Tetrahedral ball: a Kuhn-split cube with every vertex pushed radially from its cube shell onto a sphere."""
-    vertices, tets = _cuboid_tets(cells, cells, cells, 2.0 / cells)
-    vertices -= 1.0
-    shell = np.abs(vertices).max(1, keepdims=True)
-    length = np.linalg.norm(vertices, axis=1, keepdims=True)
-    return vertices * radius * shell / np.maximum(length, 1e-12), tets
+    """Tetrahedral ball without slivers; about as many vertices, tets and surface triangles as a `cells`^3 grid.
+    Surface: geodesic sphere of frequency 0.8 cells, relaxed toward equal area per vertex. Interior: BCC lattice of
+    spacing 2 radius / cells. Delaunay, then 30 rounds of ODT smoothing (each interior vertex moves to the
+    volume-weighted mean of its tets' circumcentres), then the tets left below radius ratio 0.45 are fixed by a
+    pattern search on their interior vertices, connectivity kept. At cells 8-10: min dihedral 21 deg, radius ratio
+    >= 0.42 (the cube mapped onto a sphere that this replaced: 1 deg, 0.001). Deterministic, ~1 s at cells 10.
+    Turned so that a face centre of the icosahedron points down (-y): with per-vertex contact the resting height
+    depends on the orientation, and that is one of its minima (an icosahedron vertex is a maximum: a ball set down
+    on one rolls away from it)."""
+    freq = max(2, round(0.8 * cells))
+    ico = trimesh.creation.icosahedron()
+    i, j = (g.ravel() for g in np.meshgrid(np.arange(freq + 1), np.arange(freq + 1)))
+    i, j = i[i + j <= freq, None] / freq, j[i + j <= freq, None] / freq
+    a, b, c = (ico.vertices[ico.faces[:, k], None] for k in range(3))
+    surface = (a + (b - a) * i + (c - a) * j).reshape(-1, 3)
+    surface /= np.linalg.norm(surface, axis=1, keepdims=True)
+    surface = surface[np.sort(np.unique(surface.round(9), axis=0, return_index=True)[1])]
+    for _ in range(20):  # toward equal areas per vertex (the contact penalty is per vertex)
+        tri = ConvexHull(surface).simplices
+        p = surface[tri]
+        weight = np.repeat(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1), 3)
+        centre = np.repeat(p.mean(1), 3, axis=0)
+        surface = np.stack([np.bincount(tri.ravel(), weight * centre[:, d], len(surface)) for d in range(3)], 1)
+        surface /= np.linalg.norm(surface, axis=1, keepdims=True)
+    # BCC: half-step grid points whose coordinates are all even (cube corners) or all odd (cube centres)
+    grid = np.stack(np.meshgrid(*[np.arange(-cells, cells + 1)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    interior = grid[(grid % 2 == grid[:, :1] % 2).all(1)] / cells
+    interior = interior[np.linalg.norm(interior, axis=1) < 1.0 - 1.0 / cells]
+    s, k = math.sin(0.1), math.cos(0.1)  # turned off the surface's symmetry planes: no cospherical ties
+    interior = interior @ np.array([[k, -s, 0], [s, k, 0], [0, 0, 1]]) @ np.array([[1, 0, 0], [0, k, -s], [0, s, k]])
+    vertices, free = np.concatenate((surface, interior)), np.arange(len(surface) + len(interior)) >= len(surface)
+
+    for _ in range(30):
+        tets = Delaunay(vertices).simplices
+        p = vertices[tets]
+        a, b, c = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]
+        vol6 = np.einsum("ij,ij->i", a, np.cross(b, c))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            centre = p[:, 0] + ((a * a).sum(1)[:, None] * np.cross(b, c) + (b * b).sum(1)[:, None] * np.cross(c, a)
+                                + (c * c).sum(1)[:, None] * np.cross(a, b)) / (2.0 * vol6[:, None])
+        outside = ~(np.linalg.norm(centre, axis=1) <= 1.0)  # (or flat): use the centroid
+        centre[outside] = p[outside].mean(1)
+        weight = np.repeat(np.abs(vol6), 4)
+        mass = np.bincount(tets.ravel(), weight, len(vertices))
+        moved = np.stack([np.bincount(tets.ravel(), weight * np.repeat(centre[:, d], 4), len(vertices))
+                          for d in range(3)], 1)
+        vertices[free] = moved[free] / mass[free, None]
+    tets = Delaunay(vertices).simplices.astype(np.int64)
+    flip = np.linalg.det(vertices[tets[:, 1:]] - vertices[tets[:, :1]]) < 0
+    tets[flip] = tets[flip][:, [0, 2, 1, 3]]
+
+    order = np.argsort(tets.ravel(), kind="stable")
+    start = np.searchsorted(tets.ravel()[order], np.arange(len(vertices) + 1))
+    dirs = np.concatenate((np.eye(3), -np.eye(3), np.stack(np.meshgrid(*[[-1, 1]] * 3), -1).reshape(-1, 3) / 3 ** 0.5))
+    edge = np.linalg.norm(vertices[tets[:, 0]] - vertices[tets[:, 1]], axis=1).mean()
+
+    def badness(q):  # sum of q^-4 per row: dominated by the worst tet, inverted = inf
+        return np.where(q > 0, np.maximum(q, 1e-9) ** -4, np.inf).sum(-1)
+
+    for _ in range(20):
+        bad = np.unique(tets[_radius_ratio(vertices[tets]) < 0.45])
+        bad = bad[free[bad]]
+        if len(bad) == 0:
+            break
+        for v in bad:
+            around = tets[order[start[v]:start[v + 1]] // 4]
+            mine = around == v
+            best, step = badness(_radius_ratio(vertices[around])), 0.2 * edge
+            while step > 0.005 * edge:
+                p = np.broadcast_to(vertices[around], (len(dirs), *around.shape, 3)).copy()
+                p[:, mine] = (vertices[v] + step * dirs)[:, None]
+                score = badness(_radius_ratio(p.reshape(-1, 4, 3)).reshape(len(dirs), -1))
+                if score.min() < best:
+                    best, vertices[v] = score.min(), vertices[v] + step * dirs[score.argmin()]
+                else:
+                    step *= 0.5
+    down = Rotation.align_vectors([0.0, -1.0, 0.0], [-1.0, -1.0, -1.0])[0].as_matrix()  # (-1,-1,-1): a face centre
+    return vertices @ down.T * radius, tets
 
 
 def _jelly_scene(scene: dict, device) -> Scene:
