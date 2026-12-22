@@ -1,0 +1,20 @@
+base_config: ../../config.yaml
+sequence: ../../../nedo-examples/kick
+material:
+  tri_ke: 22.0
+  tri_ka: 41.0
+solver:
+  iterations: 40
+  query_radius: 0.02
+stitch_stiffness: 1000.0
+attachment_stiffness: 1000
+deformable_body:
+  target_stiffness: 100.0
+  membrane_stiffness: 800.0
+  regularization: membrane
+  query_radius_scale: 1.2
+save_stride: 12
+check_stride: 30
+render:
+  center: [0.0, 0.0, 0.0]
+  direction: [2.1, 0.4, 2.1]

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nedo"
+version = "0.1.0"
+description = "Neural Deformable Optimizer"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.5",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "PyYAML>=6.0",
+    "warp-lang>=1.10",
+    "trimesh>=5.1",
+]
+
+[project.optional-dependencies]
+train = ["smplx>=0.1.28"]
+render = ["pyvista", "imageio-ffmpeg"]
+
+[tool.setuptools.packages.find]
+include = ["nedo", "nedo.*"]
