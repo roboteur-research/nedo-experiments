@@ -14,9 +14,8 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
   `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving:
   the training batch sets `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an
-  illegal memory access); fewer host syncs, since every sync costs ms on a time-shared GPU — SMPL `parents`
-  stays on the CPU (smplx indexed a list with it, 23 syncs per call), small host→GPU copies are pinned + async
-  (`batch.device_tensor`). 32 → ~4 syncs per step; 3k–15k steps at 30–145 steps/s depending on GPU neighbours.
+  illegal memory access); fewer host syncs — SMPL `parents` stays on the CPU (smplx indexed a list with it),
+  small host→GPU copies are pinned + async (`batch.device_tensor`). See "Training step" below.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
@@ -312,6 +311,29 @@ Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real
 ~1e3–1e5, recalled not looked up), a hanging metre stretches 1–3 cm, and the law softens with strain where
 fabric stiffens. Tets at E = 5e4–1e5 Pa are gelatin-like; linear tets lock in bending (a beam 2 cells thick
 bends 30–50 % of the right amount).
+
+## Training step: where the time goes (ours)
+
+A step = one iteration of 8 of the 12 pool episodes: pack → forward graph → energy → backward graph → one
+host read of the finiteness checks (it decides acceptance and the optimizer step) → optimizer graph → bookkeeping
+(accept, frame ends, resets, next-frame setup). GPU work ≈ 3.8 ms/step, about 2.3 of it the FP32 network
+forward/backward (GEMM-bound), ~0.35 the Muon step (hundreds of tiny kernels).
+The host thread is the other bound: everything after the check read until the next forward is serial Python while
+the GPU has little queued. Made output-preserving (checked bitwise in real runs: detection pairs, packed graph, stand-in states):
+- Contact detection in training replays a captured graph per detector (was ~30 eager launches).
+- Graph packing (node ids, offsets, padding) runs inside the forward graph; the finiteness checks of the network
+  outputs and parameter gradients inside the forward/backward graphs.
+- `EpisodePool.prepare_ahead`: before the check read, episodes finishing a frame get their next frame set up
+  (velocity, edge check, body/cloth contacts) on stand-in episodes; `accept_many` installs a stand-in only if the
+  result stands (else it is dropped; nothing but contact-query scratch was written).
+- Host reads (`batch.read_later`) wait on an event after their copy, not for the whole queue, so the stand-ins'
+  GPU work runs behind the read.
+- A resumed pool's sequences are moved to the GPU (else every `control_at` was a blocking copy).
+Measured alone on the GPU, alternating old/new: late regime (resumed at 500k) 163–165 → 194 steps/s, GPU busy
+74–77 → 92 %; early (from scratch) 128–129 → 146–147. Two processes on one GPU were GPU-bound before and after
+(188 → 193 total, 99 %): one process now does what two did. Not output-preserving, so not done: merging SMPL posing calls (batch size changes the bits),
+lagging any check by a step, pipelining the next step's selection (generator order). Resets cost ~5 ms each
+(SMPL posing ~4 ms of small ops), ~27 % of the early step, ~4 % late.
 
 ## Network evaluation (`bench/eval_network.py`, ours)
 
