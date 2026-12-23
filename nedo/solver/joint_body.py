@@ -701,6 +701,8 @@ class JointBody:
     def __init__(self, solver, body, body_faces, config, targets=None):
         if solver.bdf2:
             raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not JointBody")
+        if solver.config.initialization == "extrapolated":
+            raise NotImplementedError("solver.initialization=extrapolated needs the plain solver, not JointBody")
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         self.solver = solver
         self.config = config

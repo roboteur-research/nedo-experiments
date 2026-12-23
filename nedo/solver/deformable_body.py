@@ -632,6 +632,8 @@ class DeformableBody:
             raise ValueError("DeformableBody requires a non-empty body surface mesh")
         if solver.bdf2:
             raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not DeformableBody")
+        if solver.config.initialization == "extrapolated":
+            raise NotImplementedError("solver.initialization=extrapolated needs the plain solver, not DeformableBody")
         wp.init()
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets

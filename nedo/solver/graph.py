@@ -291,7 +291,8 @@ class IterationGraph:
             # The start-of-step guess is walked to through DAT with re-detection (`_predictor_step`): one projection
             # stops at the DAT ball around the contact snapshot's reference, short of the guess.
             # Without gravity in the guess it is the inertial position itself (`Solver.predict` writes both).
-            aliased = solver.config.initialization == "inertial" or solver.model.config.gravity == 0.0
+            mode = solver.config.initialization
+            aliased = mode == "inertial" or (mode != "extrapolated" and solver.model.config.gravity == 0.0)
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
             self.pred_target = self.state.inertial if aliased else torch.empty_like(state.positions)
@@ -524,14 +525,22 @@ class IterationGraph:
                 refit=False,
             )
         if solver.dat is None:
-            solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate)
+            # (as `Solver.prepare`: the cloth contacts are detected at the start guess, its choice does not see them)
+            solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate,
+                           gradient=lambda x, inertial: self.energy.gradient(
+                               x, inertial, state.positions, self.body, cloth_pairs=None,
+                               body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness))
             self.status[_REFRESH:_REFRESH + 1].zero_()
             self.condition.fill_(1)
             self.prepare_pending.zero_()
             return
         self.status[_REFRESH:_REFRESH + 1].zero_()
         target = self.pred_target
-        solver.predict(state, control, inertial_out=state.inertial, target_out=target)
+        solver.predict(state, control, inertial_out=state.inertial, target_out=target,
+                       gradient=lambda x, inertial: self.energy.gradient(
+                           x, inertial, state.positions, self.body, cloth_pairs=self.pairs,
+                           pair_counts=self.pair_counts, body_stiffness=self.body_stiffness,
+                           cloth_stiffness=self.cloth_stiffness, reference=self.snapshot.reference))
         projection = solver.dat.project(
             self.snapshot, target, state.positions, pair_counts=self.pair_counts,
         )

@@ -70,6 +70,7 @@ QUICK = {"iterations": [8, 15], "checks": ["incline40", "swing"], "scenes": ["cr
 FINGERPRINTS = {}  # key -> fingerprint; filled by --make-bank, else loaded from the manifest and checked
 RECORDING = False
 NEW_PARAMS = set()  # parameters not in the bank's fingerprints, reported in eval.json and eval.md
+SET = []  # --set overrides (section.key=value) applied to every scene; exempt from the fingerprint check
 
 
 def checked(sim, key):
@@ -84,8 +85,9 @@ def checked(sim, key):
         return sim
     ref = FINGERPRINTS[key]
     diffs = ["mesh"] if found["mesh"] != ref["mesh"] else []
+    exempt = {entry.split("=", 1)[0] for entry in SET}
     diffs += [f"{s}.{k}: {ref['params'][s][k]} -> {v}" for s, d in found["params"].items() for k, v in d.items()
-              if k in ref["params"][s] and ref["params"][s][k] != v]
+              if k in ref["params"][s] and ref["params"][s][k] != v and f"{s}.{k}" not in exempt]
     for s, d in found["params"].items():  # parameters the code added since: fine if their default is the old physics
         NEW_PARAMS.update(f"{s}.{k}={v}" for k, v in d.items() if k not in ref["params"][s])
     if diffs:
@@ -96,7 +98,7 @@ def checked(sim, key):
 
 def build(config, overrides, weights, K, eager=False):
     plan, cfg, scene = load_plan_and_scene(BANK_DIR / "configs" / f"{config}.yaml", DEV,
-                                           [*overrides, f"solver.iterations={K}", f"solver.cuda_graph={not eager}"])
+                                           [*overrides, *SET, f"solver.iterations={K}", f"solver.cuda_graph={not eager}"])
     return checked(Simulation(plan, cfg, scene, weights), " ".join([config, *overrides])), cfg
 
 
@@ -293,7 +295,7 @@ def incline(weights, K, angle_degrees):
         BANK_DIR / "configs/sphere.yaml", DEV,
         ["scene.layers=1", "scene.side=0.2", "scene.resolution=21", "scene.layer_gap=0.004",
          "scene.layer_rotation_step_degrees=0", f"material.friction={FRICTION}",
-         f"material.cloth_friction={FRICTION}", f"solver.iterations={K}"])
+         f"material.cloth_friction={FRICTION}", *SET, f"solver.iterations={K}"])
     angle = math.radians(angle_degrees)
     c, s = math.cos(angle), math.sin(angle)
     rotation = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=DEV)
@@ -440,7 +442,10 @@ def main():
     p.add_argument("--parts", default="bank,checks,scenes")
     p.add_argument("--eager", action="store_true", help="bank on the eager solver path (solver.cuda_graph=false)")
     p.add_argument("--make-bank", action="store_true")
+    p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                   help="override for every scene (e.g. solver.initialization=extrapolated); repeatable")
     a = p.parse_args()
+    SET.extend(a.set)
     weights = a.weights.resolve()
     if a.make_bank:
         make_bank(weights)
@@ -457,7 +462,7 @@ def main():
     FINGERPRINTS.update(manifest["fingerprints"])
     result = {"weights": str(weights), "weights_sha256": sha256(weights), "code": git_head(),
               "bank": {"weights_sha256": manifest["weights_sha256"], "K": manifest["K"], "code": manifest["code"]},
-              "window": WINDOW, "burn_in": BURN_IN, "quick": a.quick, "eager": a.eager, "iterations": Ks,
+              "window": WINDOW, "burn_in": BURN_IN, "quick": a.quick, "eager": a.eager, "set": SET, "iterations": Ks,
               "by_K": {}, "seconds": {}}
     started = time.monotonic()
     for K in Ks:
@@ -485,7 +490,8 @@ def main():
     (out / "eval.json").write_text(json.dumps(result, indent=1))
     head = (f"`{weights.name}` (sha256 {result['weights_sha256']}), code {result['code']}, bank by "
             f"{manifest['weights_sha256']} at K={manifest['K']}; window {WINDOW} steps, first {BURN_IN} unscored"
-            f"{', eager path' if a.eager else ''}{', quick' if a.quick else ''}; {result['seconds']['total']:.0f} s"
+            f"{', eager path' if a.eager else ''}{', quick' if a.quick else ''}"
+            f"{''.join(f', --set {s}' for s in SET)}; {result['seconds']['total']:.0f} s"
             f"{'; parameters newer than the bank: ' + ', '.join(result['new_params']) if NEW_PARAMS else ''}\n\n")
     (out / "eval.md").write_text(head + text + "\n")
     print(head + text)
