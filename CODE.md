@@ -603,7 +603,8 @@ bench/eval_network.py --compare out/eval/v3/train-1m DIR [DIR ...]   # ratios; *
 bench/eval_network.py --compare DIR                                  # DIR/eval.md again, from its eval.json
 bench/eval_network.py --make-states                                  # the state set, once per change of physics
 ```
-Alone on a GPU, K = 5, 8, 15, 30: `step` 48–49 s, `checks` 92–94 s. `DIR/eval.json` holds every run and case.
+Alone on a GPU, K = 5, 8, 15, 30: `step` 48–49 s, `checks` 92–94 s + 84 s of stall check (eager; measured on a
+GPU shared with a training). `DIR/eval.json` holds every run and case.
 
 **One-step accuracy** (`step`): what networks and solver changes are compared on. For saved states, ONE time
 step at K iterations against x*, the positions that step converges to, as the rms distance of the free vertices
@@ -659,7 +660,7 @@ needed is still missing). The residual, the old score, is reported next to it an
 
 **Behaviour checks** (`checks`), closed loop on the graph path, each tied to a failure we have had. Pass band =
 around the converged engine's value (K = 60), wide enough for the spread at K = 30; values of the released
-network at K = 5 / 8 / 15 / 30 (4–5 runs) / 60 (2 runs):
+network at K = 5 / 8 / 15 / 30 (4–5 runs; the stall check 1 run) / 60 (2 runs):
 
 | check | catches | band | 5 | 8 | 15 | 30 | 60 |
 |---|---|---|---|---|---|---|---|
@@ -673,13 +674,14 @@ network at K = 5 / 8 / 15 / 30 (4–5 runs) / 60 (2 runs):
 | crumple, v_rms in the last s of 10 [mm/s] | the same, crushed ball | < 1.5 | 0.8–2.4 | 0.3–1.3 | 0.06–2.6 | 0.17–1.1 | 0.33–0.38 |
 | can, speed of its centre of mass at 5.3–6.3 s [mm/s] | the released can speeding up along the ground | < 30 | 18–28 | 19–41 | 6–14 | 11–14 | 6 |
 | trampoline, share of the ball's fall recovered | balls bouncing too little | 0.93–0.96 | 0.69–0.71 | 0.73–0.75 | 0.84–0.86 | 0.92 | 0.945–0.947 |
+| stall: share of iterations at the step-scale floor with Q > 1e4, on the slide, the slide at tri_ke 300, the swing, the swing at tri_ke 100 (eager) | a controller that stops the solver ("Step-scale floor") | ≤ 0.001 | 0 | 0 | 0 | 0 | |
 | largest edge stretch / collider depth [mm] in all of them | blow-ups, tunnelling | < 3.2 / < 1 | 2.7–2.8 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 |
 
 So the released network at its usual K = 15 fails slide, cup and trampoline, and the stiff swing at every K up
 to 60: that swing (two corners pinned, released horizontal) is clean only from K = 120 for either network (0
 rises, return 0.773–0.777 at K = 120 and 240; the 1M network at K = 60: 31 rises, 0.759). The crumple check is
-weak: 40× between runs at K = 15, one FAIL means little. The slow ones: crumple (8 s at K = 30), drape (6), can
-(5), cup (5); the rest ≤ 4 s each.
+weak: 40× between runs at K = 15, one FAIL means little. The slow ones: stall (38 s at K = 30, eager), crumple
+(8 s), drape (6), can (5), cup (5); the rest ≤ 4 s each.
 
 **Comparing** (`--compare BASELINE DIR…`): per row and K the ratio to the baseline (step rows, speeds) or
 `baseline → value`, with `*` where the difference is beyond the baseline's run-to-run noise at 99 %. The noise
@@ -702,7 +704,9 @@ Baselines, `out/eval/v3/` (engine cfee9dc-baf2aa3-a89c278, i.e. master 9107e6c),
 | `train-1m-extrapolated` (`--set solver.initialization=extrapolated`) | 27.6 / 14.0 / 4.9 / 1.2 | 12.4 / 3.4 / 0.65 / 0.058 | 31.0 / 19.2 / 7.0 / 1.7 | 55.4 / 39.2 / 19.0 / 8.4 |
 
 Also there: `2026-12-08-K60` (the checks at K = 60), `bank/<network>` (the old score on this engine),
-`ft2-control` and `ft2-coarse4` (a fine-tuned control and a two-level network, `--without trampoline`).
+`ft2-control` and `ft2-coarse4` (a fine-tuned control and a two-level network, `--without trampoline`),
+`ft3-{fix,control}-{d2,cs,1m}` (the step-scale floor fine-tunes, "Step-scale floor") and `ft3-start-*` (the
+stall check alone on the 1M networks and the release).
 By group, released network: smooth motion is what stiffness costs (ke10 / ke100 / ke300 smooth: 26 / 74 / 94 %
 left at K = 5, 1.8 / 33 / 65 % at 15, 0.1 / 13 / 44 % at 30; closing 16 / 32 / 72 % at K = 5 and 0.3 / 8 / 20 %
 at 15), the first step after rest is the worst soft-cloth case at low K (kick 65 / 23 / 2 %), stacks 43–64 %
@@ -1001,7 +1005,7 @@ on the first step after rest (kick cases, adaptive start), after its first itera
 `_accept` could do): kick-step error cap-10 2.2× / 1.3× lower at K = 8 / 15, cap-100 3× / 1.5×, swing-10 1.2× /
 1.4×, but swing-100 1.3× / 1.4× higher, and the next steps mixed. Before the first iteration (an oracle): similar.
 
-## Step-scale floor: networks that stall there (open; a training defect, no engine guard)
+## Step-scale floor: networks that stall there (open; no engine guard, and the training fixes tried do not repair it)
 
 The log step scale (per group and axis, carried across steps) is clamped at `MIN_LOG_SCALE` = −20 (2 nm). At the
 floor a move no longer changes the float32 gradient, so the inputs are a fixed point (gradient = last gradient,
@@ -1010,10 +1014,11 @@ last update / scale = last direction, 0.6–0.9 rms, not saturated) and the cont
   unchanged gradient (move 1.4e-7 m) with −3.0, floor at iteration 3; from then −1.9…−3 every iteration, gradient
   constant, the sheet slides on at 0.168 m/s. `train-1m` on that step: −2.9 (to −18.7), then +1.0 ten times in a
   row; released: +1 from iteration 1. No runaway in the features: the controller's answer is absorbing.
-- Who: all four depth-2 / two-level 1M networks; not `train-1m` or the released one (other plain seeds not
-  probed). Slide iterations at the floor: d2 98 % (K = 15, 30), two-level 32 %, stiff d2 42 %, stiff two-level
-  20 % (K = 30; slide 0.45 / 0.69 / 0.83 of exact: those networks' K = 30 slide failures are this). Not this: the
-  cup speeds (scale ≥ −18.2 in the cup for d2 and two-level at K = 15 and the released network at K = 5, where
+- Who (the stall check below, eager, 1 run, K = 15 / 30; swing 1200 steps here): `train-1m-d2` slide 0.98 / 0.98,
+  slide at tri_ke 300 0.98 / 0.98, swing 0.02 / 0.09; `train-coarse-1m` slide 0.003 / 0.21; `train-stiff-1m-d2`
+  slide 0 / 0.27, swing 0.002 / 0.013; `train-coarse-stiff-1m` slide 0.001 / 0.42, slide at tri_ke 300 0.007 /
+  0.024 (their K = 30 slide failures are this). The stiff swing: 0 for all. Released and `train-1m`: 0 (but
+  see below). Not this: the cup speeds (scale ≥ −18.2 in the cup for d2 and two-level at K = 15 and the released network at K = 5, where
   one eager run left at 5.8 m/s, and 15); the first step after rest (scale at −14…−16, climbs at +1 per iteration).
 - Healthy networks use the floor too, at converged rest: the released network ends 835 of 2141 steps there in
   `test_bending`'s 20 mm cantilever (K = 20, tiny loads; on any axis), 10 of 480 in `test_integrator`'s K = 60
@@ -1029,14 +1034,47 @@ last update / scale = last direction, 0.6–0.9 rms, not saturated) and the cont
     again within the step); the cantilever does not rest.
   - Higher floor: d2 slide (K = 15) 0.36 / 0.57 / 0.985 at −18 / −16 / −14; at −14 the released cantilever's
     statics are off (D_eff spread 9.5 %, test allows 4 %); −16 passes but cures half.
-- What separates stall from rest: Q = dt² rms(|g|/m) / e^log_scale at the floor. d2 stall 7e6–3e8, `train-1m`'s
-  landing touch 4–5e4, drape rest 80–170, cantilever 0.7–51. "Revive only if Q > 1e6" fits these, with 100× margin
-  from one healthy sample and stiff rest (float noise × κ, est. ~1e4 at tri_ke 1000) not measured; it needs
-  masses and dt in both network paths or a reduction at every accept site (6). Not built.
-- Training side: the clamp's gradient is zero, so a stalled iteration teaches the controller nothing. Candidates:
-  a straight-through floor in `forward_packed` (the controller's backward is normalised by `NormalizeBackward`,
-  so the sign survives at 2 nm); episodes started at the floor under a large gradient; a stall check in
-  `eval_network.py` (steps ending at the floor with Q ≫ 1) before judging a network.
+- What separates stall from rest: Q = dt² rms over the free vertices of (g / m), per axis, over the floor's step
+  e^−20: the gradient in floor steps. Healthy networks at the floor (all at rest): cantilever ≤ 60 (any network),
+  drape rest 80–170, the tri_ke 100 hang at rest 510–2000 (released, K = 15: 125 of 6000 iterations at the
+  floor). Rest noise in floor steps wherever the scale is (released, K = 15, 400 steps from the state set's rest
+  states): tri_ke 10 median 60–180, tri_ke 300 median 1.1–1.2e3, 99th percentile 0.9–1.4e4 (stiff hangs at
+  tri_ke 300 / 1000 do not rest at K ≤ 15: 26–106 mm/s). Stalls: after the slide's landing 1e4–3e8 (median 5e7),
+  sliding on at the floor (stiff d2, K = 30) median 2e4, which is the whole correction of a sliding step; d2's
+  swing 1e4–1e6; `train-1m`'s landing touch 4–5e4 (1–2 iterations). So no Q threshold is a clean engine guard
+  (stalls go down to the size of a step's correction, stiff rest noise up to 1e4). In the stall check's cases
+  (all in motion) healthy networks never reach the floor (released: log scale ≥ −16.7), so there Q > 1e4 is safe.
+- **Stall check** (`eval_network.py`, `stall` in CHECKS; eager path, `floor_watch` hooks the network): share of
+  iterations with some axis at the floor and Q > 1e4, on the 40° slide (180 steps), the same at tri_ke 300, the
+  pinned swing (450 steps) and the swing at tri_ke 100; pass ≤ 0.001 (3 iterations of the slide at K = 15).
+  84 s for the released network at K = 5 / 8 / 15 / 30, 2–4× that for depth-2 / two-level (PyTorch path).
+  Released: 0 everywhere; `train-1m`: 0 but for the slide at K = 5 (0.02: its landing touch takes a few steps of
+  5 iterations to climb out; its fine-tunes 0). A stall's onset is chaotic: two runs of `train-coarse-stiff-1m`
+  at K = 30 gave 0.16 and 0.42 on the slide; read it as pass/fail.
+- Training fixes tried (60k-step fine-tunes, each against a control fine-tuned identically without the change;
+  commit 8e139eb, reverted): (a) the floor straight-through in training (`clamp_min` forward, identity backward,
+  both network paths; inference bit for bit unchanged); (b) 5 % of frames started at the floor, the last update
+  rescaled with the scale so the inputs are those of any frame start (`EpisodePool.accept_many`).
+  - In training's own states they work: the pool of the 1M run with every episode put at the floor, `ft-d2`
+    control climbs +0.2…0.7 per iteration (1 of 9 episodes stays at the floor), the fixed one +0.5…1 (none
+    stays); the normalised controller gradient there points up in every episode.
+  - They do not repair the stall. d2 (from weights only: fresh optimizer state, the 1M run's pool; `--resume`
+    of a checkpoint built by a scratch script): slide 0.81 / 0 / 0 / 0 → 0 / 0 / 0 / 0.44 at K = 5 / 8 / 15 / 30,
+    stall share 0 / 0.98 / 0.98 / 0.98 → 0.97 / 0.98 / 0.98 / 0.94; at the stall it now answers −3.00 on every
+    axis (control −1.5…−2.6) although its update is a descent direction (cos(g, u) −0.98 / −1.0 on x / y).
+    Two-level stiff (`train-coarse-stiff-1m`): slide at K = 30 0.85 → 0.82, stall 0.21 → 0.13. Also tried on d2,
+    none repairs (stall at K = 8 / 15, eager): 10× the LR (3e-5) 0.91 / 0.95 (control 0.98 / 0.98); 10 % of the
+    pool's episodes a flat sheet dropped onto a static slab tilted 0–45° (as training data) 0.93 / 0.93 (control
+    0.98 / 0.98).
+  - Costs: on the plain network (`train-1m` fine-tune) the released can moves at 0.8–1.6 m/s at K = 5 in 4 of 4
+    runs (control 11–20 mm/s); step score "all" × 1.07 / 1.08 / 1.04 / 1.01, ke10 × 1.20 / 1.24 at K = 5 / 8.
+  - Where the slide stall comes from: not the landing's free fall (started in contact: the same), not float
+    rounding of the stored last update (the network's own update stored instead, as training does: the same).
+    The collider barrier (inference only, training has none) makes it permanent: without it every d2 network
+    stalls from the landing for 30–48 steps (fixed 36, control 48), then climbs out; with it, never. `train-1m`:
+    no stall either way. So what training would need is the barrier's held states (proposals projected,
+    gradient into the plane released), and even then the landing onset is d2's own: not known how to train it
+    away. Not tried: a from-scratch run with (a) + (b).
 
 ## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
 
@@ -1056,6 +1094,10 @@ of zeros; `runner.load_grown` compares the two networks bit for bit on a random 
 They get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 in `train_ft.yaml`). At 1× a new
 input's weights stayed at rms < 1e-3 over 30k steps (Muon moves each entry ~6e-7 per step at LR 3e-6).
 A fine-tune's own checkpoint cannot be resumed with new parameters (its "new" optimizer is not mapped back).
+A run of which only weights exist (`train-1m-d2`, `train-stiff-1m-d2`, trained on the other node) resumes from a
+checkpoint put together from its weights, fresh optimizer state (`build_optimizers(...)`'s empty state dicts) and
+the pool, sampler and step of a run on the same recipe (`ft-start`); no code change. Its control starts from the
+same file.
 
 What it measures (on the old score: bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
 - Scoring noise is small: 1M network 2.13 / 0.741 / 0.235 / 0.080, spread 1–5 %; the code here vs f71d00b
@@ -1152,9 +1194,9 @@ at K = 5 | 8 | 15:
   franka 2–2.5×, cup and can checks fail by orders of magnitude. With the two-level network on top it is the
   best-behaved network so far (checks: only the stiff swing fails from K = 15; cup and crumple pass at every K)
   and no worse than the soft seeds on soft cloth (≈ ×0.9–1.0).
-- Depth 2 on the soft recipe stalls: on smooth soft motion its step scale falls to the floor (log −20) and the
-  step returns the start guess (slide check: zero acceleration at K ≥ 8). Two-level (soft) reaches the floor at
-  K = 30 on the slide. One run each; under investigation as an engine defect (a state the solver cannot leave).
+- All four depth-2 / two-level networks stall at the step-scale floor on the 40° slide (d2 at K ≥ 8, the others
+  at K = 30; "Step-scale floor"): their slide failures, and part of their soft-cloth scores, are that. Read
+  their comparisons with the stall check next to them. Fine-tunes do not repair it.
 - Running: two-level + depth 2 and a second two-level seed (stiff recipe), two-level on tri_ke 5–100
   (`train_coarse_mid_1m.yaml`), a second depth-2 seed (soft).
 

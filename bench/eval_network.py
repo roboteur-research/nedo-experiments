@@ -299,7 +299,7 @@ CHECKS = {
     "can": (check_can, {"speed_mm_s": ("can: speed of its centre of mass, 5.3-6.3 s [mm/s]", 0, 30.0, "log")}),
     # 0.945-0.947
     "trampoline": (check_trampoline, {"recovered": ("trampoline: share of the ball's fall recovered", 0.93, 0.96, "lin")}),
-    # 0 for the healthy networks at every K (0.001: 3 iterations of the slide at K = 15)
+    # released: 0 at every K (0.001: 3 iterations of the slide at K = 15)
     "stall": (check_stall, {name: (f"stall: share of iterations at the floor, {name}", 0, 0.001, "lin")
                             for name in STALL_CASES}),
 }
