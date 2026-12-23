@@ -31,7 +31,10 @@ _EE_COUNT = wp.constant(5)
 _OVERFLOW = wp.constant(6)
 _CALM = wp.constant(7)  # this step may stop early (see `_accept`)
 SPENT = wp.constant(8)  # iterations run since the graph was built
-_STATUS_SIZE = 9
+# In-graph contact detections since the graph was built: [DETECTED] on the walk to the start guess,
+# [DETECTED + 1] in the iterations.
+DETECTED = wp.constant(9)
+_STATUS_SIZE = 11
 
 
 @wp.kernel(enable_backward=False)
@@ -154,6 +157,7 @@ def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capa
     status[_UPDATED] = 1
     status[_VT_COUNT] = wp.int32(vt_total)
     status[_EE_COUNT] = wp.int32(ee_total)
+    status[DETECTED + wp.min(status[ITER_INDEX], 1)] += 1
 
 
 @wp.kernel(enable_backward=False)
@@ -292,11 +296,13 @@ class IterationGraph:
             # stops at the DAT ball around the contact snapshot's reference, short of the guess.
             # Without gravity in the guess it is the inertial position itself (`Solver.predict` writes both), unless
             # the collider barrier moves the guess.
-            aliased = ((solver.config.initialization == "inertial" or solver.model.config.gravity == 0.0)
+            mode = solver.config.initialization
+            aliased = ((mode == "inertial" or (mode != "extrapolated" and solver.model.config.gravity == 0.0))
                        and not solver.barrier)
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
             self.pred_target = self.state.inertial if aliased else torch.empty_like(state.positions)
+            self.walk_reference = torch.empty_like(state.positions)
             self.pred_remaining_wp = wp.from_torch(self.pred_remaining)
             self.pred_cond_wp = wp.from_torch(self.pred_cond)
         else:
@@ -528,7 +534,11 @@ class IterationGraph:
             )
             solver.mark_exempt(state.positions)
         if solver.dat is None:
-            solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate)
+            # (as `Solver.prepare`: the cloth contacts are detected at the start guess, its choice does not see them)
+            solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate,
+                           gradient=lambda x, inertial: self.energy.gradient(
+                               x, inertial, state.positions, self.body, cloth_pairs=None,
+                               body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness))
             solver.hold_outside(state.candidate, self.body)
             self.status[_REFRESH:_REFRESH + 1].zero_()
             self.condition.fill_(1)
@@ -536,13 +546,17 @@ class IterationGraph:
             return
         self.status[_REFRESH:_REFRESH + 1].zero_()
         target = self.pred_target
-        solver.predict(state, control, inertial_out=state.inertial, target_out=target)
+        solver.predict(state, control, inertial_out=state.inertial, target_out=target,
+                       gradient=lambda x, inertial: self.energy.gradient(
+                           x, inertial, state.positions, self.body, cloth_pairs=self.pairs,
+                           pair_counts=self.pair_counts, body_stiffness=self.body_stiffness,
+                           cloth_stiffness=self.cloth_stiffness, reference=self.snapshot.reference))
         solver.hold_outside(target, self.body)
         projection = solver.dat.project(
             self.snapshot, target, state.positions, pair_counts=self.pair_counts,
         )
         state.candidate.copy_(projection.positions)
-        wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+        wp.capture_if(wp.from_torch(projection.needs_refresh), self._walk_refresh)
         wp.launch(
             _predictor_init,
             1,
@@ -562,7 +576,7 @@ class IterationGraph:
             self.snapshot, self.pred_target, self.state.candidate, pair_counts=self.pair_counts,
         )
         self.state.candidate.copy_(projection.positions)
-        wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+        wp.capture_if(wp.from_torch(projection.needs_refresh), self._walk_refresh)
         wp.launch(
             _predictor_advance,
             1,
@@ -630,11 +644,17 @@ class IterationGraph:
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 
-    def refresh(self):
+    def _walk_refresh(self):
+        self.solver.dat.walk_reference(self.state.candidate, self.pred_target, out=self.walk_reference)
+        self.refresh(self.walk_reference)
+
+    def refresh(self, reference=None):
+        """Detect contacts at `reference` (default: the candidate), which becomes the snapshot's reference."""
+        reference = self.state.candidate if reference is None else reference
         if self.surface_ids is not None:
-            torch.index_select(self.state.candidate, 0, self.surface_ids, out=self.query.positions)
+            torch.index_select(reference, 0, self.surface_ids, out=self.query.positions)
         else:
-            self.query.positions.copy_(self.state.candidate)
+            self.query.positions.copy_(reference)
         self.query.calculate()
         wp.launch(
             _check_capacity,
@@ -652,7 +672,7 @@ class IterationGraph:
                 self.condition_wp,
             ],
         )
-        wp.capture_if(self.safe_wp, self.pack_snapshot)
+        wp.capture_if(self.safe_wp, lambda: self.pack_snapshot(reference))
 
     def _pack_slot(self, slot, sources, targets):
         pack[(triton.cdiv(slot.counts.numel(), 4),)](
@@ -660,8 +680,8 @@ class IterationGraph:
             slot.counts.numel(), slot.capacity, 4, 32, not slot.is_vt, num_warps=4,
         )
 
-    def pack_snapshot(self):
-        self.snapshot.reference.copy_(self.state.candidate)
+    def pack_snapshot(self, reference):
+        self.snapshot.reference.copy_(reference)
         if self.query.counting is not None:
             self.query.counting.copy_pairs_into(
                 self.pairs, self.status_wp, self.surface_ids_wp, self.bucket_ends_wp,

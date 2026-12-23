@@ -735,6 +735,8 @@ def prepare_batch(episodes):
             e.solver.model.config.gravity * (e.solver.model.config.dt ** 2) for e in group
         ], positions)[:, None]
         mode = solver.config.initialization
+        if mode == "extrapolated":
+            raise NotImplementedError("solver.initialization=extrapolated is inference only (Solver.predict)")
         if mode == "inertial" or not bool((gravity_step != 0).any()):
             target = inertial
         elif mode == "gravity":

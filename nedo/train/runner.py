@@ -25,19 +25,37 @@ def learning_rate(config, step: int) -> float:
     return nodes[-1]["rate"]
 
 
+def load_grown(network, saved) -> list:
+    """Load checkpoint weights `saved` into `network`, which may have parameters the checkpoint lacks (a network
+    grown by a new option, e.g. an extra input layer). Those must start at zero, so that the network is the
+    same function as the checkpoint's; they are returned."""
+    loaded = network.load_state_dict(saved, strict=False)
+    if loaded.unexpected_keys:
+        raise ValueError(f"checkpoint parameters the network does not have: {loaded.unexpected_keys}")
+    new = [p for name, p in network.named_parameters() if name in loaded.missing_keys]
+    if any(bool(p.any()) for p in new):
+        raise ValueError(f"parameters new to the checkpoint must start at zero: {loaded.missing_keys}")
+    return new
+
+
 def contact_scale(config, step: int) -> float:
     duration = config.train.contact_ramp_steps
     fraction = min(max(step, 0) / duration, 1.0) if duration else 1.0
     return config.train.contact_scale_start + fraction * (1 - config.train.contact_scale_start)
 
 
-def build_optimizers(network, config):
+def build_optimizers(network, config, new=()):
+    """`new`: parameters a resumed checkpoint lacks; they get an AdamW of their own ("new", not in the checkpoint)
+    at `new_parameter_lr_scale` times the learning rate (the group's "lr_scale", see `GraphedOptimizers.set_lr`)."""
     rate = learning_rate(config, 0)
     matrix = []
     other = []
     output_ids = {id(p) for head in (network.direction_head, network.scale_head)
                   for p in head[-1].parameters()}
+    new_ids = {id(p) for p in new}
     for parameter in network.parameters():
+        if id(parameter) in new_ids:
+            continue
         if config.optimizer == "muon" and parameter.ndim == 2 and id(parameter) not in output_ids:
             matrix.append(parameter)
         else:
@@ -47,6 +65,10 @@ def build_optimizers(network, config):
     if matrix:
         optimizers["muon"] = torch.optim.Muon(matrix, lr=rate, weight_decay=config.weight_decay,
                                               adjust_lr_fn="match_rms_adamw")
+    if new:
+        scale = config.new_parameter_lr_scale
+        optimizers["new"] = torch.optim.AdamW([{"params": list(new), "lr_scale": scale}], lr=rate * scale,
+                                              weight_decay=config.weight_decay, fused=True, capturable=True)
     return optimizers
 
 
@@ -68,18 +90,20 @@ class GraphedOptimizers:
             for group in optimizer.param_groups:
                 group["lr"] = torch.tensor(float(group["lr"]), device=device)
             optimizer.step = torch.compile(optimizer.step, mode="default", fullgraph=True)
-        if device.type == "cuda" and "adamw" in optimizers:
-            for group in optimizers["adamw"].param_groups:
-                group["capturable"] = True
-                group["lr"] = torch.tensor(float(group["lr"]), device=device)
+        for name in ("adamw", "new"):
+            if device.type == "cuda" and name in optimizers:
+                for group in optimizers[name].param_groups:
+                    group["capturable"] = True
+                    group["lr"] = torch.tensor(float(group["lr"]), device=device)
 
     def set_lr(self, rate: float):
         for optimizer in self.optimizers.values():
             for group in optimizer.param_groups:
+                value = rate * group.get("lr_scale", 1.0)  # only the "new" optimizer's group has a scale
                 if isinstance(group["lr"], torch.Tensor):
-                    group["lr"].fill_(rate)
+                    group["lr"].fill_(value)
                 else:
-                    group["lr"] = rate
+                    group["lr"] = value
 
     def step(self, gradients, divisor: int):
         if self.device.type != "cuda" or divisor != self.batch_size or not gradients:
@@ -137,15 +161,16 @@ def train(config, output, *, resume=None, steps=None):
     torch.manual_seed(config.seed)
     generator = torch.Generator().manual_seed(config.seed)
     network = LearnedOptimizer(**asdict(config.network)).to(device).train()
-    optimizers = build_optimizers(network, config.train)
+    checkpoint = None if resume is None else load_checkpoint(resume)
+    new = [] if checkpoint is None else load_grown(network, checkpoint["network"])
+    optimizers = build_optimizers(network, config.train, new)
 
     start = 0
     saved = None
-    if resume is not None:
-        checkpoint = load_checkpoint(resume)
-        network.load_state_dict(checkpoint["network"])
+    if checkpoint is not None:
         for name, optimizer in optimizers.items():
-            optimizer.load_state_dict(checkpoint["optimizers"][name])
+            if name != "new":
+                optimizer.load_state_dict(checkpoint["optimizers"][name])
         start = checkpoint["step"]
         saved = checkpoint["pool"]
         generator.set_state(checkpoint["sampler_rng"])

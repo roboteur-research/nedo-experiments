@@ -61,13 +61,13 @@ def _sheet_sim(iterations, *, height, collider=None, velocity=(0.0, 0.0, 0.0), c
     return Simulation(plan, config, scene, WEIGHTS)
 
 
-def test_stiff_ball_does_not_enter_a_thin_plate():
+def test_stiff_ball_does_not_enter_a_thin_plate(overrides=()):
     """A 0.9 kg ball of E = 1e6 Pa hits a collider plate at 2 m/s. Without the barrier its lowest vertices went
     10 mm deep at 15 iterations (through a 10 mm plate) and 17-25 mm at 8, and stayed under the plate."""
     for thickness, iterations in ((0.01, 15), (0.005, 8)):
         vertices, tets = _soft_ball(8, 0.06)
         vertices[:, 1] += 0.06 + 0.002 + 0.2
-        sim = _tet_sim(vertices, tets, _plate(thickness, 3.0), iterations)
+        sim = _tet_sim(vertices, tets, _plate(thickness, 3.0), iterations, overrides)
         lowest = 1.0
         for _ in range(240):
             sim.advance(1)
@@ -76,17 +76,25 @@ def test_stiff_ball_does_not_enter_a_thin_plate():
         assert float(sim.state.positions[:, 1].max()) < 0.2  # at rest on the plate, not thrown off
 
 
-def test_fast_sheet_does_not_pass_a_thin_plate():
+def test_fast_sheet_does_not_pass_a_thin_plate(overrides=()):
     """A sheet thrown at a 5 mm plate at 10 m/s (33 mm per step). At 8 iterations all of it went through."""
     for iterations in (15, 8):
         vertices, faces = _plate(0.005)
-        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -10.0, 0.0), collider=(faces, lambda _t: vertices))
+        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -10.0, 0.0), collider=(faces, lambda _t: vertices),
+                         overrides=overrides)
         lowest = 1.0
         for _ in range(90):
             sim.advance(1)
             lowest = min(lowest, float(sim.state.positions[:, 1].min()))
         assert lowest > 0.0, (iterations, lowest)
         assert float(sim.state.positions[:, 1].max()) < 0.003, iterations  # lying on the plate
+
+
+def test_barrier_holds_with_the_extrapolated_start():
+    """The extrapolated start guess (`solver.initialization=extrapolated`) is held outside like any other."""
+    extrapolated = ["solver.initialization=extrapolated"]
+    test_stiff_ball_does_not_enter_a_thin_plate(extrapolated)
+    test_fast_sheet_does_not_pass_a_thin_plate(extrapolated)
 
 
 def test_thin_moving_plate_takes_the_sheet_along():

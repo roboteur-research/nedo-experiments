@@ -53,6 +53,8 @@ class TrainConfig:
     material_log: list[str] = field(default_factory=lambda: ["edge_ke"])
     # [lo, hi]: tri_ka = tri_ke * ratio, ratio uniform in [lo, hi]; then tri_ka must not be in material_ranges.
     tri_ka_ratio: list[float] | None = None
+    # Learning-rate multiplier for parameters a resumed checkpoint lacks (`runner.build_optimizers`).
+    new_parameter_lr_scale: float = 1.0
     max_edge_ratio: float = 4.0
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100

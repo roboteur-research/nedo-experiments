@@ -53,7 +53,7 @@ def test_inertial_initialization():
         assert error < 5.0 and distortion < 0.5, (overrides, error, distortion)
 
 
-def _swing(stiffness: float, K: int, log_scale_cap: float | None = None, steps: int = 345):
+def _swing(stiffness: float, K: int, log_scale_cap: float | None = None, steps: int = 345, overrides=()):
     """The sheet pinned along its top edge, hanging at rest, turned 10 degrees about the hinge and released;
     membrane `stiffness` x base. Returns (swing energy after `steps` over the initial - converged implicit Euler
     gives 0.81 at 345 -, number of steps in which the mechanical energy rose). Energies from the float64 reference."""
@@ -63,7 +63,7 @@ def _swing(stiffness: float, K: int, log_scale_cap: float | None = None, steps: 
     case = Case(rest, faces, rest, np.zeros_like(rest), pins=pins, mu=stiffness * MU, lam=stiffness * LAM)
     reference = case.reference()
     hanging = reference.rest_state(rest)
-    sim = replace(case, x0=_swung(hanging, 10.0)).simulation(K)
+    sim = replace(case, x0=_swung(hanging, 10.0)).simulation(K, overrides=overrides)
     if log_scale_cap is not None:
         sim.solver.max_log_scale = log_scale_cap  # read when the step graph is captured, at the first step
     frames = [(sim.state.positions.double().cpu(), sim.state.velocity.double().cpu())]
@@ -80,6 +80,14 @@ def test_pinned_swing_base_material():
     for K in (15, 60):
         ratio, rises = _swing(1.0, K)
         assert abs(ratio - 0.81) < 0.02 and rises == 0, (K, ratio, rises)
+
+
+def test_pinned_swing_extrapolated_start():
+    """`solver.initialization: extrapolated` at K = 8 swings nearly like converged implicit Euler: 0.80 of the energy
+    kept, 1 rising step (adaptive start at K = 8: 0.76, 26-28 rising steps), graph and eager path."""
+    for path in ("true", "false"):
+        ratio, rises = _swing(1.0, 8, overrides=("solver.initialization=extrapolated", f"solver.cuda_graph={path}"))
+        assert abs(ratio - 0.81) < 0.025 and rises <= 3, (path, ratio, rises)
 
 
 def test_pinned_swing_stiff_membrane_capped_step_scale():
