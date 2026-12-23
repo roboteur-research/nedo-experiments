@@ -1,0 +1,7 @@
+# train_coarse_stiff_1m_solver.yaml with two graph blocks: the most accurate architecture so far (two-level +
+# depth 2), trained on the solver we run. It stalls when trained without the barrier.
+base_config: train_coarse_stiff_1m_solver.yaml
+
+network:
+  depth: 2
+  coarse: 4
