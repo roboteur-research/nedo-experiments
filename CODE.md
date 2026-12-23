@@ -475,6 +475,13 @@ How much to believe a difference (`out/eval/curves-report.md`: ~110 checkpoints 
   measure the 1M recipes are level: budgets 0.79 / 0.242, both 0.84 / 0.244. The gaps quoted below between
   plain, budgets and both at 1M are mostly franka. 500k → 1M is real but smaller than the headline says:
   0.82–0.86 / 0.27–0.32 → 0.72–0.79 / 0.22–0.24.
+- Three seeds of the plain 1M recipe, full suite (`out/eval/score3-report.md`), without franka at
+  K = 5 / 8 / 10 / 15 / 30: 2.12 / 0.73 / 0.46 / 0.217 / 0.067, 2.29 / 0.77 / 0.51 / 0.243 / 0.078,
+  2.10 / 0.73 / 0.47 / 0.225 / 0.068; released 2.00 / 0.74 / 0.48 / 0.229 / 0.079 (K = 45 / 60: 0.053 / 0.034
+  against 0.039–0.044 / 0.030–0.031). So our 1M networks are the released one at K ≤ 15 and better from 30 up;
+  the default checkpoint stays the released one. Material ranges `both-mid` / `both-wide` (node runs): no win
+  on the soft bank below K = 45, worse at K = 5, franka stuck near 18–22, stiff swing at K = 15 worse.
+  The 1M network's tri_ke 10 drape that did not rest (7.5 mm/s) did not recur in 4 repeats (0.005–0.04).
 - Mid-run (LR still high) checkpoints jitter up to 1.38× even 10k apart; a run cut short does not rank recipes:
   the final order of plain / budgets / both holds only from 900k on, and score(100k) / score(1M) is 1.9–5.0.
 

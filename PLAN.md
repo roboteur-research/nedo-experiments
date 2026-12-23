@@ -51,8 +51,9 @@ through contact. Newton PR not used.
   the GPU or incremental candidate updates; the margin sweep suggests little is left);
   the first step after a rest is under-solved (step scale has to climb back; a plain reset does not fix it).
 - [ ] A better network (CODE.md "Network evaluation"). Done: pipeline reproduces the released network at 1M
-  steps; budgets 5–60 help on the soft-cloth bank and at long budgets; a stiffer material range fixes the
-  stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
+  steps (three seeds: level with it at K = 5–15 without franka, better at K ≥ 30). Recipe changes (budgets,
+  stiffer material ranges incl. mid/wide) gave no win on soft cloth and are closed. Default checkpoint stays
+  the released 2026-12-08: no network of ours beats it at K ≤ 15.
   What limits convergence is measured (CODE.md "What limits convergence"): conditioning, not the step scale;
   the network is level with the best one-level first-order method. So, in this order:
   - [x] Extrapolated start guess with an energy guard: opt-in `solver.initialization: extrapolated` (CODE.md):
@@ -69,15 +70,9 @@ through contact. Newton PR not used.
     network: not tested, nothing argues for it.
   Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
   our energies in the loop (tets, plasticity, DAT, stick); training data of our own.
-  Training branch `train-exp` merged into master (recipe options, crash fix, +18 % throughput); the
-  in-flight runs below still execute from its checkout `.cache/wt-trainexp`.
-  In flight (2026-12-22), all detached from any session:
-  - here: `outputs/train-1m-seed2` (GPU 0), `outputs/train-2m` (GPU 1), started by `.cache/run_training.sh`;
-  - node a6000: `/workspace/nedo/outputs/train-both-{mid,wide}-1m` under `supervise.sh`.
-  When they finish: score each like the others (full suite, K 45/60, stiff sweep, swing) on the bank at code
-  f71d00b into `out/eval/v2/`; repeat the 1M network's tri_ke 10 drape (one run did not rest); decide the
-  default checkpoint; then make `.venv-sa` the `.venv` on both machines (runs still use the old one), remove
-  `/workspace/cache` on the node, and retire the `.cache/wt-trainexp` worktree.
+  In flight (2026-12-22): `outputs/train-2m` (GPU 1, detached, runs from `.cache/wt-trainexp`). When it ends:
+  score its last checkpoints without franka (is 2M better than 1M beyond the ~10 % seed spread?), then make
+  `.venv-sa` the `.venv` here (node a6000 is done) and retire `.cache/wt-trainexp`.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
