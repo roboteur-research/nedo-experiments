@@ -47,9 +47,21 @@ through contact. Newton PR not used.
 - [ ] A better network (CODE.md "Network evaluation"). Done: pipeline reproduces the released network at 1M
   steps; budgets 5–60 help on the soft-cloth bank and at long budgets; a stiffer material range fixes the
   stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
-  Open: stiff cloth in motion is as slow to converge as before (needs more than a wider range: the remaining
-  budget as an input, a deeper or two-level network); the stiff swing at K = 15; K = 5; our energies in the
-  loop (tets, plasticity, DAT, stick); training data of our own.
+  What limits convergence is measured (CODE.md "What limits convergence"): conditioning, not the step scale;
+  the network is level with the best one-level first-order method. So, in this order:
+  - Start guess extrapolated with the last acceleration in all axes, with a guard for velocity jumps
+    (engine-side, 2–5× lower residual on smooth steps at tri_ke ≤ 100 in an 11-step loop; untested over long
+    rollouts and with a network trained for it).
+  - A two-level network (coarse grid ~4 h or finer, acting every iteration), aimed at tri_ke 30–300: the exact
+    coarse-solve oracle gives K = 8 the residual of plain K = 15–30 there. Score it on position error against
+    a converged step (`bench/residual_anatomy.py`), not on the residual alone.
+  - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
+    network on stiff cloth, or more levels). No oracle short of Newton got it under K = 15.
+  - A step-scale reset when the gradient jumps after rest (2–4× on that one step).
+  - Dropped: step-size control in motion, the remaining budget as an input (no measured headroom). A deeper
+    network: not tested, nothing argues for it.
+  Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
+  our energies in the loop (tets, plasticity, DAT, stick); training data of our own.
   Training branch `train-exp` merged into master (recipe options, crash fix, +18 % throughput); the
   in-flight runs below still execute from its checkout `.cache/wt-trainexp`.
   In flight (2026-12-22), all detached from any session:
