@@ -513,7 +513,8 @@ self-contact, so steps with folds touching are skipped. Experiments: `states` (o
 - κ = largest Hessian eigenvalue over M/dt²: 30–300 at tri_ke 10, 230–870 at 100, 1900–7300 at 1000. It sets the
   rate: the error shrinks by 0.60–0.75 per iteration at tri_ke 10, 0.77–0.95 at 100, 0.89–0.993 at 1000,
   geometrically, the same factor in every wavelength band (the network is no smoother), down to the float32 floor
-  (residual 0.0007–0.006 at tri_ke ≤ 100, reached at 20–30 iterations on soft cloth). Error left after K = 5 / 15
+  (residual of the float32-rounded solution: 0.0006–0.0024 at tri_ke 10, 0.005–0.025 at 100, 0.05–0.25 at 1000;
+  reached at 20–30 iterations on soft cloth). Error left after K = 5 / 15
   / 30 as a share of the start guess's: 12–23 / 0–2 / 0 % (soft), 47–72 / 11–38 / 2–17 % (100), 84–98 / 66–90 /
   41–73 % (1000). At 1000 the backlog grows: the swing is 1 mm off its step solution at K = 5.
 - The leftover error is long-wavelength where the sheet allows it (free 50 h sheet at tri_ke ≥ 100: 56–89 % of the
