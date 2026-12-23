@@ -1,0 +1,14 @@
+# Short fine-tune from the 1M-step network (CODE.md "Fine-tuning"), to judge a network change in ~10 minutes:
+#   train.py --config train_ft.yaml --resume outputs/train-1m/checkpoint.pt --output outputs/ft-<name>
+# Continues the run at step 1M (pool, optimizer state, sampler). Parameters the checkpoint lacks (a grown network)
+# must start at zero, so the network starts as the same function; they train with their own AdamW at 30x the LR
+# (~1e-4 at first, the from-scratch peak): at 1x they barely move in 60k steps (weights rms < 1e-3).
+# LR 3e-6 (the 1M schedule's at ~880k), cosine down to 1e-7: see CODE.md "Fine-tuning" for what LR does.
+base_config: train_1m.yaml
+
+train:
+  steps: 1060000
+  new_parameter_lr_scale: 30.0
+  lr_schedule:
+    - {step: 1000000, rate: 3.0e-6, interpolation: linear}
+    - {step: 1060000, rate: 1.0e-7, interpolation: cosine}

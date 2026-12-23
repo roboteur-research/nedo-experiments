@@ -392,7 +392,8 @@ Solver (learned optimizer at the iteration counts we use):
 - Fixed: with gravity exactly 0 (twist, teapots) or `initialization: inertial` a coasting sheet lost most of
   its momentum. DAT keeps every vertex within 0.425 `query_radius` of the last contact detection; the
   start-of-step guess was walked there through re-detections only when it included gravity, otherwise it got
-  one projection and stopped at that ball. Now always walked (≤ 8 rounds). `JointBody` still projects once.
+  one projection and stopped at that ball. Now always walked (≤ 8 rounds), each detection on the way made ahead,
+  towards the guess (`DAT.walk_reference`, "Where the time goes"). `JointBody` still projects once.
 - Open: a stiff membrane gains energy, more so with more iterations. It is the network's own step-scale control:
   the scale climbs to its only bound, `max_log_scale` = log(DAT ball) (unbounded without DAT), the potential
   goes up within the step and the step ends 50–150 µm off. Pinned swing at density 0.2: sound at tri_ke/ka
@@ -464,6 +465,18 @@ On the current bank 12-05 scores 0.89–0.91 / 0.38–0.41 at K = 8 / 15 (quick,
 re-runs below. Upstream's README describes 12-05 (500k steps, 48 min 47 s on a 4090 = 171 steps/s, "98 minutes"
 struck out); nothing says how 12-08, which shipped with the training code, was trained. So the shipped recipe
 does reproduce the checkpoint it documents; 12-08 is a better run of unknown recipe (1M steps matches it).
+
+How much to believe a difference (`out/eval/curves-report.md`: ~110 checkpoints of 8 runs, quick mode):
+- The headline's noise is franka. Its windows are chaotic and a blown-up one is dropped from the mean (moves
+  the score up to 20 %). Late checkpoints 10k apart (weights within 0.1 % of each other) spread 1.12× / 1.23×
+  at K = 8 / 15 on the headline but ±3 % on the geomean without franka. **Compare networks on the geomean
+  without franka, and report franka separately.** Repeats of one checkpoint: 1–5 % (20 % with a franka blow-up).
+- Seeds of one recipe at 1M differ ~10 % without franka (K = 8: 0.72 vs 0.79; K = 15: 0.219 vs 0.244). On that
+  measure the 1M recipes are level: budgets 0.79 / 0.242, both 0.84 / 0.244. The gaps quoted below between
+  plain, budgets and both at 1M are mostly franka. 500k → 1M is real but smaller than the headline says:
+  0.82–0.86 / 0.27–0.32 → 0.72–0.79 / 0.22–0.24.
+- Mid-run (LR still high) checkpoints jitter up to 1.38× even 10k apart; a run cut short does not rank recipes:
+  the final order of plain / budgets / both holds only from 900k on, and score(100k) / score(1M) is 1.9–5.0.
 
 Training recipe options (ours; defaults = upstream): `train.material_log` (names in `material_ranges` sampled
 log-uniformly, default `[edge_ke]`), `train.tri_ka_ratio: [lo, hi]` (tri_ka = tri_ke × ratio, replaces the tri_ka
@@ -556,6 +569,36 @@ self-contact, so steps with folds touching are skipped. Experiments: `states` (o
 - Not covered: cloth self-contact beyond the engine residual (stiff folds at rest plateau at ~1.1 vertex weights
   for any K), tets, plasticity, stiff bending, anything learned.
 
+## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
+
+```
+train.py --config train_ft.yaml --resume outputs/ft-start/checkpoint.pt --output outputs/ft-<name> [--steps N]
+bench/eval_network.py --weights outputs/ft-<name>/weights_1060000.pt --quick --iterations 5,8,15,30 --out DIR
+```
+Continues the 1M run from step 1M (its pool, optimizer state and sampler; `--steps` = absolute end step, keep the
+YAML's schedule end equal to it) for 60k steps: 9–11 min on GPU 0 shared with a training and a scoring job (90–125
+steps/s); a quick score ~2.3 min. `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's `ends`
+counter (that run's code did not save it yet). Any config may resume a checkpoint: parameters the configured
+network has and the checkpoint lacks must start at zero (same function; `runner.load_grown` refuses otherwise)
+and get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 in `train_ft.yaml`). At 1× a new
+input's weights stayed at rms < 1e-3 over 30k steps (Muon moves each entry ~6e-7 per step at LR 3e-6).
+A fine-tune's own checkpoint cannot be resumed with new parameters (its "new" optimizer is not mapped back).
+
+What it measures (bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
+- Scoring noise is small: 1M network 2.13 / 0.741 / 0.235 / 0.080, spread 1–5 %; the code here vs f71d00b
+  agrees (2.14 / 0.757 / 0.239 / 0.078).
+- Training noise is not: the 1M run's own late checkpoints (960k–990k, LR ≤ 1e-6) score 0.79–0.84 at K = 8 and
+  0.26–0.29 at 15, the 1M one 0.75 / 0.23: the start is a lucky draw. Fine-tuning the unchanged network at LR
+  1e-6, 3e-6, 1e-5 (cosine to 1e-7) lands in that band, 0.82–0.85 / 0.26–0.28 (5–17 % worse than the start),
+  without order in the LR; 3e-7 stays closest (2.23 / 0.76 / 0.25 / 0.078). So a single fine-tune carries
+  ~±10 % of training noise: compare against the fine-tuned control (same LR), never the start, and treat
+  differences < ~15 % as none. LR 3e-6 chosen: inside the band, high enough for the unchanged weights to adapt.
+- Not known: whether a fine-tune's verdict predicts that of a full run.
+- Tried with it, negative: the remaining iteration budget as a network input (two inputs through a zero-initialised
+  layer; branch `worktree-agent-a414fa38a5984b02a`, not merged). Scores equal to the fine-tuned controls at
+  K = 5 / 8 / 15 / 30 and the new weights stay at rms 0.003 (other inputs 0.39), as the no-headroom analysis
+  above predicted.
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
 | scene | verts | iters | × real time |
@@ -587,11 +630,34 @@ Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 
   trampoline 26 / 33 / 13 / 10 (87 for the network before its groups shared launches); squishy-ball 98 / 167 /
   38 / 94. The network is 20–40 % and barely depends on size below ~13K vertices (27 → 36 µs from 1K to 13K);
   its tile size and warp count are already at the optimum (swept 16–128 rows, 1–8 warps).
-- Outside the iterations the cost is contact re-detection (a "refresh": 66 µs crumple, 200–250 µs sphere and
-  two-layers), triggered when the cloth moves further than the query radius allows: ~4 per step while crumple
-  squeezes, ~3.5 per step in two-layers (0.7 ms of its 1.67 ms step); plus the collider query (10–180 µs).
-  `solver.query_radius` trades this against candidate pairs; the scene configs sit at their optimum (swept 4–30
-  mm), `sphere` did not (2 cm default → 6 mm: 1.2–1.4× faster).
+- Outside the iterations the cost is contact re-detection, plus the collider query (10–180 µs). A detection is
+  due once a vertex would leave the DAT ball (0.425 `query_radius`) around the last detection's reference; almost
+  all happen on the walk to the start guess, few in the iterations. One costs ~60 µs (trampoline, jelly, crumple;
+  ~0.65 iteration), ~115 µs in sphere (~1.2 iterations). Triggers: bodies in flight, hundreds to thousands of
+  vertices wanting 1.4–3× the ball radius in a step (up to 6×); at rest a single creeping vertex now and then.
+  Other geometry is near when they trigger (trampoline: nearest vertex of another body 2–27 mm), so they cannot
+  be skipped. Per step over the scene, now (before the walk-ahead): trampoline 0.9 (1.4; 2.9 while the balls
+  fall), sphere 0.9 (1.3; 4 while it turns), jelly 2.7 (4.4; 8, the walk's cap, once a ball rolls off the slab),
+  breakdancing 0.36 (0.44, first 5 s), crumple 0.14 (unchanged; the earlier "~4 while it squeezes" no longer
+  holds). That was 7–14 % of a moving scene's step, 1 % of crumple's.
+  `solver.query_radius` trades detections against candidate pairs; the scene configs sit at their optimum (swept
+  4–30 mm), `sphere` did not (2 cm default → 6 mm: 1.2–1.4× faster).
+  Counted in the graph: `IterationGraph.last_status[DETECTED]` (walk) and `[DETECTED + 1]` (iterations).
+  - Walk-ahead (`DAT.walk_reference`): a detection on the walk is made at the candidate moved towards the guess
+    by up to 0.9 ball radius. Sound for any reference (unlisted pairs are ≥ `query_radius` apart there, vertices
+    stay within the ball around it); one detection covers up to 1.9 radii instead of one, and the ball is centred
+    on the guess, which leaves the iterations room. Pairs, contact radius, ball and step-scale cap unchanged.
+    Eager and graph paths of `Solver` and `DeformableBody` (`JointBody` has no walk).
+    35–40 % fewer detections (breakdancing 16 %). Step time new/old, paired (both stepped in lock-step in one
+    process on a loaded GPU, 5 runs, median [range]): trampoline 0.965 [0.962–0.973], sphere 0.959 [0.946–1.022],
+    jelly 0.941 [0.934–0.962], breakdancing 0.960 [0.939–0.980], crumple 0.991 [0.979–1.007] (noise floor);
+    0.87–0.93 in each scene's fastest second; but sphere's resting last second 1.06 [0.95–1.13] (its resting
+    pair lists hold 46–47 K vs 43–47 K before; a guess: fewer, older detections). No contact pair missing from
+    the candidates at any step end (fresh detection, 4 scenes, before and after), no crossing between bodies or
+    layers, bank score unchanged.
+  - Rejected: a margin m (detect at `query_radius` + 2m, ball radius + m; same separation, same step-scale cap).
+    Fewer detections still (trampoline 0.4 at 2 mm), but a detection costs 15–25 % more and the iterations scan
+    more pairs in dense contact (sphere at rest ~25 % slower, breakdancing +19 % at 4 mm): no net gain at 0.5–4 mm.
 - Host traffic is small: positions to the host 0.01–0.1 ms; a separate `advance` call per step +0.1–0.3 ms.
 - Rigid coupling: +0.8 ms per step (3.1 vs 2.3): predict, wrench, correct and `body_at` are 0.2 ms together, the
   rest is stepping one step per call instead of a batch.
