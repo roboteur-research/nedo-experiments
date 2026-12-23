@@ -29,9 +29,14 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
   train_bounds, graph_streams, collider_barrier) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
+  `tests/run.py` runs them, a process per file, and prints the time of each file and test.
 - `bench/`
-  - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
-    `--tag=-x --extra=" --set a.b=c"` for variants.
+  - `run_standalone.py` — runs configs sequentially (whole rollouts, outputs, renders), flags GPU contention.
+    `--tag=-x --extra=" --set a.b=c"` for variants. Its steps/s include infer.py's metrics; for timing use:
+  - `step_time.py` — ms per step per scene and phase, alone on GPU 1 (takes the lock, checks for other
+    processes), with counts (iterations, detections, pairs, graph builds; `--counts`: kernels and GPU busy time
+    via nsys). A/B of two trees (`--a-root/--b-root`) or overrides (`--b-set`), alternated run by run, ratio
+    with a 95 % interval. See "Measurements".
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
   - `eval_network.py` — checkpoint scorecard (see "Network evaluation").
   - `residual_anatomy.py` — one step taken apart against its converged solution (see "What limits convergence").
@@ -52,15 +57,20 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 ## Running
 
 ```
-export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
+export CUDA_VISIBLE_DEVICES=1 TRITON_CACHE_DIR=$HOME/.cache/triton   # GPU 1 is ours (0 trains); ~/.triton is read-only
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams collider_barrier; do $PY tests/test_$t.py; done
+$PY tests/run.py                                     # every test file, a process each, timed; or: tests/run.py friction rigid
+$PY bench/step_time.py --b-root ../other-worktree    # step time A/B (see "Measurements"); takes the GPU 1 lock itself
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
-GPU 3 is shared; timings only count when no foreign process is active. `infer.py` refuses to overwrite an output dir
-(the bench runner deletes it first). `infer.py --set section.key=value` overrides scene YAML entries.
+Timings only count alone on the GPU: `bench/step_time.py` holds our GPU lock and checks for other processes.
+`infer.py` refuses to overwrite an output dir (the bench runner deletes it first).
+`infer.py --set section.key=value` overrides scene YAML entries.
+Test suite: 11 files, ~2 min alone on the GPU (per file 4–20 s, of which ~2 s imports and ~1 s process start
+and exit; slowest tests: bending's resolution sweep 11 s, integrator's BDF2 checks 5–6 s each, train_bounds'
+40 recaptures 7 s). Cheap enough to run whole; no fast subset.
 
 ## How the solver works
 
@@ -201,11 +211,9 @@ Measured, before → after (`tests/test_collider_barrier.py`; both the released 
   keeps 0.15 / 0.11 / 0.09 at K = 15 / 30 / 60 (was 0.20 / 0.16 / 0.15), wrench error 33 / 30 / 15 % (53 / 26
   / 7): at high K the barrier's share, one iteration late, is the less accurate.
 Cost: two more kernels per iteration (2.5–3.3 µs each whatever the size) and one per step, ~80–100 µs per step
-at K = 15 (the kernels alone, best of 60 replays): 3 % of an uncontended `sphere` or `rigid-trampoline` step,
-7–8 % of crumple's 1.3–1.5 ms. Whole scenes with the barrier on and off in one process, alternating 10-step
-chunks on the shared GPU (medians of 4–7 runs of 100–150 pairs): sphere +3 %, rigid-trampoline +2 %,
-crumple +3 %, each ± 3 %. Separate processes A/B/A/B × 8 do not resolve it there (`breakdancing`, whose path
-is unchanged, 6.25 vs 6.93 ms; sphere 4.57 vs 4.01, rigid-trampoline 5.55 vs 5.72). Not measured alone on a GPU.
+at K = 15 (the kernels alone, best of 60 replays). Whole scenes alone on the GPU, against the code before it
+(`bench/step_time.py`, "Measurements"): sphere +3.1 %, crumple +7.4 %, trampoline +2.6 %, rigid-trampoline
++3.2 % (intervals ±0.7–2 %); breakdancing (path unchanged) none at ±2.8 %.
 
 ## Cloth + tets in one scene (ours)
 
@@ -257,7 +265,8 @@ The MJCF is run y-up with the solver's dt and gravity; a geom is one collider co
 - A diverged MuJoCo state raises (MuJoCo itself would only log to `MUJOCO_LOG.TXT` and reset to the initial
   state — seen once, with the one-step-late coupling).
 - Consequences: one host round trip and GPU sync per step (no multi-step graph batches), so a rigid scene runs
-  slower than its deformable part alone (rigid-trampoline 1.1× real time vs trampoline 1.4×).
+  slower than its deformable part alone (rigid-trampoline 2.64 ms per step, 1.26× real time, vs trampoline
+  1.61 ms, 2.07×; the scenes differ, see "Measurements").
 - Limits: body contact is deformable-vertex against collider-triangle only, so a sharp rigid corner can pass
   between cloth vertices; box colliders are 12 triangles. Rigid scenes need the plain solver (no co-sim bodies).
   Not tried: joints/actuators (should just work, MuJoCo-side), very stiff stacks (rigid on cloth on ground).
@@ -785,27 +794,51 @@ What it measures (bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
   K = 5 / 8 / 15 / 30 and the new weights stay at rms 0.003 (other inputs 0.39), as the no-headroom analysis
   above predicted.
 
-## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
+## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300)
 
-| scene | verts | iters | × real time |
-|---|---|---|---|
-| franka | 6.4K | 5 | 4.5 |
-| rumba (stitch) | 15.7K | 5 | 2.8 |
-| two-layers | 23.1K | 5 | 2.1 |
-| sphere 5 layers | 13.0K | 15 | 1.44 |
-| crumple (plastic) | 3.7K | 15 | 2.2 |
-| cup (plastic) | 1.7K | 25 | 1.4 |
-| can (plastic) | 5.4K | 30 | 1.27 |
-| jelly (cloth + 2 soft balls) | 5.8K | 15 | 2.2 |
-| trampoline (cloth + 2 soft balls) | 5.8K | 15 | 2.1 |
-| rigid-trampoline (cloth + soft ball + 2 MuJoCo bodies) | 4.5K | 15 | 1.2 |
-| squishy-ball (tets) | 76.3K | 15 | 0.51 |
-| breakdancing (+soft body) | 14.0K | 15 | 0.65 |
-| kick (+soft body) | 30.5K | 40 | 0.17 |
+Step time alone on GPU 1, `bench/step_time.py` (code a9aaa29; median of 6 runs, each a process of its own;
+runs within ±0.5–2 % of it; host load 20–55 of 120 threads). ms per step over the scene (`all`) and its phases,
+× real time = 3.33 ms / that. Extrapolated = `solver.initialization=extrapolated`, its ratio to the adaptive start
+alternated in the same invocation (95 % interval). Detections per step (walk + iterations) and candidate pairs
+(vt + ee) at K = 15.
 
-Cost is ~linear in iterations; crumple is stable from 10 (2.9×) to 30 (1.25×) iterations. Peak VRAM ≤ 5 GB.
+| scene (verts) | K = 15 all | × rt | phases, K = 15 | extrapolated / adaptive | K = 8 all | × rt | extrapolated, K = 8 | detections | pairs |
+|---|---|---|---|---|---|---|---|---|---|
+| sphere (13.0K) | 2.07 | 1.61 | landing 2.30, turning 2.20, rest 1.96 | 1.024 [1.009, 1.039] | 1.32 | 2.52 | 1.028 [1.012, 1.044] | 0.82 + 0.07 | 165K |
+| crumple (3.7K) | 1.46–1.49 | 2.25 | free 1.44, squeeze 1.56, rest 1.43 | 1.018 [1.003, 1.033] | 0.93 | 3.58 | 1.027 [1.015, 1.039] | 0.11 + 0.00 | 28K |
+| trampoline (5.8K) | 1.61 | 2.07 | impact 1.70, rest 1.58 | 1.016 [1.012, 1.021] | 0.93 | 3.57 | 1.041 [1.032, 1.051] | 0.90 + 0.03 | 12K |
+| rigid-trampoline (4.4K) | 2.64 | 1.26 | impact 2.69, rest 2.61 | 1.025 [1.012, 1.038] | 2.14 | 1.56 | none at ±6.3 % | 0.59 + 0.13 | 3.5K |
+| breakdancing (14.0K), first 8 s | 3.92 | 0.85 | (one phase) | (not supported) | 2.87 | 1.16 | – | 0.68 (all joint) | 4.7M |
 
-Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step):
+- Per iteration (K = 15 vs 8): sphere 107 µs, trampoline 97, crumple 80, rigid-trampoline ~70; what is left at
+  K = 0 (crumple ~0.29 ms, sphere ~0.46) is the walk, detections, collider query, host. K = 8 saves 36–42 % of
+  the step on the plain scenes, 27 % on breakdancing, 19 % on rigid-trampoline, not 47 %. The extrapolated
+  start costs 2–4 % per step.
+- breakdancing's last ~5 s (of 37.5) run at 25–70 ms per step: 7–20 detections per step, candidate pairs up to
+  19 M. Not before the walk-ahead (ea78f44, 5aff0a0: ≤ 5.5 ms, ≤ 2 detections, 1 run each; with it 2 of 2).
+  The scene sets no `solver.query_radius` (base 2 cm; sphere got 1.2–1.4× faster going to 6 mm) and lists
+  ~330 candidate pairs per vertex.
+- Resolution of the tool, A vs A (8 pairs alternated A B, B A, …): no difference detectable at ±0.8
+  (trampoline), ±1.1 (sphere), ±1.2 (breakdancing), ±1.3 (crumple), ±1.8 % (rigid-trampoline) over a whole run;
+  phases ±1–3.5 %. With plain A B A B order two of five scenes came out "differs" by 1–2 % (host load drifting
+  during the invocation): the alternation matters. Absolute ms move ~2 % with host load (crumple 1.46 at load
+  ~33, 1.49 at ~48); compare within one invocation.
+- Changes timed against the commit before them (B/A over the whole run, 6 pairs, 95 % interval):
+  - Collider barrier (a9aaa29 vs b0d1e63): sphere 1.031 [1.021, 1.042], crumple 1.074 [1.062, 1.086] (all its
+    phases 1.065–1.087), trampoline 1.026 [1.019, 1.033], rigid-trampoline 1.032 [1.011, 1.052]; breakdancing
+    (path unchanged) none at ±2.8 %. As estimated from the kernels (3 % / 7–8 %, "Collider barrier").
+  - Walk-ahead detection (f072631 vs ea78f44): sphere 0.962 [0.952, 0.972] (turning 0.920, rest none at
+    ±2.9 %), trampoline 0.971 [0.965, 0.978] (impact 0.939), breakdancing's first 8 s 0.953 [0.947, 0.959];
+    crumple none at ±1.8 %, rigid-trampoline none at ±3.1 % (impact 0.980 [0.973, 0.988]). And the breakdancing
+    tail above.
+  - Exclusive capture streams (b3b0afa vs 5aff0a0): none at ±1.1 (sphere, crumple), ±1.4 (trampoline), ±1.7 %
+    (breakdancing); rigid-trampoline 0.977 [0.956, 0.999], at the edge of that host-bound scene's noise.
+- Not re-measured with the tool (older, `run_standalone.py`, × real time): franka 4.5 (K = 5), rumba 2.8 (5),
+  two-layers 2.1 (5), cup 1.4 (25), can 1.27 (30), jelly 2.2 (15), squishy-ball 0.51 (15), kick 0.17 (40).
+  Peak VRAM ≤ 5 GB.
+
+Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step, before
+the barrier and on a shared GPU; 3.7K is 1.46 now):
 - Small scenes are bound by a fixed ~70–85 µs per iteration, not by GPU throughput. It is not launch latency:
   an empty kernel in the graph costs 1 µs, and an iteration has 17 (gradient 5, network 4, DAT 7, accept 1), so
   merging kernels has ≤ 3 % to give. It is each kernel's own serial depth. Above ~15K vertices it is ~10 ns per
@@ -834,11 +867,12 @@ Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 
     stay within the ball around it); one detection covers up to 1.9 radii instead of one, and the ball is centred
     on the guess, which leaves the iterations room. Pairs, contact radius, ball and step-scale cap unchanged.
     Eager and graph paths of `Solver` and `DeformableBody` (`JointBody` has no walk).
-    35–40 % fewer detections (breakdancing 16 %). Step time new/old, paired (both stepped in lock-step in one
-    process on a loaded GPU, 5 runs, median [range]): trampoline 0.965 [0.962–0.973], sphere 0.959 [0.946–1.022],
-    jelly 0.941 [0.934–0.962], breakdancing 0.960 [0.939–0.980], crumple 0.991 [0.979–1.007] (noise floor);
-    0.87–0.93 in each scene's fastest second; but sphere's resting last second 1.06 [0.95–1.13] (its resting
-    pair lists hold 46–47 K vs 43–47 K before; a guess: fewer, older detections). No contact pair missing from
+    35–40 % fewer detections (breakdancing 16 %). Step time alone on the GPU against the code before it
+    ("Measurements"): sphere 0.962, trampoline 0.971, breakdancing's first 8 s 0.953 (intervals ±0.6–1 %);
+    0.92–0.94 in sphere's turning and trampoline's impact; crumple and rigid-trampoline unchanged at ±2–3 %;
+    sphere at rest unchanged at ±2.9 % (an in-process comparison had it 1.06 slower: not reproduced).
+    But breakdancing's last ~5 s now take 25–70 ms per step with 7–20 detections per step ("Measurements"):
+    not investigated. No contact pair missing from
     the candidates at any step end (fresh detection, 4 scenes, before and after), no crossing between bodies or
     layers, bank score unchanged.
   - Rejected: a margin m (detect at `query_radius` + 2m, ball radius + m; same separation, same step-scale cap).
@@ -857,11 +891,12 @@ Accuracy against the iteration count K, current network (full report: `out/itera
 | swinging sheet, steps where energy rises (of 1200) | 149–181 | 48–58 | 6–9 | 0 | 0 | 0 |
 | single drape, rest speed [mm/s] | 0.03–0.78 | 0.03 | 0.02 | 0.014 | 0.012 | 0.011 |
 | residual in motion, vertex weights (single drape) | 0.97 | 0.73 | 0.22 | 0.070 | 0.030 | 0.0095 |
-| ms per step, crumple | 0.69 | 0.84 | 0.95 | 1.32 | 2.41 | 4.58 |
+| ms per step, crumple (K = 8, 15 re-measured with the barrier, the rest before it) | 0.69 | 0.93 | 0.95 | 1.46–1.49 | 2.41 | 4.58 |
 
 10 is a mild loss, 8 starts to break (energy gain, residual spikes in crumple), 5 is not usable. Not sensitive to
-K: the static friction hold, free fall, stretch, shape retention, cloth–ball clearance. Cost is ~0.35 ms + 0.07
-ms per iteration at 3.7K vertices, so a network as good at 8 as today's at 15 buys 1.5–1.7×, not 15/8.
+K: the static friction hold, free fall, stretch, shape retention, cloth–ball clearance. Cost is ~0.29 ms + 0.08
+ms per iteration at 3.7K vertices, so a network as good at 8 as today's at 15 buys 1.6× (crumple, trampoline,
+sphere 1.6–1.7×; breakdancing 1.4×, rigid-trampoline 1.2×), not 15/8.
 
 Convergence within a step (max |x_k − x_60| over vertices): at rest the prediction is already right and the
 iterations move nothing (0.4 µm before, 0.4 µm after 15). In motion every iteration counts and 15 are far from

@@ -89,6 +89,11 @@ through contact. Newton PR not used.
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
   for clean rest, mixed scenes need `tet_material.damping` 0.003 (else balls bounce off the trampoline);
   co-sim solvers and training.
+- [x] Timing we can trust: `bench/step_time.py` (alone on GPU 1, A/B alternated, ±1–2 % resolution); baseline
+  and the barrier / walk-ahead / streams costs settled (CODE.md "Measurements"). Test suite is ~2 min: left whole.
+  Open: breakdancing's last ~5 s run 10× slower since the walk-ahead (7–20 detections per step, 19 M candidate
+  pairs); breakdancing has no tuned `query_radius`; kernels per step cannot be counted with the conditional
+  graphs (profilers miss or undercount them).
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.
