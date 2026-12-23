@@ -1,0 +1,6 @@
+# train_1m_solver.yaml with two graph blocks: depth 2 stalls at the step-scale floor after a landing when trained
+# without the collider barrier (both seeds; CODE.md "Step-scale floor"). Does training with the barrier cure it?
+base_config: train_1m_solver.yaml
+
+network:
+  depth: 2
