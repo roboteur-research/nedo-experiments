@@ -100,6 +100,8 @@ class Solver:
         self.barrier = self.body_query is not None and not network.training
         self._pinned_u8 = model.pinned.view(torch.uint8)
         self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
+        self._cloth_u8 = torch.zeros_like(self._pinned_u8)
+        self._cloth_u8[model.faces[:base_energy.cloth_faces].flatten()] = 1
         if self.barrier:
             base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
         self._empty_pairs = ContactPairs(
@@ -161,13 +163,14 @@ class Solver:
 
     def mark_exempt(self, positions):
         """Collider barrier: the vertices it leaves alone during the step that starts at `positions`: pins, and
-        the ends of edges stretched beyond `BARRIER_YIELD` (`mark_overstretched`)."""
+        the ends of cloth edges stretched beyond `BARRIER_YIELD` (`mark_overstretched`)."""
         if not self.barrier:
             return
         self._exempt.copy_(self._pinned_u8)
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(mark_overstretched, len(self.model.edges), [
-                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, BARRIER_YIELD, self._exempt])
+                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, self._cloth_u8,
+                BARRIER_YIELD, self._exempt])
 
     def hold_outside(self, positions, planes):
         """Collider barrier, in place: `positions` (a start guess or a proposal of the network) are kept in front

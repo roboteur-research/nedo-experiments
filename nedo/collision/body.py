@@ -657,13 +657,17 @@ BARRIER_YIELD = 2.0  # edge length over rest length beyond which the barrier let
 
 @wp.kernel
 def mark_overstretched(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
-                       limit: float, exempt: wp.array[wp.uint8]):
-    """exempt[v] = 1 for both vertices of every edge longer than `limit` rest lengths: the barrier lets them go.
-    The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices; the
-    ones left behind it are then held for good and the cloth is stretched without bound (two layers on a dancer:
-    1 run in 6). Let go, they are pulled back through by the penalty alone, as before there was a barrier."""
+                       cloth: wp.array[wp.uint8], limit: float, exempt: wp.array[wp.uint8]):
+    """exempt[v] = 1 for both vertices of every cloth edge longer than `limit` rest lengths: the barrier lets them
+    go. The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices; the
+    ones left behind it are then held, and the cloth is stretched (two layers on a dancer: more than 10 times in
+    1 run of 6, without end in 1 of ~35). Let go, the penalty alone lets them back through, as it always did.
+    `cloth[v]` != 0: v is a vertex of the cloth. Solids are not let go: nothing gets through them, and a corner
+    hitting a soft ball stretches its surface that much."""
     e = wp.tid()
     a, b = int(edges[e, 0]), int(edges[e, 1])
+    if cloth[a] == wp.uint8(0) or cloth[b] == wp.uint8(0):
+        return
     if wp.length(positions[b] - positions[a]) > limit * rest_length[e]:
         exempt[a] = wp.uint8(1)
         exempt[b] = wp.uint8(1)

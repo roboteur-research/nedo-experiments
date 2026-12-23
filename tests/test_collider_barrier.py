@@ -164,8 +164,15 @@ def test_barrier_load_has_friction():
 
 
 def test_barrier_lets_go_of_overstretched_edges():
-    """The ends of an edge stretched beyond twice its rest length are exempt for the step, like pins; so cloth
-    that a thin collider feature got through is not held on both sides of it for good."""
+    """The ends of a cloth edge stretched beyond twice its rest length are exempt for the step, like pins; so
+    cloth that a thin collider feature got through is not held on both sides of it for good. Not solids."""
+    rest, tets = _cuboid_tets(2, 2, 2, 0.05)
+    sim = _tet_sim(rest + [0.0, 0.01, 0.0], tets, _plate(0.5, 3.0), 15)
+    positions = sim.state.positions.clone()
+    positions[sim.model.edges[0, 1]] += 5.0 * (positions[sim.model.edges[0, 1]] - positions[sim.model.edges[0, 0]])
+    sim.solver.mark_exempt(positions)
+    assert not sim.solver._exempt.any()
+
     vertices, faces = _plate(0.005)
     sim = _sheet_sim(15, height=0.03, collider=(faces, lambda _t: vertices))
     solver, positions = sim.solver, sim.state.positions.clone()
