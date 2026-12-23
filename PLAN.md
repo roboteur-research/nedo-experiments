@@ -60,7 +60,9 @@ through contact. Newton PR not used.
     `solver.initialization: extrapolated` (CODE.md): K ≈ 6–10 reaches today's K = 15 error on smooth steps, bank
     −31 / −24 / −16 % at K = 5 / 8 / 15. Not the default: it gains energy where the solve barely moves a mode
     (the released can slides off the ground; cup, crumple settle slower). Open: a start that keeps the velocity
-    of such modes (or a network trained with this start), then default; co-sim solvers.
+    of such modes (or a network trained with this start), then default; co-sim solvers. The stalled modes are
+    rigid/sheet-scale, what a two-level network is meant to converge: retest with it. Candidate use before
+    that: per scene, on cloth-only scenes without free-sliding bodies (sphere, drapes, trampoline) at K 8–10.
   - A two-level network (coarse grid ~4 h or finer, acting every iteration), aimed at tri_ke 30–300: the exact
     coarse-solve oracle gives K = 8 the residual of plain K = 15–30 there. Score it on position error against
     a converged step (`bench/residual_anatomy.py`), not on the residual alone.
