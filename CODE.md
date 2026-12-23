@@ -1001,6 +1001,43 @@ on the first step after rest (kick cases, adaptive start), after its first itera
 `_accept` could do): kick-step error cap-10 2.2× / 1.3× lower at K = 8 / 15, cap-100 3× / 1.5×, swing-10 1.2× /
 1.4×, but swing-100 1.3× / 1.4× higher, and the next steps mixed. Before the first iteration (an oracle): similar.
 
+## Step-scale floor: networks that stall there (open; a training defect, no engine guard)
+
+The log step scale (per group and axis, carried across steps) is clamped at `MIN_LOG_SCALE` = −20 (2 nm). At the
+floor a move no longer changes the float32 gradient, so the inputs are a fixed point (gradient = last gradient,
+last update / scale = last direction, 0.6–0.9 rms, not saturated) and the controller's answer to it decides.
+- 40° slide, K = 15, eager, the step the sheet lands (gradient 3e-7 → 2e-2): `train-1m-d2` answers −0.8, then the
+  unchanged gradient (move 1.4e-7 m) with −3.0, floor at iteration 3; from then −1.9…−3 every iteration, gradient
+  constant, the sheet slides on at 0.168 m/s. `train-1m` on that step: −2.9 (to −18.7), then +1.0 ten times in a
+  row; released: +1 from iteration 1. No runaway in the features: the controller's answer is absorbing.
+- Who: all four depth-2 / two-level 1M networks; not `train-1m` or the released one (other plain seeds not
+  probed). Slide iterations at the floor: d2 98 % (K = 15, 30), two-level 32 %, stiff d2 42 %, stiff two-level
+  20 % (K = 30; slide 0.45 / 0.69 / 0.83 of exact: those networks' K = 30 slide failures are this). Not this: the
+  cup speeds (scale ≥ −18.2 in the cup for d2 and two-level at K = 15 and the released network at K = 5, where
+  one eager run left at 5.8 m/s, and 15); the first step after rest (scale at −14…−16, climbs at +1 per iteration).
+- Healthy networks use the floor too, at converged rest: the released network ends 835 of 2141 steps there in
+  `test_bending`'s 20 mm cantilever (K = 20, tiny loads; on any axis), 10 of 480 in `test_integrator`'s K = 60
+  swings (eager); touches it at drape rest (K = 15 / 30: 1 / 3 iterations of 36000); `train-1m` once at the
+  slide's landing. Elsewhere ≥ −19.7 (crumple), −17.2 (cup), −16.8 (can), −15 (swing). So no floor above −20 is
+  below every legitimate rest step.
+- Guards tried and dropped (each breaks rest or does not cure):
+  - Scale at the floor read as log(initial_scale) = −9.2, in the network (both paths, so every solver): d2 slide
+    0 → 1.05 / 0.95 / 0.99 at K = 8 / 15 / 30, two-level 0.91 / 0.97 / 0.95, stiff d2 0.69 → 1.00, stiff two-level
+    0.83 → 0.91 (K = 30); d2 drape rest unchanged. But the released cantilever no longer rests (test_bending) and
+    BDF2's order in test_integrator falls to −2.8.
+  - Reset to −9.2 at the start of a step that ended at the floor: d2 slide 0.98 (K = 15), 0.68 (K = 30, it dies
+    again within the step); the cantilever does not rest.
+  - Higher floor: d2 slide (K = 15) 0.36 / 0.57 / 0.985 at −18 / −16 / −14; at −14 the released cantilever's
+    statics are off (D_eff spread 9.5 %, test allows 4 %); −16 passes but cures half.
+- What separates stall from rest: Q = dt² rms(|g|/m) / e^log_scale at the floor. d2 stall 7e6–3e8, `train-1m`'s
+  landing touch 4–5e4, drape rest 80–170, cantilever 0.7–51. "Revive only if Q > 1e6" fits these, with 100× margin
+  from one healthy sample and stiff rest (float noise × κ, est. ~1e4 at tri_ke 1000) not measured; it needs
+  masses and dt in both network paths or a reduction at every accept site (6). Not built.
+- Training side: the clamp's gradient is zero, so a stalled iteration teaches the controller nothing. Candidates:
+  a straight-through floor in `forward_packed` (the controller's backward is normalised by `NormalizeBackward`,
+  so the sign survives at 2 nm); episodes started at the floor under a large gradient; a stall check in
+  `eval_network.py` (steps ending at the floor with Q ≫ 1) before judging a network.
+
 ## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
 
 ```

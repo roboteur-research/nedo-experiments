@@ -93,6 +93,10 @@ through contact. Newton PR not used.
     and `train_1m_depth2.yaml` (stiff range: `train_coarse_stiff_1m.yaml`); score with
     `bench/eval_network.py --without trampoline` and `--compare` against `out/eval/v3/train-1m` (the one-step
     error by stiffness and phase is the `anatomy` measurement on fixed states, with the noise known).
+    All four depth-2 / two-level 1M networks stall at the step-scale floor on sliding soft cloth (CODE.md
+    "Step-scale floor"): their soft-cloth scores and the K = 30 slide failures are that, not the architecture.
+    No engine guard (the floor is also healthy networks' rest); fix it in training (straight-through floor,
+    episodes started at the floor) and add a stall check to the eval before comparing architectures.
     Then, only for a winner: fused kernels (the coarse nodes can ride in the four launches as a group with its
     own weights), cloth + tets, the first-step loss, retest the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
