@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 from infer import compute_metrics  # noqa: E402
+from nedo.nn.network import MIN_LOG_SCALE  # noqa: E402
 import eval_states as es  # noqa: E402
 from eval_states import MAIN, RELEASED, cleanup, free_speed, geomean, git_head, restore, sha256  # noqa: E402
 
@@ -231,6 +232,55 @@ def check_trampoline(weights, K, worst):
     return {"recovered": (max(ys[low:]) - ys[low]) / (ys[0] - ys[low])}
 
 
+def floor_watch(sim):
+    """Hook the network of `sim` (eager path): per iteration, for every optimizer group and axis where the network
+    put its log step scale at the floor, Q = dt² rms over the group's free vertices of (gradient / mass), over the
+    step scale: how many times the floor's step the gradient asks for. Returns the list it fills, a (groups, 3)
+    tensor per iteration, 0 where the scale is above the floor."""
+    solver, model = sim.solver, sim.model
+    dt = model.config.dt
+    free = [start + (~model.pinned[start:end]).nonzero().flatten() for start, end in solver.group_bounds]
+    rows, update = [], solver.network_update
+
+    def network_update(inputs):
+        out, history = update(inputs)
+        a = inputs["gradient"][0]
+        rms = torch.stack([(a[i] / model.vertex_mass[i, None]).square().mean(0).sqrt() for i in free])
+        scale = history.log_scale[0]
+        rows.append(torch.where(scale <= MIN_LOG_SCALE, dt * dt * rms / scale.exp(), 0.0))
+        return out, history
+
+    solver.network_update = network_update
+    return rows
+
+
+# Stalled: at the floor with Q above this. Healthy networks reach the floor only at rest, at Q <= 2e3; stalled ones
+# sit there while the cloth slides at Q ~ 2e4 (the step's whole correction) and after a landing at 1e7-6e8 (CODE.md
+# "Step-scale floor"). The cases below all move: a healthy network does not reach the floor in them.
+STALL_Q = 1e4
+# The cases of the stall check: (scene, steps). Eager, so kept short: a stall shows within the first landing.
+STALL_CASES = {"slide": (("incline", None), 180), "slide, tri_ke 300": (("slope", 300), 180),
+               "swing": (("swing", None), 450), "swing, tri_ke 100": (("swing", 100), 450)}
+
+
+def check_stall(weights, K, worst):
+    """Share of the iterations in which the step scale sits at its floor while the gradient asks for far more
+    (Q > STALL_Q): a controller that does not climb out of the floor stops the solver (CODE.md "Step-scale
+    floor"). The 40° slide and the pinned swing, on soft and stiff cloth, on the eager path."""
+    out = {}
+    for name, ((scene, ke), steps) in STALL_CASES.items():
+        if scene == "incline":
+            sim = es.incline(STATES, weights, K, 40.0, eager=True)[0]
+        else:
+            sim = es.build_scene(STATES, scene, ke, weights, K, eager=True)
+        rows = floor_watch(sim)
+        advance(sim, steps, worst)
+        out[name] = float((torch.stack(rows) > STALL_Q).flatten(1).any(1).float().mean())
+        del sim, rows
+        cleanup()
+    return out
+
+
 # check: (function, {value: (label, lowest and highest value that pass, "log" | "lin": how its noise is taken)}).
 # The bands are around what the engine gives converged, in the comments (released network at K = 60, 2 runs; the
 # stiff swing: K = 120 and 240, either network), wide enough for the run-to-run spread at K = 30.
@@ -249,6 +299,9 @@ CHECKS = {
     "can": (check_can, {"speed_mm_s": ("can: speed of its centre of mass, 5.3-6.3 s [mm/s]", 0, 30.0, "log")}),
     # 0.945-0.947
     "trampoline": (check_trampoline, {"recovered": ("trampoline: share of the ball's fall recovered", 0.93, 0.96, "lin")}),
+    # 0 for the healthy networks at every K (0.001: 3 iterations of the slide at K = 15)
+    "stall": (check_stall, {name: (f"stall: share of iterations at the floor, {name}", 0, 0.001, "lin")
+                            for name in STALL_CASES}),
 }
 WORST = {"stretch": ("largest edge stretch in the checks", 0, 3.2, "lin"),  # 2.87 (the cup under its punch)
          "depth_mm": ("largest collider depth in the checks [mm]", 0, 1.0, "lin")}  # 0

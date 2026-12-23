@@ -4,6 +4,7 @@ import math
 import torch
 
 from ..model import Material, ModelBuilder
+from ..nn.network import MIN_LOG_SCALE
 from ..solver.solver import Solver
 from ..state import Control, History, State
 from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch, read_later
@@ -276,6 +277,14 @@ class EpisodePool:
                 self.reset(index, step, "stretch")
                 continue
             episode.solver.finish(state, velocity=velocities[index])
+            if float(torch.rand((), generator=self.generator)) < self.config.train.floor_start_share:
+                # The next frame starts at the floor. The last update is rescaled with the scale, so the network's
+                # inputs are those of any frame start; from its second iteration it sees what a stall looks like
+                # (a gradient its update no longer changes).
+                history = state.history
+                floor = torch.full_like(history.log_scale, MIN_LOG_SCALE)
+                state.history = History(history.last_gradient, history.last_update * (floor - history.log_scale).exp(),
+                                        floor)
             if state.frame == episode.sequence.num_steps:
                 self.reset(index, step, "done")
             elif index in standins:

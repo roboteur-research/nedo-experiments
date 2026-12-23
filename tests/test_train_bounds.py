@@ -1,5 +1,6 @@
 """Training CUDA graphs: recapturing the optimizer graph, or destroying contact-query graphs, must not free memory
-the batch graphs replay with; each family of graphs is captured on a stream of its own.
+the batch graphs replay with; each family of graphs is captured on a stream of its own. The step scale's floor
+passes gradients in training.
 
 Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_train_bounds.py  (also pytest-compatible)
 """
@@ -19,7 +20,8 @@ from examples.scenes import _sheet
 from nedo.collision.hash import Detector, _capture_stream
 from nedo.config import PhysicsConfig, SolverConfig
 from nedo.model import Material, ModelBuilder
-from nedo.nn.network import LearnedOptimizer
+from nedo.nn.network import MIN_LOG_SCALE, Floor, LearnedOptimizer, MeshGraph, packed_node_features
+from nedo.state import History
 from nedo.train import load_train_config
 from nedo.train.batch import TrainingBatch
 from nedo.train.runner import GraphedOptimizers, build_optimizers
@@ -107,6 +109,42 @@ def test_query_graph_destruction_keeps_bucket_workspace():
     bucket.fwd_graph.replay()
     bucket.bwd_graph.replay()
     torch.cuda.synchronize()
+
+
+def test_floor_passes_gradient_to_the_controller():
+    """The log step scale's floor is straight-through in training: at the floor, with the controller answering
+    "smaller", the loss still reaches the controller (the clamp's own gradient is zero there, so a controller that
+    stalled the solver was never corrected). Its value is the clamp's, in both network paths: inference is
+    unchanged."""
+    values = torch.linspace(MIN_LOG_SCALE - 3, MIN_LOG_SCALE + 3, 1001, device=DEV)
+    assert torch.equal(Floor.apply(values), values.clamp_min(MIN_LOG_SCALE))
+    torch.manual_seed(0)
+    network = LearnedOptimizer().to(DEV)
+    torch.nn.init.normal_(network.direction_head[-1].weight, std=0.1)
+    torch.nn.init.normal_(network.scale_head[-1].weight, std=0.1)
+    torch.nn.init.constant_(network.scale_head[-1].bias, -3.0)  # the controller answers about -2.8
+    vertices = 64
+    ring = torch.arange(vertices, device=DEV)
+    graph = MeshGraph.build(torch.stack((torch.cat((ring, ring.roll(1))), torch.cat((ring.roll(1), ring)))), vertices)
+    pinned = torch.zeros(vertices, dtype=torch.bool, device=DEV)
+    gradient = torch.randn(1, vertices, 3, device=DEV)
+    history = History(torch.randn_like(gradient), 1e-9 * torch.randn_like(gradient),
+                      gradient.new_full((1, 1, 3), MIN_LOG_SCALE))
+    lengths, node_ids = ring.new_full((1,), vertices), torch.zeros_like(ring)
+    features, _ = packed_node_features(gradient=gradient[0], history=History(
+        history.last_gradient[0], history.last_update[0], history.log_scale), pinned=pinned, lengths=lengths,
+        node_ids=node_ids)
+    for path in ("forward", "forward_packed"):
+        network.zero_grad()
+        if path == "forward":
+            update, log_scale = network(gradient=gradient, history=history, pinned=pinned, graph=graph)
+            update, log_scale = update[0], log_scale.log_scale
+        else:
+            update, log_scale = network.forward_packed(features, graph, history.log_scale, lengths, node_ids)
+        assert torch.equal(log_scale, history.log_scale), path  # at the floor, as clamped
+        ((gradient[0] + update) ** 2).sum().backward()  # an energy whose gradient at the start is `gradient`
+        controller = network.scale_head[-1].bias.grad
+        assert bool(torch.isfinite(controller).all()) and float(controller.abs().sum()) > 0, (path, controller)
 
 
 if __name__ == "__main__":

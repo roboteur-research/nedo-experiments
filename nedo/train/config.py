@@ -55,6 +55,9 @@ class TrainConfig:
     tri_ka_ratio: list[float] | None = None
     # Learning-rate multiplier for parameters a resumed checkpoint lacks (`runner.build_optimizers`).
     new_parameter_lr_scale: float = 1.0
+    # Share of frames whose step starts with the network's log step scale at its floor (`EpisodePool.accept_many`):
+    # the situation a controller must learn to climb out of (CODE.md "Step-scale floor").
+    floor_start_share: float = 0.05
     max_edge_ratio: float = 4.0
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100

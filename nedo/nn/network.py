@@ -152,6 +152,20 @@ class NormalizePackedBackward(torch.autograd.Function):
         return scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None], None, None
 
 
+class Floor(torch.autograd.Function):
+    """`clamp_min(MIN_LOG_SCALE)` whose backward passes the gradient as if there were no floor (straight-through).
+    With the clamp's own zero gradient an iteration at the floor taught the controller nothing, so a controller
+    that answered "smaller" there was never corrected and the solver stalled (CODE.md "Step-scale floor")."""
+
+    @staticmethod
+    def forward(ctx, value):
+        return value.clamp_min(MIN_LOG_SCALE)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        return gradient
+
+
 class MeanGraphBlock(nn.Module):
     def __init__(self, width: int):
         super().__init__()
@@ -236,7 +250,7 @@ class LearnedOptimizer(nn.Module):
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
-        log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        log_scale = Floor.apply(history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype))
         update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
 
@@ -246,7 +260,7 @@ class LearnedOptimizer(nn.Module):
         pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
         pooled = pooled / lengths.clamp_min(1)[:, None]
         controller = NormalizeBackward.apply(self.scale_controller(pooled[:, None]))
-        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        log_scale = Floor.apply(previous_log_scale + controller.to(previous_log_scale.dtype))
         return log_scale.exp().squeeze(1)[node_ids] * direction, log_scale
 
     def encode(self, features, graph: MeshGraph, lengths, node_ids) -> tuple[torch.Tensor, torch.Tensor]:
