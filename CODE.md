@@ -33,10 +33,11 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `bench/`
   - `run_standalone.py` — runs configs sequentially (whole rollouts, outputs, renders), flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants. Its steps/s include infer.py's metrics; for timing use:
-  - `step_time.py` — ms per step per scene and phase, alone on GPU 1 (takes the lock, checks for other
-    processes), with counts (iterations, detections, pairs, graph builds; `--counts`: kernels and GPU busy time
-    via nsys). A/B of two trees (`--a-root/--b-root`) or overrides (`--b-set`), alternated run by run, ratio
-    with a 95 % interval. See "Measurements".
+  - `step_time.py` — ms per step per scene and phase, alone on GPU 1 (takes the lock per A/B pair, checks for
+    other processes), with counts (iterations, detections, pairs, graph builds). A/B of two trees
+    (`--a-root/--b-root`) or overrides (`--b-set`), alternated run by run, ratio with a 95 % interval. Per run
+    also the largest edge stretch at the end and, flagged ANOMALY, any seconds at > 3× the run's median step
+    time. Every scene runs to its end (jelly to 2.8 of 4 s). See "Measurements".
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
   - `eval_network.py` — scores a checkpoint or an engine change and compares scorings; `eval_states.py` — its
     saved states with their converged steps, and the one-step score (see "Network evaluation").
@@ -506,7 +507,8 @@ Solver (learned optimizer at the iteration counts we use):
   its momentum. DAT keeps every vertex within 0.425 `query_radius` of the last contact detection; the
   start-of-step guess was walked there through re-detections only when it included gravity, otherwise it got
   one projection and stopped at that ball. Now always walked (≤ 8 rounds), each detection on the way made ahead,
-  towards the guess (`DAT.walk_reference`, "Where the time goes"). `JointBody` still projects once.
+  towards the guess (`DAT.walk_reference`, "Where the time goes"); `DeformableBody` walks with detections at the
+  vertices (ahead tore its garment); `JointBody` still projects once.
 - Open: a stiff membrane gains energy, more so with more iterations. It is the network's own step-scale control:
   the scale climbs to its only bound, `max_log_scale` = log(DAT ball) (unbounded without DAT), the potential
   goes up within the step and the step ends 50–150 µm off. Pinned swing at density 0.2: sound at tri_ke/ka
@@ -1024,30 +1026,67 @@ the walk-ahead detection):
 - Not known: what training the levels and the controller together from scratch does (to the gain, to the
   losses, to franka); coarse level and depth 2 together; cloth + tets; the fused cost of either.
 
-## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300)
+## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
-Step time alone on GPU 1, `bench/step_time.py` (code a9aaa29; median of 6 runs, each a process of its own;
-runs within ±0.5–2 % of it; host load 20–55 of 120 threads). ms per step over the scene (`all`) and its phases,
-× real time = 3.33 ms / that. Extrapolated = `solver.initialization=extrapolated`, its ratio to the adaptive start
-alternated in the same invocation (95 % interval). Detections per step (walk + iterations) and candidate pairs
-(vt + ee) at K = 15.
+Step time alone on GPU 1, `bench/step_time.py`, every scene at K = 15 (`--set solver.iterations=15`; code
+8c829d5 + `DeformableBody` without the walk-ahead; mean of 2 runs, each a process of its own, range in brackets;
+host load 52–73 of 120 threads, which puts host-bound scenes ~2–10 % above quieter hours: sphere 2.07 → 2.11,
+rigid-trampoline 2.64 → 2.98). ms per step over the whole scene and its phases, × real time = dt / that,
+detections per step (walk + iterations; co-sim: all joint detections), candidate pairs (vt + ee), largest edge
+stretch at the end of either run. At the scene's own K (A/B runs of the same code, 2 each): ballet 1.43 ms
+(K = 5), rumba 1.07 (5), jump 0.87 (5), two-layers 1.39 (5), franka 0.82 (5), basketball 7.33 (20), kick 19.4
+(40), teapot-random 1.28 (30).
 
-| scene (verts) | K = 15 all | × rt | phases, K = 15 | extrapolated / adaptive | K = 8 all | × rt | extrapolated, K = 8 | detections | pairs |
-|---|---|---|---|---|---|---|---|---|---|
-| sphere (13.0K) | 2.07 | 1.61 | landing 2.30, turning 2.20, rest 1.96 | 1.024 [1.009, 1.039] | 1.32 | 2.52 | 1.028 [1.012, 1.044] | 0.82 + 0.07 | 165K |
-| crumple (3.7K) | 1.46–1.49 | 2.25 | free 1.44, squeeze 1.56, rest 1.43 | 1.018 [1.003, 1.033] | 0.93 | 3.58 | 1.027 [1.015, 1.039] | 0.11 + 0.00 | 28K |
-| trampoline (5.8K) | 1.61 | 2.07 | impact 1.70, rest 1.58 | 1.016 [1.012, 1.021] | 0.93 | 3.57 | 1.041 [1.032, 1.051] | 0.90 + 0.03 | 12K |
-| rigid-trampoline (4.4K) | 2.64 | 1.26 | impact 2.69, rest 2.61 | 1.025 [1.012, 1.038] | 2.14 | 1.56 | none at ±6.3 % | 0.59 + 0.13 | 3.5K |
-| breakdancing (14.0K), first 8 s | 3.92 | 0.85 | (one phase) | (not supported) | 2.87 | 1.16 | – | 0.68 (all joint) | 4.7M |
+| scene (verts) | ms per step | × rt | phases | detections | pairs | stretch |
+|---|---|---|---|---|---|---|
+| sphere (13.0K) | 2.11 (2.10–2.11) | 1.58 | landing 2.35, turning 2.25, rest 2.02 | 0.86 | 163K | 1.15 |
+| crumple (3.7K) | 1.50 (1.49–1.50) | 2.22 | free 1.44, squeeze 1.57, rest 1.43 | 0.12 | 25K | 1.09 |
+| trampoline (5.8K) | 1.62 (1.62–1.62) | 2.05 | impact 1.71, rest 1.58 | 0.90 | 12K | 1.17 |
+| rigid-trampoline (4.4K) | 2.98 (2.83–3.13) | 1.12 | impact 3.15, rest 2.84 | 0.72 | 3.4K | 1.14 |
+| jelly (5.8K), to 2.8 s | 1.54 (1.52–1.56) | 2.16 | impact 1.59, rest 1.50 | 1.23 | 16K | 1.09 |
+| cup (1.7K) | 1.62 (1.60–1.64) | 2.06 | | 0.23 | 2.0K | 1.08 |
+| can (5.4K) | 1.42 (1.42–1.42) | 2.35 | | 0.10 | 338K | 1.13 |
+| squishy-ball (76.3K) | 7.00 (6.99–7.00) | 0.48 | | 1.03 | 2.3M | 1.70 |
+| breakdancing (14.0K), co-sim | 4.79 (4.76–4.82) | 0.70 | first 8 s 4.15, last 7.4 s 4.81 | 1.49 | 4.6M | 1.63 |
+| basketball (21.0K), co-sim | 6.13 (6.09–6.18) | 0.54 | | 1.48 | 5.8M | 1.74 |
+| kick (30.5K), co-sim | 10.07 (10.00–10.14) | 0.33 | | 1.47 | 12M | 2.15 |
+| ballet (20.8K) | 2.69 (2.69–2.69) | 1.24 | | 2.04 | 146K | 2.57 |
+| rumba (15.7K) | 2.26 (2.26–2.26) | 1.47 | | 1.55 | 214K | 1.42 |
+| jump (8.4K) | 1.74 (1.73–1.74) | 1.92 | | 1.27 | 166K | 1.24 |
+| two-layers (23.1K) | 2.87 (2.87–2.87) | 1.16 | | 1.38 | 618K | 1.37 |
+| franka (6.4K) | 2.00 (1.99–2.01) | 1.67 | | 0.16 | 311K | 1.28 |
+| twist (2.5K), dt 1/600 | 1.68 (1.66–1.69) | 0.99 | | 1.23 | 12K | 3.09 |
+| teapot-flat (1.5K), dt 1/120 | 0.71 (0.70–0.72) | 11.7 | | 0 | 0 | 1.00 |
+| teapot-random (1.5K), dt 1/300 | 0.68 (0.67–0.69) | 4.9 | | 0 | 0 | NaN: diverges at K = 15 (also on ea78f44); fine at its own 30 |
+| beam-mass-ratio (153), dt 1/120 | 0.71 (0.71–0.71) | 11.7 | | 0 | 0 | 1.02 |
+| beam-stiffness-ratio (153), dt 1/120 | 0.70 (0.69–0.71) | 11.9 | | 0 | 0 | 2.41 |
+
+No ANOMALY in any of these runs (no second at > 3× its run's median), nor in the A/B runs of ballet, rumba,
+jump, two-layers, franka, rigid-trampoline, kick, basketball on 8c829d5 itself (2 each, to the end): only
+breakdancing tore ("Where the time goes", walk-ahead).
+
+K = 8 and the extrapolated start (code a9aaa29; median of 6 runs; extrapolated / adaptive alternated in one
+invocation, 95 % interval):
+
+| scene | extrapolated / adaptive, K = 15 | K = 8 all | × rt | extrapolated, K = 8 |
+|---|---|---|---|---|
+| sphere | 1.024 [1.009, 1.039] | 1.32 | 2.52 | 1.028 [1.012, 1.044] |
+| crumple | 1.018 [1.003, 1.033] | 0.93 | 3.58 | 1.027 [1.015, 1.039] |
+| trampoline | 1.016 [1.012, 1.021] | 0.93 | 3.57 | 1.041 [1.032, 1.051] |
+| rigid-trampoline | 1.025 [1.012, 1.038] | 2.14 | 1.56 | none at ±6.3 % |
+| breakdancing, first 8 s (with walk-ahead) | (not supported) | 2.87 | 1.16 | – |
 
 - Per iteration (K = 15 vs 8): sphere 107 µs, trampoline 97, crumple 80, rigid-trampoline ~70; what is left at
   K = 0 (crumple ~0.29 ms, sphere ~0.46) is the walk, detections, collider query, host. K = 8 saves 36–42 % of
   the step on the plain scenes, 27 % on breakdancing, 19 % on rigid-trampoline, not 47 %. The extrapolated
   start costs 2–4 % per step.
-- breakdancing's last ~5 s (of 37.5) run at 25–70 ms per step: 7–20 detections per step, candidate pairs up to
-  19 M. Not before the walk-ahead (ea78f44, 5aff0a0: ≤ 5.5 ms, ≤ 2 detections, 1 run each; with it 2 of 2).
-  The scene sets no `solver.query_radius` (base 2 cm; sphere got 1.2–1.4× faster going to 6 mm) and lists
+- breakdancing sets no `solver.query_radius` (base 2 cm; sphere got 1.2–1.4× faster going to 6 mm) and lists
   ~330 candidate pairs per vertex.
+- Taking the walk-ahead out of `DeformableBody` (8c829d5 → this code, 3 pairs): breakdancing whole run 9.55 →
+  4.82 ms (8c829d5 tore in 3 of 3: last 7.4 s 30.8 ms ±73 % → 4.86, B/A 0.124 [0.033, 0.464]); first 8 s
+  3.96 → 4.17, 1.055 [1.004, 1.109]; basketball 6.69 → 7.33, 1.096 [1.007, 1.192]; kick 18.8 → 19.4, none at
+  ±7.4 %. Unchanged paths, none detectable: sphere ±1.7 %, crumple ±2.6 %, trampoline ±0.9 % (4 pairs); ballet,
+  rumba, jump, two-layers, franka, rigid-trampoline ±5–80 % (2 pairs; B/A 0.97–1.01).
 - Resolution of the tool, A vs A (8 pairs alternated A B, B A, …): no difference detectable at ±0.8
   (trampoline), ±1.1 (sphere), ±1.2 (breakdancing), ±1.3 (crumple), ±1.8 % (rigid-trampoline) over a whole run;
   phases ±1–3.5 %. With plain A B A B order two of five scenes came out "differs" by 1–2 % (host load drifting
@@ -1059,13 +1098,11 @@ alternated in the same invocation (95 % interval). Detections per step (walk + i
     (path unchanged) none at ±2.8 %. As estimated from the kernels (3 % / 7–8 %, "Collider barrier").
   - Walk-ahead detection (f072631 vs ea78f44): sphere 0.962 [0.952, 0.972] (turning 0.920, rest none at
     ±2.9 %), trampoline 0.971 [0.965, 0.978] (impact 0.939), breakdancing's first 8 s 0.953 [0.947, 0.959];
-    crumple none at ±1.8 %, rigid-trampoline none at ±3.1 % (impact 0.980 [0.973, 0.988]). And the breakdancing
-    tail above.
+    crumple none at ±1.8 %, rigid-trampoline none at ±3.1 % (impact 0.980 [0.973, 0.988]). It tore
+    breakdancing's garment; out of `DeformableBody` since (above).
   - Exclusive capture streams (b3b0afa vs 5aff0a0): none at ±1.1 (sphere, crumple), ±1.4 (trampoline), ±1.7 %
     (breakdancing); rigid-trampoline 0.977 [0.956, 0.999], at the edge of that host-bound scene's noise.
-- Not re-measured with the tool (older, `run_standalone.py`, × real time): franka 4.5 (K = 5), rumba 2.8 (5),
-  two-layers 2.1 (5), cup 1.4 (25), can 1.27 (30), jelly 2.2 (15), squishy-ball 0.51 (15), kick 0.17 (40).
-  Peak VRAM ≤ 5 GB.
+- Peak VRAM ≤ 5 GB (older measurement).
 
 Where the time goes (crumple at 1K / 3.7K / 14.6K / 58K vertices: 1.28 / 1.31 / 1.86 / 9.4 ms per step, before
 the barrier and on a shared GPU; 3.7K is 1.46 now):
@@ -1096,15 +1133,26 @@ the barrier and on a shared GPU; 3.7K is 1.46 now):
     by up to 0.9 ball radius. Sound for any reference (unlisted pairs are ≥ `query_radius` apart there, vertices
     stay within the ball around it); one detection covers up to 1.9 radii instead of one, and the ball is centred
     on the guess, which leaves the iterations room. Pairs, contact radius, ball and step-scale cap unchanged.
-    Eager and graph paths of `Solver` and `DeformableBody` (`JointBody` has no walk).
-    35–40 % fewer detections (breakdancing 16 %). Step time alone on the GPU against the code before it
-    ("Measurements"): sphere 0.962, trampoline 0.971, breakdancing's first 8 s 0.953 (intervals ±0.6–1 %);
+    Eager and graph paths of `Solver` (`JointBody` has no walk). 35–40 % fewer detections. Step time alone on
+    the GPU against the code before it ("Measurements"): sphere 0.962, trampoline 0.971 (intervals ±0.6–1 %);
     0.92–0.94 in sphere's turning and trampoline's impact; crumple and rigid-trampoline unchanged at ±2–3 %;
     sphere at rest unchanged at ±2.9 % (an in-process comparison had it 1.06 slower: not reproduced).
-    But breakdancing's last ~5 s now take 25–70 ms per step with 7–20 detections per step ("Measurements"):
-    not investigated. No contact pair missing from
-    the candidates at any step end (fresh detection, 4 scenes, before and after), no crossing between bodies or
-    layers, bank score unchanged.
+    No contact pair missing from the candidates at any step end (fresh detection, 4 scenes, before and after),
+    no crossing between bodies or layers, bank score unchanged.
+  - Not in `DeformableBody` (it had it, eager and graph, from f072631 to 8c829d5): there it tore breakdancing's
+    garment and body in 7 of 8 whole runs (0 of 4 before it, 0 of 8 after taking it out, one of them to 35.5 s
+    only). At ~32 s an arm
+    sweeps over the garment where the animated body overlaps itself; ~70–700 cloth vertices lie where the
+    animated body goes. On every code the arm lags its animation by ~30 mm there. Without the walk-ahead it
+    catches up; with it ~200 body vertices stay behind (1–40 m off their target by the end, body edges 37×,
+    cloth edges 25–800×), held by cloth 1 mm away. No cloth–body crossing (edge/triangle test every 15 steps,
+    one torn run), no cloth inside the body (winding number, another): DAT held, the body gave. The torn tail
+    then runs at 25–85 ms per step (10–18 detections per step, up to 18 M pairs); one run tore at 22 s.
+    Not explained: which property of the walk does it. Re-detecting at the vertices once the walk is done
+    (the iterations then start centred, as before) still tore 3 of 4 runs, and walking only the cloth ahead 1
+    of 3: it is the walk, not the ball the iterations start in, and not only the body's references.
+    Cost of taking it out (A/B, `bench/step_time.py`): breakdancing's first 8 s 1.055 [1.004, 1.109],
+    basketball 1.096 [1.007, 1.192], kick 1.035 [0.997, 1.074] (neither tore with it, 2 runs each).
   - Rejected: a margin m (detect at `query_radius` + 2m, ball radius + m; same separation, same step-scale cap).
     Fewer detections still (trampoline 0.4 at 2 mm), but a detection costs 15–25 % more and the iterations scan
     more pairs in dense contact (sphere at rest ~25 % slower, breakdancing +19 % at 4 mm): no net gain at 0.5–4 mm.

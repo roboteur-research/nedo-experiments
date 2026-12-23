@@ -259,8 +259,7 @@ class BodyDAT:
         self.detections += 1
 
     @torch.no_grad()
-    def project(self, cloth, body, cloth_proposal, body_proposal, *, current=None, walk=False):
-        """`walk`: a step of the walk to the start guess, which re-detects ahead (`DAT.walk_reference`)."""
+    def project(self, cloth, body, cloth_proposal, body_proposal, *, current=None):
         if current is None:
             current = torch.cat((cloth, body), out=self._current_buf)
         if self.snapshot is None or (self.config.refresh_interval is not None
@@ -278,6 +277,6 @@ class BodyDAT:
         else:
             refresh, moved = result.needs_refresh.tolist()
         if refresh:
-            self.detect(self.dat.walk_reference(positions, proposal) if walk else positions)
+            self.detect(positions)
         self.last_body_moved = bool(moved)
         return positions[:self.nv], positions[self.nv:]

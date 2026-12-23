@@ -7,7 +7,7 @@ sets of overrides.
   step_time.py --b-root .                                                               A vs A: the resolution
   step_time.py --report out.json                                                        print a --json file again
 
-The whole invocation holds LOCK (our other GPU jobs take it too); keep one to a few scenes per invocation.
+LOCK (our other GPU jobs take it too) is held per A/B pair (per run without B), released in between.
 Before and after every run nvidia-smi lists the compute processes on the GPU; a run that saw another one is
 reported and left out of the numbers.
 A run is a process of its own (`--worker`): build the scene from the tree's own config, step it in chunks of
@@ -22,6 +22,9 @@ the walk to the start guess + in the iterations; DeformableBody: all its joint d
 (vt + ee, mean of chunk ends), graph builds. Not counted: CUDA kernels; with conditional graph nodes neither
 torch's profiler (sees none inside them) nor nsys --cuda-graph-trace=node (sees 8 of 15 iterations, not the
 barrier's added kernels) gets them right.
+Also reported per run: the largest edge stretch (length / rest length) at the end, and as ANOMALY every stretch of
+whole seconds at more than SLOW x the run's median ms per step, with its detections and pairs (a torn garment on
+breakdancing showed up as a 10x slower tail).
 Not controlled: GPU clocks (not lockable without root; WARMUP takes them up) and host load (printed; crumple
 measured 2 % slower at load ~48 than at ~33 on 120 threads; host-bound scenes: rigid coupling, DeformableBody).
 """
@@ -47,8 +50,16 @@ PHASES = {
     "trampoline": {"impact": (0.1, 1.2), "rest": (2.4, 4.0)},
     "jelly": {"impact": (0.1, 1.2), "rest": (1.6, 2.8)},
     "rigid-trampoline": {"impact": (0.1, 1.2), "rest": (2.0, 4.0)},
-    "breakdancing": {"dance": (0.1, 8.0)},  # of 37.5 s (the last ~5 s run at 25-70 ms per step)
+    "breakdancing": {"dance": (0.1, 8.0), "late": (30.0, 37.4)},  # the garment was torn at ~32 s in 2 of 3 runs
+    "ballet": {"run": (0.1, 12.8)},
+    "rumba": {"run": (0.1, 4.8)},
+    "kick": {"run": (0.1, 4.8)},
+    "jump": {"run": (0.1, 9.6)},
+    "two-layers": {"run": (0.1, 13.4)},
+    "basketball": {"run": (0.1, 40.8)},
+    "franka": {"run": (0.1, 33.7)},
 }
+SLOW = 3.0  # a second of the scene at more than SLOW x the run's median ms per step is reported as an anomaly
 
 
 def phases_of(scene: str, dt: float, total_steps: int) -> dict:
@@ -105,8 +116,9 @@ def worker(root: Path, scene_name: str, overrides: list[str]):
         step += n
         rows.append({"t": round(step * dt, 6), "n": n, "ms": ms, "c": counters()})
     finite = bool(torch.isfinite(sim.state.positions).all())
+    stretch = float(sim.model.edge_ratios(sim.state.positions).max())
     print("RESULT " + json.dumps({"rows": rows, "dt": dt, "verts": len(sim.state.positions), "finite": finite,
-                                  "iterations": config.solver.iterations}), flush=True)
+                                  "stretch": stretch, "iterations": config.solver.iterations}), flush=True)
 
 
 # ----------------------------------------------------------------------------------------------------- parent
@@ -145,6 +157,35 @@ def phase_values(result: dict, scene: str) -> dict:
     return out
 
 
+def anomalies(result: dict) -> list[str]:
+    """Stretches of whole seconds of one run at more than SLOW x its median ms per step, with their counts."""
+    dt = result["dt"]
+    rows = [r for r in result["rows"] if r["t"] - r["n"] * dt >= WARMUP * dt - 1e-9]
+    if not rows:
+        return []
+    per_step = sorted(r["ms"] / r["n"] for r in rows)
+    median = per_step[len(per_step) // 2]
+    seconds = {}
+    for r in rows:
+        seconds.setdefault(int(r["t"] - 1e-9), []).append(r)
+    slow = [s for s, rs in sorted(seconds.items())
+            if sum(r["ms"] for r in rs) / sum(r["n"] for r in rs) > SLOW * median]
+    out = []
+    while slow:
+        end = 0
+        while end + 1 < len(slow) and slow[end + 1] == slow[end] + 1:
+            end += 1
+        rs = [r for s in slow[:end + 1] for r in seconds[s]]
+        steps = sum(r["n"] for r in rs)
+        dets = [r["c"][2] + (r["c"][3] or 0) for r in rs if r["c"][2] is not None]
+        out.append(f"{slow[0]}-{slow[end] + 1} s at {sum(r['ms'] for r in rs) / steps:.1f} ms per step "
+                   f"({median:.2f} median)"
+                   + (f", {sum(dets) / steps:.1f} detections per step" if dets else "")
+                   + (f", pairs up to {max(r['c'][4] for r in rs):.3g}" if rs[0]["c"][4] is not None else ""))
+        slow = slow[end + 1:]
+    return out
+
+
 def report(scene: str, runs: dict):
     first = runs["A"][0]
     clean = [i for i in range(len(runs["A"])) if not any(runs[k][i]["foreign"] for k in runs)]
@@ -158,6 +199,13 @@ def report(scene: str, runs: dict):
     if not clean:
         print("  no clean run: no numbers")
         return
+    for k in runs:
+        stretch = [r["stretch"] for r in runs[k] if "stretch" in r]
+        if stretch:
+            print(f"  {k} largest edge stretch at the end: {' '.join(f'{s:.2f}' for s in stretch)}")
+        for i, r in enumerate(runs[k]):
+            for line in anomalies(r):
+                print(f"  {k} run {i + 1} ANOMALY: {line}")
     values = {k: [phase_values(runs[k][i], scene) for i in clean] for k in runs}
     for phase in values["A"][0]:
         line = f"  {phase:9s}"
@@ -208,21 +256,23 @@ def main():
     uuid = subprocess.run(["nvidia-smi", "-i", a.gpu, "--query-gpu=uuid", "--format=csv,noheader"],
                           capture_output=True, text=True, check=True).stdout.strip()
     lock = open(LOCK, "w")
-    waited = time.perf_counter()
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    print(f"GPU {a.gpu} lock taken after {time.perf_counter() - waited:.0f} s; "
-          + "; ".join(f"{k} = {r} {' '.join(s)}" for k, (r, s) in versions.items()), flush=True)
-    log = {}
+    print("; ".join(f"{k} = {r} {' '.join(s)}" for k, (r, s) in versions.items()), flush=True)
+    log, waited = {}, 0.0
     for scene in a.scenes.split(","):
         runs = {k: [] for k in versions}
         for i in range(a.runs):  # A B, B A, A B, ...: each version runs first equally often
+            start = time.perf_counter()
+            fcntl.flock(lock, fcntl.LOCK_EX)  # per pair (or run), so that other jobs get the GPU in between
+            waited += time.perf_counter() - start
             for k in (list(versions) if i % 2 == 0 else list(versions)[::-1]):
                 root, sets = versions[k]
                 runs[k].append(run(root, scene, sets, a.gpu, uuid))
+            fcntl.flock(lock, fcntl.LOCK_UN)
         log[scene] = {"runs": runs}
         if a.json:
             a.json.write_text(json.dumps(log))
         report(scene, runs)
+    print(f"\nwaited {waited:.0f} s for the GPU {a.gpu} lock")
 
 
 if __name__ == "__main__":

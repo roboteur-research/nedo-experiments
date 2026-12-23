@@ -50,7 +50,8 @@ through contact. Newton PR not used.
   neighbouring triangles that detection skips by design (`filter_rings: 2`) in tight folds.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
   `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest), contact detections on the
-  walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases).
+  walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases;
+  plain solver only).
   Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius, a wider
   detection margin.
   Open: ~1 detection per step remains while bodies move fast (removing it needs a per-step detection radius on
@@ -109,9 +110,12 @@ through contact. Newton PR not used.
   co-sim solvers and training.
 - [x] Timing we can trust: `bench/step_time.py` (alone on GPU 1, A/B alternated, ±1–2 % resolution); baseline
   and the barrier / walk-ahead / streams costs settled (CODE.md "Measurements"). Test suite is ~2 min: left whole.
-  Open: breakdancing's last ~5 s run 10× slower since the walk-ahead (7–20 detections per step, 19 M candidate
-  pairs); breakdancing has no tuned `query_radius`; kernels per step cannot be counted with the conditional
-  graphs (profilers miss or undercount them).
+  It reports the end-of-run edge stretch and flags slow stretches of a run (that is how the torn breakdancing
+  garment showed: the walk-ahead tore it in 7 of 8 runs; `DeformableBody` walks without it now, CODE.md).
+  Open: why the walk-ahead tears that garment (it is the walk, not the iterations; unexplained), then whether
+  `DeformableBody` can have it back (5–10 % on breakdancing, basketball); breakdancing has no tuned
+  `query_radius`; kernels per step cannot be counted with the conditional graphs (profilers miss or undercount
+  them).
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.
