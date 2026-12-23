@@ -27,7 +27,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, graph_streams) — plain-python tests (no pytest
+  train_bounds, graph_streams, collider_barrier) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
@@ -55,7 +55,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams collider_barrier; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -105,7 +105,107 @@ Kelvin–Voigt damping, stick, plasticity and DAT are per step and unchanged. Me
 
 Colliders are kinematic triangle meshes (`body_at(t)` vertex positions; MuJoCo bodies are fed in the same way);
 cloth–body contact is penalty against
-per-step frozen planes, one per connected collider component.
+per-step frozen planes, one per connected collider component. The planes are also a barrier (ours, next section).
+
+## Collider barrier (ours)
+
+A vertex's contact plane against a collider component (closest point at the collider's end-of-step pose, outward
+normal, frozen for the step) is a hard one-sided constraint: no free vertex ends a step closer to it than
+`BARRIER_GAP` = 0.1 contact radii. The penalty layer in front of it is unchanged, so resting cloth (gap ~1.95 of
+2 mm) never meets it. Plain solver, eager and graph. Four parts (kernels in `nedo/collision/body.py`, called
+from `Solver.prepare` / `network_inputs` / `evaluate_update` and `IterationGraph.prepare` / `iteration`):
+
+- `Solver.hold_outside`: the start guess and every proposal of the network are moved out to the gap, before
+  DAT. The order matters: the half-space is convex and DAT only shortens the move from a position inside it, so
+  both guarantees hold. DAT can leave a vertex short of the barrier (cloth pinched between a collider and cloth).
+  The start guess is held outside whichever it is (adaptive, extrapolated: after `predict` has chosen), and the
+  walk to it detects ahead towards the held guess.
+- `swept_plane` in the body query (`swept=True`): the nearest surface of the moved collider is the wrong side
+  once a thin collider has moved more than half its thickness into a vertex, or right over it. Sign of that:
+  the plane, carried back by the collider's displacement, lies in front of where the vertex started. The plane
+  is then the first face on the vertex's way relative to the collider (a ray from x + motion to x), facing the
+  start, if that face's own motion took it over the vertex (another limb of a deforming body in between does
+  not count). A static collider never gets there.
+- `Solver.release_held`: at a held vertex the gradient's part into the plane is taken out before the network
+  sees it, and kept in `Energy.barrier_load` (N, components) [N]. Without this the loads the barrier carries
+  own the network's gradient normalisation and the rest goes unsolved (an 8 kg cube resting on 9 vertices kept a
+  residual of 12 % of its weight). `barrier_load`, one iteration late, counts in `body_wrench` (so MuJoCo gets
+  the whole reaction) and in friction (`_barrier_friction`; the penalty alone carries at most 0.81 k r per
+  vertex, 1.6 N at the defaults, and that cube slid off a 20° slope). `Energy.evaluate` leaves that friction
+  work out. `bench/eval_network.py` scores the gradient after it.
+- `Solver.mark_exempt`, once per step (`mark_let_go`): the barrier leaves alone pins and the ends of every
+  cloth edge that a collider has got through or that is stretched beyond `BARRIER_YIELD` = 2 rest lengths.
+  Needed because the barrier is per vertex: a collider feature thinner than the cloth's cells (fingers
+  through the ballet skirt; in `two-layers` a 4 mm thin part of the body mesh against 8 mm cells) gets between
+  vertices, the cloth is then held on both sides of it, stays caught and is stretched. The penalty alone lets
+  it back through, as it always did. "Got through": the ends' contact planes of one component face away from
+  each other (normals > 120° apart; at 90°, a box's edge, cloth just lies around a corner) and each end is
+  behind the other's plane. Both criteria are needed, per-step edge stretch over whole runs:
+  - `ballet`, where the right hand catches the skirt at step ~1650 on any code: before the barrier an edge
+    beyond 10 rest lengths in 16 of 32 runs, for 1–96 steps (median 27), 35–410 edges beyond 2 at once, gone
+    at the end (≤ 9 edges beyond 2). With the stretch limit alone 2 of 33 runs kept the skirt on the hand to
+    the end (680 edges beyond 2). With both: 15 of 24 beyond 10, for 4–191 steps (median 32), 35–400 edges
+    (one run 1600), none caught at the end (≤ 11 edges).
+  - `two-layers` (body catches the garment at step ~280): peak 3.5–7.5 before the barrier (12 runs), 3.3–5.9
+    with both (24 runs); without the stretch limit 4 of 24 beyond 10 and one never let go (73 at step 900;
+    without either, 125 at the end of one run of ~35). No edge of one layer through a triangle of the other
+    at the end of any run. Stretch limits 3 and 4 let 2 and 1 of 12 runs reach 17–24.
+  Solids are not exempt: nothing gets through them, and a box corner stretches a soft ball's surface beyond 2
+  (the ball then slipped 1 mm in).
+
+Off while training, and under `JointBody` / `DeformableBody`: their colliders are DAT primitives, so joint DAT
+is the barrier there (vertex–face and edge–edge).
+
+Guaranteed: a vertex of a solid, or of cloth none of whose edges is let go (above), against the plane it
+started the step in front of. That is the collider itself where it is convex or flat, at any speed, for
+static, animated and MuJoCo-driven colliders, at any K (a projection, not a solve). Not covered:
+- Cloth edges and faces against collider edges and corners: a 5 mm plate falling edge-on passes between the
+  vertices of 1 cm cells; an edge between two held vertices dips h²/8R into a sphere. On dancers thin body
+  parts still get through the cloth and catch it for 0.1–0.6 s, as before the barrier (above).
+- Concave parts of one connected collider mesh. There is one plane per component per step, so a vertex sliding
+  along a floor enters a wall of the same mesh by up to a step's travel (7 / 15 mm at 3 / 6 m/s, unchanged from
+  before) and is put back the next step if the wall is thicker than twice that. Floor and wall as two meshes
+  are exact.
+- Open collider meshes (inside is by ray parity, as before); a vertex that starts a run inside a collider
+  (pushed out through the nearest surface in one step, with the velocity that gives).
+
+Measured, before → after (`tests/test_collider_barrier.py`; both the released and the 1M network):
+- 0.9 kg ball of E = 1e6 Pa at 2 m/s on a collider plate: lowest vertex 10 mm deep at K = 15 (through a 10 mm
+  plate), 17–25 mm at K = 8 with 19–72 vertices left under a 10 / 5 mm plate → 0.2 mm above it (the barrier
+  gap) at K = 30, 15, 8.
+- Sheet thrown at a static 5 mm plate at 10 m/s, K = 8: all of it through → none (at K = 15 the penalty held).
+- 5 mm plate rising through a falling sheet at 2, 4, 8 m/s: the whole sheet under it → carried, never closer
+  than 0.2 mm, K = 15 and 8. A 5 mm MuJoCo plate dropped flat on the trampoline: through to the ground →
+  caught at 0.2 and 0.5 kg. At 1 kg it still goes through: cloth wrapped around a thin rim has the plate
+  between its vertices like cloth around a finger, and is let go (with the stretch limit alone that plate
+  was caught, at an edge stretch of 2.03).
+- 8 kg cube of E = 1e6 Pa on 9 or 25 vertices: 2.2 / 0.5 mm inside the ground → 0.2 mm above, reaction =
+  weight to 0.01 % (the penalty's share 19 / 51 %), holds on a 20° slope; rest speed 0.07 mm/s (was 0.002–0.013).
+  Gaps inside the layer (sheets, lighter cubes) are the same to the µm.
+- Scenes, compared before the got-through rule and the merge of 59a3695 (sphere, franka, cup, can, crumple,
+  rigid-trampoline, breakdancing × 3; jump, rumba, ballet, two-layers × 3; jelly, trampoline, squishy-ball,
+  teapot-flat, basketball × 1): all complete; resting gaps (1st percentile of the vertices in contact to
+  0.05 mm), rest positions and shape within the run-to-run spread. Largest depth below the nearest body
+  surface on the dancers (check steps): jump 2.0–26 → 0.7–2.8 mm, ballet 5.6–7.9 → 2.2–4.7, two-layers
+  6.7–7.3 → 1.3–5.1 (what is left: concave parts, cloth under cloth, let-go vertices). On the code as it is:
+  13 scenes once (all complete, stretch and depth as before), ballet × 24 and two-layers × 8 to the end
+  (above), the state bank ("Network evaluation"), and `rigid-trampoline` × 6, where 1–4 ball or cloth
+  vertices used to be 0.1–2.2 mm inside the box or the capsule in 1–4 of 241 saved frames (exact shape
+  test): none.
+- Seen on the way, not changed: the signed distance's single parity ray called a vertex centimetres outside a
+  box "inside" 3 times in the ~10⁸ queries of the per-frame checks of these runs (an exact box test says
+  outside). The solver asks for the sign far less often (it is cached while a vertex has moved less than its
+  distance), but the barrier takes such a sign at its word, as the penalty did.
+- A ball's bounce (`bench/model_solids_contact.py`): the soft one as before (energy kept 0.27, momentum error
+  of the reported wrench 3.8 % at K = 15, 0.2 % at 30). The stiff one hits a wall instead of a 2 mm cushion:
+  keeps 0.15 / 0.11 / 0.09 at K = 15 / 30 / 60 (was 0.20 / 0.16 / 0.15), wrench error 33 / 30 / 15 % (53 / 26
+  / 7): at high K the barrier's share, one iteration late, is the less accurate.
+Cost: two more kernels per iteration (2.5–3.3 µs each whatever the size) and one per step, ~80–100 µs per step
+at K = 15 (the kernels alone, best of 60 replays): 3 % of an uncontended `sphere` or `rigid-trampoline` step,
+7–8 % of crumple's 1.3–1.5 ms. Whole scenes with the barrier on and off in one process, alternating 10-step
+chunks on the shared GPU (medians of 4–7 runs of 100–150 pairs): sphere +3 %, rigid-trampoline +2 %,
+crumple +3 %, each ± 3 %. Separate processes A/B/A/B × 8 do not resolve it there (`breakdancing`, whose path
+is unchanged, 6.25 vs 6.93 ms; sphere 4.57 vs 4.01, rigid-trampoline 5.55 vs 5.72). Not measured alone on a GPU.
 
 ## Cloth + tets in one scene (ours)
 
@@ -145,12 +245,15 @@ The MJCF is run y-up with the solver's dt and gravity; a geom is one collider co
 
 - Reaction: `Solver.body_wrench(state)` → per collider component, contact + friction force and torque about the
   origin, from the body-contact planes of the last step (`solver.last_body_contact`) — the same terms the vertex
-  gradient uses. Checked: bodies at rest load the ground with their weight to 0.1 %.
+  gradient uses, plus what the collider barrier carries (`Energy.barrier_load`, one iteration late).
+  Checked: bodies at rest load the ground with their weight to 0.1 %, also where the barrier carries them.
 - Exchange per step (`Simulation.advance`): `rigid.predict()` (step under last step's wrench) → deformable step
   against the predicted poses → `rigid.correct(wrench)` (restore, redo the step under the wrench the deformables
   just produced). The plain one-step-late version gains energy at every contact (a sphere dropped from 0.45 m
   rebounded to 0.52, 0.61, 0.72 m); with the corrector rebounds decay for 10 g … 1 kg spheres and settled bodies
-  carry 0.99–1.01 × their weight.
+  carry 0.99–1.01 × their weight. A 5 mm plate dropped flat from 0.45 m onto the sheet (it used to fall through)
+  comes back to 0.444–0.450 m at 0.2 kg (6 runs) and 0.337–0.339 at 0.5 kg, lower each time; the cloth around
+  its rim is let go by the barrier (72 vertices), and at 1 kg the plate goes through.
 - A diverged MuJoCo state raises (MuJoCo itself would only log to `MUJOCO_LOG.TXT` and reset to the initial
   state — seen once, with the one-step-late coupling).
 - Consequences: one host round trip and GPU sync per step (no multi-step graph batches), so a rigid scene runs
@@ -376,8 +479,8 @@ Wrong or missing in the model:
   Fixed for our scenes by `bend_stiffness` and criss-cross sheets (see "Elastoplastic bending"); upstream's
   scenes and the dancer garments still use the legacy weights.
 - `lame_shift: false` (the two beam scenes and the teapots) is a different material: ν 0.3 acts as 0.167.
-- Colliders: the 2 mm penalty layer is no barrier and DAT does not cover colliders. A stiff ball passes a 10 mm
-  plate. The penalty is per vertex, so the resting gap depends on the mesh.
+- Colliders: the penalty is per vertex, so the resting gap depends on the mesh. (The layer used to be all there
+  was: a stiff ball passed a 10 mm plate. Now a barrier per vertex, see "Collider barrier" for what it leaves.)
 - Positions are absolute float32: a few metres from the origin forces lose resolution (gravity off by 0.7 % at
   8 m; stiff beams never rest).
 
@@ -461,6 +564,19 @@ Baseline on the current bank (code f71d00b, `out/eval/v2/`), geomean residual [v
 K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. Noise between identical runs:
 headline up to 4 % (15 % at K = 30, one drape landing state), step medians up to 4 %. On the old bank the older
 release 2026-12-05 was 20–90 % worse than 12-08 and diverged on franka at K ≥ 15.
+**Scores from before the collider barrier (all in this section) are 3–7 % higher than the same network scores
+now; re-score a baseline before comparing.** Released network, quick, 3 runs each, geomean without franka at
+K = 5 / 8 / 15 / 30: 1.97–2.01 / 0.741–0.745 / 0.224–0.244 / 0.075–0.092 on the code before it (59a3695),
+1.88–1.91 / 0.689–0.700 / 0.214–0.233 / 0.074–0.087 with it (−5 / −7 / −6 / −2 %). It is the solve, not the
+definition: the residual is now taken after `release_held` (what the barrier carries is no residual), and
+that changed no bank state's score (new / old 1.000 on all 30; 0.999 on drape5 after impact at K = 5, with
+0.3 held vertices per scored step). The states that moved are impacts and a body running into cloth, whose
+start guess no longer lies inside the collider: drape1 landing −30 / −45 / −67 % at K = 5 / 8 / 15, drape5
+after impact −29 / −24 / −13 / −12 %, jump −9 … −31 %; the rest within ±10 % or their run-to-run spread.
+Franka (geomean of its 5 states): 1.95–2.04 / 0.85–1.01 / 0.51–0.53 / 0.28–0.40 before, 1.80–2.29 /
+0.87–0.96 / 0.51–0.53 / 0.33–0.39 with it; its "carried fast" state 20 → 45 at K = 30 with 4.4× between runs.
+Checks the same: 40° slide 0.54–0.56 / 0.72 / 0.91–0.92 / 0.98, 20° hold < 0.05 µm in 2 s, drape rest
+0.013–0.015 mm/s at K = 15 (at K = 5 two of three runs did not rest before, none of five with it).
 On the current bank 12-05 scores 0.89–0.91 / 0.38–0.41 at K = 8 / 15 (quick, two runs): the level of our 500k
 re-runs below. Upstream's README describes 12-05 (500k steps, 48 min 47 s on a 4090 = 171 steps/s, "98 minutes"
 struck out); nothing says how 12-08, which shipped with the training code, was trained. So the shipped recipe

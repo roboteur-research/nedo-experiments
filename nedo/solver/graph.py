@@ -294,9 +294,11 @@ class IterationGraph:
         if solver.dat is not None:
             # The start-of-step guess is walked to through DAT with re-detection (`_predictor_step`): one projection
             # stops at the DAT ball around the contact snapshot's reference, short of the guess.
-            # Without gravity in the guess it is the inertial position itself (`Solver.predict` writes both).
+            # Without gravity in the guess it is the inertial position itself (`Solver.predict` writes both), unless
+            # the collider barrier moves the guess.
             mode = solver.config.initialization
-            aliased = mode == "inertial" or (mode != "extrapolated" and solver.model.config.gravity == 0.0)
+            aliased = ((mode == "inertial" or (mode != "extrapolated" and solver.model.config.gravity == 0.0))
+                       and not solver.barrier)
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
             self.pred_target = self.state.inertial if aliased else torch.empty_like(state.positions)
@@ -528,13 +530,16 @@ class IterationGraph:
                 cull_radius=cull_radius,
                 prev_faces=self.body_prev_faces,
                 refit=False,
+                swept=solver.barrier,
             )
+            solver.mark_exempt(state.positions, self.body)
         if solver.dat is None:
             # (as `Solver.prepare`: the cloth contacts are detected at the start guess, its choice does not see them)
             solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate,
                            gradient=lambda x, inertial: self.energy.gradient(
                                x, inertial, state.positions, self.body, cloth_pairs=None,
                                body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness))
+            solver.hold_outside(state.candidate, self.body)
             self.status[_REFRESH:_REFRESH + 1].zero_()
             self.condition.fill_(1)
             self.prepare_pending.zero_()
@@ -546,6 +551,7 @@ class IterationGraph:
                            x, inertial, state.positions, self.body, cloth_pairs=self.pairs,
                            pair_counts=self.pair_counts, body_stiffness=self.body_stiffness,
                            cloth_stiffness=self.cloth_stiffness, reference=self.snapshot.reference))
+        solver.hold_outside(target, self.body)
         projection = solver.dat.project(
             self.snapshot, target, state.positions, pair_counts=self.pair_counts,
         )
@@ -598,6 +604,7 @@ class IterationGraph:
             cloth_stiffness=self.cloth_stiffness,
             reference=self.snapshot.reference,
         )
+        solver.release_held(gradient, current, self.body)
         update, history = self.network(
             gradient=gradient[None],
             history=state.history,
@@ -605,6 +612,7 @@ class IterationGraph:
             graph=solver.graph,
         )
         proposal = solver.constrain(current + update[0], control)
+        solver.hold_outside(proposal, self.body)
         refresh = self.no_refresh
         if solver.dat is not None:
             projection = solver.dat.project(

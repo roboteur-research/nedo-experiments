@@ -5,6 +5,7 @@ import torch
 import warp as wp
 
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
+from ..collision.body import BARRIER_GAP, BARRIER_YIELD, hold_outside_planes, mark_let_go, release_held
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
@@ -140,6 +141,15 @@ class Solver:
             self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
         if model.config.friction_stick and not network.training:
             base_energy.enable_stick(len(self.body_query.components) if self.body_query is not None else 0)
+        # Colliders are a barrier (`hold_outside`, `release_held`): not while training, and not under JointBody /
+        # DeformableBody, whose colliders take part in DAT.
+        self.barrier = self.body_query is not None and not network.training
+        self._pinned_u8 = model.pinned.view(torch.uint8)
+        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
+        self._cloth_u8 = torch.zeros_like(self._pinned_u8)
+        self._cloth_u8[model.faces[:base_energy.cloth_faces].flatten()] = 1
+        if self.barrier:
+            base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
@@ -203,6 +213,42 @@ class Solver:
         result = positions.clone()
         result[self.pin_indices] = control.pin_targets
         return result
+
+    def mark_exempt(self, positions, planes):
+        """Collider barrier: the vertices it leaves alone during the step that starts at `positions` with the
+        body-contact `planes`: pins, and the ends of cloth edges that a collider has got through or that are
+        stretched beyond `BARRIER_YIELD` (`mark_let_go`)."""
+        if not self.barrier:
+            return
+        self._exempt.copy_(self._pinned_u8)
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(mark_let_go, len(self.model.edges), [
+                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, self._cloth_u8,
+                BARRIER_YIELD, (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                self._exempt])
+
+    def hold_outside(self, positions, planes):
+        """Collider barrier, in place: `positions` (a start guess or a proposal of the network) are kept in front
+        of the step's body-contact `planes`. Before DAT, which then only shortens the move."""
+        if not self.barrier:
+            return
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(hold_outside_planes, len(positions), [
+                (positions, wp.vec3), self._exempt,
+                (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                float(BARRIER_GAP * self.model.config.body_contact_radius)])
+
+    def release_held(self, gradient, positions, planes):
+        """Collider barrier, in place: `gradient` (at `positions`) without the load the barrier carries, which goes
+        to `Energy.barrier_load`. "Held" = within 1 % of the barrier's gap, for rounding."""
+        if not self.barrier:
+            return
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(release_held, len(positions), [
+                (positions, wp.vec3), self._exempt,
+                (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                float(1.01 * BARRIER_GAP * self.model.config.body_contact_radius),
+                (gradient, wp.vec3), self.base_energy.barrier_load])
 
     def _truncate(self, state, proposed):
         if self.dat is None:
@@ -320,7 +366,8 @@ class Solver:
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
         if self.body_query is not None:
-            state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
+            state.body_contact = self.body_query.query(
+                state.positions, control.body_next, control.body_current, swept=self.barrier)
         else:
             state.body_contact = None
         if state.previous_velocity is None:
@@ -338,6 +385,10 @@ class Solver:
                                         reference=None if snapshot is None else snapshot.reference)
 
         state.inertial, target = self.predict(state, control, gradient=gradient)
+        if self.barrier and target is state.inertial:
+            target = target.clone()  # the start guess is held outside, the inertial position is not
+        self.mark_exempt(state.positions, state.body_contact)
+        self.hold_outside(target, state.body_contact)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
                 state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
@@ -371,6 +422,7 @@ class Solver:
             body_stiffness=body_stiffness,
             reference=state.collision_snapshot.reference,
         )
+        self.release_held(gradient, candidate, state.body_contact)
         return {
             "gradient": gradient[None],
             "history": state.history,
@@ -381,7 +433,9 @@ class Solver:
     def evaluate_update(self, state, control, update, history, *, body_stiffness=None,
                         cloth_stiffness=None, compute_energy=True) -> StepResult:
         current = state.candidate.detach()
-        proposal = self._truncate(state, self.constrain(current + update[0], control))
+        proposal = self.constrain(current + update[0], control)
+        self.hold_outside(proposal, state.body_contact)
+        proposal = self._truncate(state, proposal)
         energy = None
         terms = {}
         if compute_energy:

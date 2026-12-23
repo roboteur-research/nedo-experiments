@@ -35,9 +35,16 @@ through contact. Newton PR not used.
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; in-plane plasticity if springback of formed
   shapes is too strong (crumple opens more on the criss-cross mesh).
 - [ ] Model validity (CODE.md "Is the model physical"). Done: bending independent of resolution
-  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect. In progress: the pinned-sheet
-  solver defect, how stiff a cloth the network handles. Open: colliders are no barrier (thin ones are
-  tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
+  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect, colliders are a barrier for vertices
+  (CODE.md "Collider barrier"). In progress: the pinned-sheet
+  solver defect, how stiff a cloth the network handles. Open: the barrier's gaps (cloth edges against
+  collider edges and corners, so thin features still get between vertices and the barrier has to let go of
+  cloth they got through or overstretched: a dancer's hand still catches a skirt for 0.1–0.6 s in half the
+  `ballet` runs, as before the barrier, and cloth around a thin plate's rim is let go too, so a 1 kg plate
+  goes through the trampoline; concave single-mesh colliders at speed; open meshes. Collider primitives in
+  DAT, as `JointBody` has, or a second plane per component would close them); the barrier's cost alone on a
+  GPU and its two per-iteration kernels (one could move into DAT's first kernel); per-vertex contact penalty;
+  `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
   Unexplained: in `sphere` each sheet crosses itself (edge through triangle of the same sheet) in ~85 of 91
   frames, 60–80 crossings at worst; no crossings between layers, none in trampoline. Guess, unchecked:
