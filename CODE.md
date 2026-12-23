@@ -16,6 +16,10 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   the training batch sets `EnergyTrajectory.anchor` = `current` (our static-friction field; unset it was an
   illegal memory access); fewer host syncs — SMPL `parents` stays on the CPU (smplx indexed a list with it),
   small host→GPU copies are pinned + async (`batch.device_tensor`). See "Training step" below.
+  CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
+  graphs captured on that stream replay with (`CUDAGraph::reset`). A pool stream per optimizer capture wrapped
+  onto the buckets' capture stream after 32 captures and crashed 1M-step runs (Xid 31 write fault at the
+  workspace); the optimizer graph keeps one stream of its own. `tests/test_train_bounds.py`.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).

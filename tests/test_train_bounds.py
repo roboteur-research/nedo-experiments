@@ -1,0 +1,67 @@
+"""Training CUDA graphs: recapturing the optimizer graph must not free memory the batch graphs replay with.
+
+Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_train_bounds.py  (also pytest-compatible)
+"""
+from dataclasses import asdict
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")  # as train.py: freed pages get unmapped
+
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from nedo.nn.network import LearnedOptimizer
+from nedo.train import load_train_config
+from nedo.train.batch import TrainingBatch
+from nedo.train.runner import GraphedOptimizers, build_optimizers
+
+DEV = torch.device("cuda")
+
+
+def _workspaces(stream):
+    """Addresses of the allocated cuBLAS-workspace-sized blocks on `stream`."""
+    size = torch.backends.cuda.cublas_workspace_size()
+    return {block["address"] for segment in torch.cuda.memory_snapshot() if segment["stream"] == stream.cuda_stream
+            for block in segment["blocks"] if block["state"] == "active_allocated" and block["size"] == size}
+
+
+def test_optimizer_recaptures_keep_bucket_workspace():
+    """A batch without a static bucket (more than 16 shapes seen) takes the dynamic path, which swaps the gradient
+    tensors, so the optimizer graph is recaptured twice. The buckets' graphs replay with the cuBLAS workspace of
+    their capture stream, and destroying any graph captured on that stream frees it. With a new pool stream per
+    optimizer capture, capture 32 landed on the buckets' stream (32 streams per pool); its destruction freed the
+    workspace and the next capture's empty_cache unmapped it: the training crashes (Xid 31, write fault at the
+    workspace) on the next backward replay that uses it."""
+    config = load_train_config(ROOT / "train.yaml")
+    network = LearnedOptimizer(**asdict(config.network)).to(DEV).train()
+    optim = GraphedOptimizers(build_optimizers(network, config.train), network, DEV, batch_size=2)
+    batch = TrainingBatch(network)
+    bucket = batch._get_bucket(2, 30000, 200000, DEV)
+    stream = batch._capture_stream
+    held = _workspaces(stream)
+    assert held, "bucket graphs captured without a cuBLAS workspace: the check below would test nothing"
+    for step in range(40):  # 2 eager warm-up steps, then 38 captures, as many dynamic-path steps would cause
+        if step % 2:
+            network.zero_grad(set_to_none=True)
+            for p in network.parameters():
+                p.grad = torch.zeros_like(p)
+        else:
+            batch._ensure_static_grads()
+        optim.step([p.grad for p in network.parameters()], 2)
+    torch.cuda.synchronize()
+    assert held <= _workspaces(stream), "optimizer recaptures freed the cuBLAS workspace of the bucket graphs"
+    torch.cuda.empty_cache()
+    bucket.fwd_graph.replay()
+    bucket.bwd_graph.replay()
+    torch.cuda.synchronize()
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)
