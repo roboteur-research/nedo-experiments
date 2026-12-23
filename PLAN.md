@@ -89,10 +89,12 @@ through contact. Newton PR not used.
     K = 8 ≈ plain K 14–15), 1.2–1.8× on the soft bank without franka; worse on the first step after rest and
     on the 5-layer drape; franka's two hard states fail in all two-level networks (and in 2 of 5 plain
     fine-tunes). A second fine block (depth 2) instead: level on soft cloth, better at contact and franka,
-    half the gain or less on stiff cloth. Next: from-scratch runs `train_coarse_1m.yaml` against the 1M seeds
-    and `train_1m_depth2.yaml` (stiff range: `train_coarse_stiff_1m.yaml`); score with
-    `bench/eval_network.py --without trampoline` and `--compare` against `out/eval/v3/train-1m` (the one-step
-    error by stiffness and phase is the `anatomy` measurement on fixed states, with the noise known).
+    half the gain or less on stiff cloth. From scratch at 1M steps (CODE.md, `out/eval/arch-report.md`) the
+    fine-tune's verdict holds: either change is worth 1–3 iterations at K = 15 on the geomeans (error ×0.6–0.9),
+    two-level ~5 on smooth stiff motion; neither makes K = 8 as good as K = 15. Two-level on the stiff recipe
+    is the best-behaved network so far. Depth 2 (soft) stalls with its step scale at the floor: being
+    investigated as an engine defect. Running: two-level + depth 2, a second two-level seed, two-level on
+    tri_ke 5–100, a second depth-2 seed.
     Then, only for a winner: fused kernels (the coarse nodes can ride in the four launches as a group with its
     own weights), cloth + tets, the first-step loss, retest the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level

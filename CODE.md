@@ -1097,8 +1097,29 @@ the walk-ahead detection):
   half the gain or less on stiff cloth in smooth motion (tri_ke 100–300: 1.3–1.8 ; 1.2–1.6) and at rest, bank
   without franka 1.26 / 0.40 / 0.103 / 0.030 (crumple not helped), swing energy rises 248 / 181 at K = 5 / 8. So
   the coarse graph is what reaches stiff cloth, and depth is the safer gain on soft scenes.
-- Not known: what training the levels and the controller together from scratch does (to the gain, to the
-  losses, to franka); coarse level and depth 2 together; cloth + tets; the fused cost of either.
+- Not known: coarse level and depth 2 together; cloth + tets; the fused cost of either.
+
+From scratch, 1M steps, scored with the step score and checks (`out/eval/arch-report.md`; without trampoline,
+PyTorch path for all; the path itself moves "all" by 0.97–1.03). Error left as a ratio, all / ke10 / ke100 / ke300
+at K = 5 | 8 | 15:
+- Soft recipe, against three plain seeds: two-level .87/.78/.94/.92 | .88/.80/.89/.96 | .75/.68/.68/.88;
+  depth 2 .89/.79/.93/.97 | .83/.76/.82/.94 | .81/1.01/.60/.90.
+- Stiff recipe (tri_ke 5–300), against its plain control: two-level .86/.78/.98/.94 | .80/.70/.80/.94 |
+  .65/.74/.52/.68; depth 2 .87/.79/.97/1.00 | .73/.52/.84/.91 | .61/.50/.61/.74.
+- In iterations: either reaches the plain network's K = 15 error at K ≈ 12–14 on the geomeans; two-level at
+  K ≈ 9–10 on smooth stiff motion. The large gains are there and at K = 30 (×0.3–0.55).
+- The fine-tune had predicted this: two-level against its control 0.93 / 0.94 / 0.82 / 0.59 (60k-step fine-tune)
+  vs 0.89 / 0.93 / 0.81 / 0.55 (from scratch) on "all" at K = 5 / 8 / 15 / 30.
+- Two-level loses on the first step after rest on stiff cloth (×1.2–1.3) and the soft stack (×1.3–1.45).
+- The stiff recipe on a plain network: stiff smooth motion ×0.6–0.85, soft cloth ×1.1–1.9, garment ×1.2–1.7,
+  franka 2–2.5×, cup and can checks fail by orders of magnitude. With the two-level network on top it is the
+  best-behaved network so far (checks: only the stiff swing fails from K = 15; cup and crumple pass at every K)
+  and no worse than the soft seeds on soft cloth (≈ ×0.9–1.0).
+- Depth 2 on the soft recipe stalls: on smooth soft motion its step scale falls to the floor (log −20) and the
+  step returns the start guess (slide check: zero acceleration at K ≥ 8). Two-level (soft) reaches the floor at
+  K = 30 on the slide. One run each; under investigation as an engine defect (a state the solver cannot leave).
+- Running: two-level + depth 2 and a second two-level seed (stiff recipe), two-level on tri_ke 5–100
+  (`train_coarse_mid_1m.yaml`), a second depth-2 seed (soft).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
