@@ -202,9 +202,9 @@ def detect_batch(detectors, positions, radius):
     # are bitwise those of the eager query). One graph per detector; detectors are pooled per garment.
     queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=True)
                for detector, x in zip(detectors, positions)]
-    summaries = torch.stack([query.run(x) for query, x in zip(queries, positions)])
+    summaries = read_later(torch.stack([query.run(x) for query, x in zip(queries, positions)]))
     return lambda: [detector.collect_pairs(query, counts)
-                    for detector, query, counts in zip(detectors, queries, summaries.tolist())]
+                    for detector, query, counts in zip(detectors, queries, summaries())]
 
 
 class BatchedEnergy:
@@ -314,6 +314,22 @@ class BatchedEnergy:
     def terms(self, candidate, inertial, current, node_ids):
         values, gradients = self.raw(candidate, inertial, current)
         return EnergyTerms.apply(candidate, values, gradients, node_ids)
+
+
+def read_later(tensor):
+    """Queue a copy of `tensor` to the host; returns a function that waits for that copy only (not for GPU work
+    queued after it, as `.tolist()` would) and returns the values as a list."""
+    if not tensor.is_cuda:
+        return tensor.tolist
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    host.copy_(tensor, non_blocking=True)
+    copied = torch.cuda.Event()
+    copied.record()
+
+    def read():
+        copied.synchronize()
+        return host.tolist()
+    return read
 
 
 def device_tensor(values, like):
@@ -429,28 +445,26 @@ class _StaticGraphBucket:
         self.last_update = torch.zeros(n_cap, 3, device=device)
         self.log_scale = torch.zeros(batch_size + 1, 1, 3, device=device)
         self.pinned = torch.ones(n_cap, dtype=torch.bool, device=device)
-        # Per-step integers, one host->device copy: lengths (+ padding length), then per-episode edge counts, vertex
-        # offsets and edge offsets for packing the graphs.
-        self._lens_host = torch.empty(4 * batch_size + 1, dtype=torch.int64, pin_memory=True)
+        # Per-step integers, one host->device copy; rows: vertex counts, edge counts, vertex offsets, edge offsets of
+        # the episodes, each followed by the padding's (vertices and edges past the batch form one more segment).
+        self._lens_host = torch.zeros((4, batch_size + 1), dtype=torch.int64, pin_memory=True)
         self._lens_np = self._lens_host.numpy()
-        self._lens = torch.ones(4 * batch_size + 1, dtype=torch.int64, device=device)
-        self.lengths = self._lens[:batch_size + 1]
-        self.node_ids = torch.full((n_cap,), batch_size, dtype=torch.int64, device=device)
-        self.neighbors = torch.zeros(e_cap, dtype=torch.int64, device=device)
-        self.row_ptr = torch.zeros(n_cap + 1, dtype=torch.int64, device=device)
+        self._lens = torch.zeros((4, batch_size + 1), dtype=torch.int64, device=device)
+        self.lengths = self._lens[0]
+        # The episodes' graphs (neighbors, row starts) back to back; `_pack_graph` offsets them in the graph.
+        self.raw_neighbors = torch.zeros(e_cap, dtype=torch.int64, device=device)
+        self.raw_rows = torch.zeros(n_cap, dtype=torch.int64, device=device)
         self.upstream_grad = torch.zeros(n_cap, 3, device=device)
-        self._seg_range = torch.arange(batch_size, device=device, dtype=torch.int64)
+        self._segments = torch.arange(batch_size + 1, device=device, dtype=torch.int64)
         self._pad_v = torch.arange(n_cap + 1, device=device, dtype=torch.int64)
         self._pad_e = torch.arange(e_cap, device=device, dtype=torch.int64)
 
-        # Valid non-empty dummy inputs for warmup/capture (sum(lengths) == n_cap, edges evenly distributed).
-        self.lengths.fill_(1)
-        self.lengths[batch_size] = n_cap - batch_size
-        self.node_ids[:batch_size].copy_(self._seg_range)
-        self.node_ids[batch_size:].fill_(batch_size)
+        # Valid non-empty dummy inputs for warmup/capture: one vertex per episode, all edges in the padding.
+        self._lens[0, :batch_size] = 1
+        self._lens[0, batch_size] = n_cap - batch_size
+        self._lens[1, batch_size] = e_cap
+        self._lens[2] = self._segments
         self.pinned[:batch_size].fill_(False)
-        self.row_ptr.copy_((self._pad_v * e_cap) // n_cap)
-        self.neighbors.copy_((self._pad_e * n_cap) // e_cap)
 
         capture_stream.wait_stream(torch.cuda.current_stream(device))
         override_fn = getattr(torch.autograd.graph, "set_override_stale_capture_stream", None)
@@ -464,6 +478,7 @@ class _StaticGraphBucket:
         with torch.cuda.stream(capture_stream):
             for _ in range(3):
                 torch._foreach_zero_(static_grads)
+                self._pack_graph()
                 u, ls, rg = compiled(self.gradient, self.last_gradient, self.last_update, self.log_scale,
                                      self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr)
                 u.backward(self.upstream_grad)
@@ -473,6 +488,7 @@ class _StaticGraphBucket:
             self.bwd_graph = torch.cuda.CUDAGraph()
             # The finiteness checks of the network outputs and the parameter gradients ride along in the graphs.
             with torch.cuda.graph(self.fwd_graph, pool=graph_pool, stream=capture_stream):
+                self._pack_graph()
                 self.updates, self.next_log_scale, self.raw_gradient = compiled(
                     self.gradient, self.last_gradient, self.last_update, self.log_scale,
                     self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr)
@@ -494,32 +510,31 @@ class _StaticGraphBucket:
             self.pinned[n_verts:].fill_(True)
 
         edges = [len(graph.neighbors) for graph in graphs]
-        v_off, e_off = n_verts, sum(edges)
+        e_off = sum(edges)
         info = self._lens_np
-        info[:batch_size] = sizes
-        info[batch_size] = self.n_cap - n_verts
-        info[batch_size + 1:] = (*edges, 0, *itertools.accumulate(sizes[:-1]), 0, *itertools.accumulate(edges[:-1]))
+        info[0] = (*sizes, self.n_cap - n_verts)
+        info[1] = (*edges, self.e_cap - e_off)
+        info[2] = (0, *itertools.accumulate(sizes))
+        info[3] = (0, *itertools.accumulate(edges))
         self._lens.copy_(self._lens_host, non_blocking=True)
-        lengths = self.lengths[:batch_size]
-        edge_counts, vertex_offsets, edge_offsets = self._lens[batch_size + 1:].view(3, batch_size)
-        self.node_ids[:n_verts].copy_(torch.repeat_interleave(self._seg_range, lengths, output_size=n_verts))
-        if n_verts < self.n_cap:
-            self.node_ids[n_verts:].fill_(batch_size)
+        torch.cat([graph.neighbors for graph in graphs], out=self.raw_neighbors[:e_off])
+        torch.cat([graph.row_ptr[:-1] for graph in graphs], out=self.raw_rows[:n_verts])
+        return self.lengths[:batch_size]
 
-        # Graphs side by side: neighbors shifted by the vertex offset, row starts by the edge offset of their episode.
-        torch.cat([graph.neighbors for graph in graphs], out=self.neighbors[:e_off])
-        self.neighbors[:e_off] += torch.repeat_interleave(vertex_offsets, edge_counts, output_size=e_off)
-        torch.cat([graph.row_ptr[:-1] for graph in graphs], out=self.row_ptr[:v_off])
-        self.row_ptr[:v_off] += torch.repeat_interleave(edge_offsets, lengths, output_size=v_off)
-        n_pad = self.n_cap - v_off
-        e_pad = self.e_cap - e_off
-        if e_pad > 0:
-            # Spread padded edges evenly across dummy vertices to avoid single-vertex hotspot/contention.
-            self.neighbors[e_off:].copy_(v_off + (self._pad_e[:e_pad] * n_pad) // e_pad)
-            self.row_ptr[v_off:].copy_(e_off + (self._pad_v[:n_pad + 1] * e_pad) // n_pad)
-        else:
-            self.row_ptr[v_off:].fill_(e_off)
-        return lengths
+    def _pack_graph(self):
+        """Captured in the forward graph: node ids and the batch's graph, from `_lens` and the raw graphs.
+        Neighbors are shifted by their episode's vertex offset, row starts by its edge offset; padded edges are
+        spread evenly across the padding vertices (avoids a single-vertex hotspot)."""
+        b = self.batch_size
+        lengths, edges, vertex_offsets, edge_offsets = self._lens
+        v_off, e_off, n_pad, e_pad = vertex_offsets[b], edge_offsets[b], lengths[b], edges[b]
+        self.node_ids = torch.repeat_interleave(self._segments, lengths, output_size=self.n_cap)
+        edge_ids = torch.repeat_interleave(self._segments, edges, output_size=self.e_cap)
+        padded = v_off + ((self._pad_e - e_off) * n_pad) // e_pad.clamp_min(1)
+        self.neighbors = torch.where(edge_ids < b, self.raw_neighbors + vertex_offsets[edge_ids], padded)
+        padded = e_off + ((self._pad_v - v_off) * e_pad) // n_pad
+        rows = torch.where(self.node_ids < b, self.raw_rows + edge_offsets[self.node_ids], padded[:-1])
+        self.row_ptr = torch.cat((rows, padded[-1:]))
 
     def backward(self, proposal_grad: torch.Tensor, n_verts: int, *, has_pins: bool):
         self.upstream_grad[:n_verts].copy_(proposal_grad)
@@ -639,14 +654,15 @@ class TrainingBatch:
         bucket.backward(proposal_grad, n_verts, has_pins=pins is not None)
 
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & bucket.scales_valid
-        checks = torch.cat((episode_ok, bucket.grads_finite))
+        checks = read_later(torch.cat((episode_ok, bucket.grads_finite)))
         updates_out = (proposal - candidate) if pins is not None else updates_slice.clone()
         completed = _finalize_results(
             selected, group, sizes, keys, proposal, bucket.raw_gradient[:n_verts].clone(),
             updates_out, log_scales_slice.clone(), after, proposal_grad)
         # Host work on these results that does not depend on the checks, done while the GPU still runs the step.
+        # Its GPU work runs behind the checks, which are read without waiting for it.
         finish_ahead = ahead(completed) if ahead is not None else None
-        checks = checks.cpu().tolist()
+        checks = checks()
         if not all(checks[:-1]):
             # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads. The results change,
             # so the work done ahead is dropped.

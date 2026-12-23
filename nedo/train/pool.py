@@ -6,7 +6,7 @@ import torch
 from ..model import Material, ModelBuilder
 from ..solver.solver import Solver
 from ..state import Control, History, State
-from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch
+from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch, read_later
 from .dataset import GarmentDataset, Sequence
 
 
@@ -100,7 +100,9 @@ class EpisodePool:
             self.ends = saved["ends"]
             self.dataset.queue = list(saved["motion_queue"])
             for record in saved["episodes"]:
-                sequence = Sequence(**record["sequence"])
+                # On the device, like a sampled sequence: else every frame's `control_at` is a blocking copy.
+                sequence = Sequence(**{name: value.to(device) if isinstance(value, torch.Tensor) else value
+                                       for name, value in record["sequence"].items()})
                 state = {name: value.to(device) if isinstance(value, torch.Tensor) else value
                          for name, value in record["state"].items()}
                 if state["history"] is not None:
@@ -228,8 +230,9 @@ class EpisodePool:
         results = {index: result for index, result in completed
                    if self.episodes[index].state.iteration + 1 == self.episodes[index].solver.config.iterations}
         if not results:
-            return lambda: ({}, {}, {})
+            return lambda: ({}, {}, {}, lambda: None)
         indices, failed, velocities = self._frame_end([(i, r.positions.detach()) for i, r in results.items()])
+        failed = read_later(failed)
         standins = {}
         for index, result in results.items():
             episode = self.episodes[index]
@@ -243,11 +246,7 @@ class EpisodePool:
             standins[index] = Episode(episode.sequence, episode.solver, following,
                                       control_at(episode.sequence, frame, self.device), episode.cloth_contact)
         finish = prepare_batch(list(standins.values()))
-
-        def after_sync():
-            finish()
-            return dict(zip(indices, failed.cpu().tolist())), velocities, standins
-        return after_sync
+        return lambda: (dict(zip(indices, failed())), velocities, standins, finish)
 
     @torch.no_grad()
     def accept_many(self, completed, step, ahead=None):
@@ -267,7 +266,8 @@ class EpisodePool:
             bad = dict(zip(indices, failed.cpu().tolist())) if ready else {}
             standins = {}
         else:
-            bad, velocities, standins = ahead
+            bad, velocities, standins, finish = ahead
+            finish()  # the stand-ins' contact pairs (waits for their GPU work, which ran behind the step's)
 
         for index in ready:
             episode = self.episodes[index]
