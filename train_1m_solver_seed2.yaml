@@ -1,0 +1,3 @@
+# train_1m_solver.yaml with another seed.
+base_config: train_1m_solver.yaml
+seed: 318

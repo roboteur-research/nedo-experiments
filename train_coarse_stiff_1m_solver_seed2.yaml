@@ -1,0 +1,4 @@
+# train_coarse_stiff_1m_solver.yaml with another seed: whether a two-level network stalls depended on the draw
+# when trained without the barrier (CODE.md "Two-level network", second batch).
+base_config: train_coarse_stiff_1m_solver.yaml
+seed: 318
