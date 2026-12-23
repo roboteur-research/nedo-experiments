@@ -34,6 +34,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
   - `eval_network.py` — checkpoint scorecard (see "Network evaluation").
+  - `residual_anatomy.py` — one step taken apart against its converged solution (see "What limits convergence").
   - `model_dynamics.py` — dynamics checks (free flight, pendulum, elastic modes, spin, energy, mass) as a
     measured-vs-theory table: engine at K = 15…120 against its own float64 reference (same model, converged
     implicit Euler / implicit midpoint), which splits integrator damping from solver error. ~5–10 min.
@@ -497,6 +498,47 @@ stiff-membrane energy gain was under-training, not the material range. What the 
 crumple at K = 5–8, the 100/200 swing at K = 15 (0.91, 114 rising steps), and one stiff-sweep drape at
 tri_ke 10 that did not rest (7.5 mm/s, one run). One seed each; `train_1m_seed2.yaml` and `train_2m.yaml` are
 running (`.cache/run_training.sh` starts runs detached, with resume).
+
+## What limits convergence (`bench/residual_anatomy.py`, ours; report `out/model/residual-anatomy.md`)
+
+No training: single steps (sheets on the sphere and a pinned swing, tri_ke 10 / 100 / 1000, in motion, at rest,
+first step after rest) compared with the same step converged in float64, and re-run with one ingredient made
+ideal. `Mirror` in that script is a float64 copy of the step's incremental potential built from the engine's
+tensors (inertia, gravity, membrane, bending + damping, body contact, friction with stored slip, dense Hessian);
+it agrees with the engine's gradient to the float32 floor (3e-5 … 0.013 vertex weights) and has no cloth
+self-contact, so steps with folds touching are skipped. Experiments: `states` (once), `anatomy`, `curves`,
+`reach`, `folds`, `oracles`, `loop`; `--cases` takes beginnings of names (`swing`, `cap-100-`); < 10 min each
+(`oracles` and `loop` per scene).
+
+- κ = largest Hessian eigenvalue over M/dt²: 30–300 at tri_ke 10, 230–870 at 100, 1900–7300 at 1000. It sets the
+  rate: the error shrinks by 0.60–0.75 per iteration at tri_ke 10, 0.77–0.95 at 100, 0.89–0.993 at 1000,
+  geometrically, the same factor in every wavelength band (the network is no smoother), down to the float32 floor
+  (residual 0.0007–0.006 at tri_ke ≤ 100, reached at 20–30 iterations on soft cloth). Error left after K = 5 / 15
+  / 30 as a share of the start guess's: 12–23 / 0–2 / 0 % (soft), 47–72 / 11–38 / 2–17 % (100), 84–98 / 66–90 /
+  41–73 % (1000). At 1000 the backlog grows: the swing is 1 mm off its step solution at K = 5.
+- The leftover error is long-wavelength where the sheet allows it (free 50 h sheet at tri_ke ≥ 100: 56–89 % of the
+  power above 32 h; pinned sheet: 67–98 % in its mean displacement), in the step's softest modes (error energy
+  50–85 % inertia), in-plane, and not at contacts or pins. The residual (vertex weights) is 54–90 % below 4 h:
+  it does not see that error. In draped folds the error is at 4–16 h and shorter.
+- One network evaluation reaches exactly one hop, plus global channels (gradient normalisation, step scale: one
+  vertex's gradient can move every vertex's step). A change travels ~1 hop per iteration at the percent level
+  (light cone 3). DAT clips nothing in the folded drape (94–102 % of the update passes).
+- At equal K, one step (plain / oracle residual; K = 8): exact line search on the network's direction 0.9–1.1× in
+  motion at tri_ke ≥ 100, 1.0–1.4× soft; 1.2–3.6× on the first step after rest (tri_ke ≤ 100), the only place the
+  scale matters. Galerkin coarse correction before every iteration, 4 h grid: 1.6–6.4× at tri_ke ≤ 100 in smooth
+  motion (2 h 2.3–7.8×, 8 h ~0.75 of 4 h, one cell for the whole sheet 0.9–2.3×), 1.3–2.6× at 1000 with error
+  2–11× lower. K-step Jacobi-PCG is no better than the network (0.7–1.6×, worse with contact): no one-level
+  first-order method has headroom. One Newton step reaches the K = 15 residual in 16 of 23 cases, two the K = 30
+  one in 16; at contact onset Newton is slower than the network (cubic penalty). Start guess extrapolated with
+  the last acceleration in all axes: 1.9–4× at tri_ke ≤ 100 in smooth motion, nothing at 1000, 2–3× worse on a
+  velocity jump (the engine's start is within 0–21 % of the plain inertial one).
+- Kept on over 11 steps (`loop`): coarse 4 h 1.9–5.5× lower residual at K = 8 and 2.8–9× at K = 15 for tri_ke 100
+  smooth motion, extrapolated start 2–5×, and they multiply (swing-100 at K = 15: 4.1 → 0.10; plain K = 30 1.08).
+  Nothing at contact onset. At tri_ke 1000 the coarse correction lowers the error 1.3–5× but not the residual, and
+  destabilises K = 8: the fine level does not smooth at that κ.
+- The released network behaves the same (residual 1.03×, error 1.02× over 62 rows; oracle gains within ±30 %).
+- Not covered: cloth self-contact beyond the engine residual (stiff folds at rest plateau at ~1.1 vertex weights
+  for any K), tets, plasticity, stiff bending, anything learned.
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 

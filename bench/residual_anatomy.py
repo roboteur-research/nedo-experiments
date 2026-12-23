@@ -1,25 +1,30 @@
 """What limits the learned solver's convergence within a time step? Measurements without training.
 
     residual_anatomy.py states                      # once: saved states (1M network, K = 30, graph path)
-    residual_anatomy.py anatomy|curves|reach|oracles [--cases drape-100-impact,...] [--weights CKPT] [--tag T]
+    residual_anatomy.py anatomy|curves|reach|folds|oracles|loop [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
 
-Scenes: `drape` (one sheet falling onto the sphere: contact + friction) and `swing` (a sheet pinned at two corners:
-no contact), at tri_ke 10 / 100 / 1000 with tri_ka = 2 tri_ke, each in motion and at rest. A case is
-scene-tri_ke-phase. Every measured step is restarted from its saved state, run BURN_IN steps at the K under test
-(the network's own history), and then taken apart:
+Scenes: `drape` (a 51x51 sheet falling onto the sphere), `cap` (a small sheet on top of the sphere: contact and
+friction, no folds) and `swing` (a sheet pinned at two corners: no contact), at tri_ke 10 / 100 / 1000 with
+tri_ka = 2 tri_ke. A case is scene-tri_ke-phase, phase = impact | slide | fall (in motion), rest, or kick (the
+first step after rest). Every measured step is restarted from its saved state, run BURN_IN steps at the K under
+test (the network's own history), and then taken apart:
 
   anatomy  x_K against x* (the same step solved to convergence in float64): residual, error, and the error by
-           wavelength (mass-weighted graph-Laplacian modes of the rest mesh), direction and energy term.
+           wavelength (mass-weighted graph-Laplacian modes of the rest mesh), direction, energy term and place.
   curves   the same per iteration, to 60 iterations.
   reach    how far one iteration carries a change (hops on the mesh).
+  folds    the drape once its folds touch (no x*): engine residual against K, what DAT lets through.
   oracles  one ingredient of the step replaced by an ideal one at equal K: exact line search on the network's
-           update, a Galerkin coarse-grid correction after every network iteration, Newton and Jacobi-PCG from the
-           same start, other start guesses.
+           update, a Galerkin coarse-grid correction before every network iteration, Newton and PCG from the same
+           start, other start guesses.
+  loop     the coarse correction and the extrapolated start kept on over consecutive steps.
 
 x* and all residuals come from `Mirror`, a float64 copy of the step's incremental potential built from the
 engine's own tensors and checked against the engine's float32 gradient at every measured step (the difference is
-the engine's float32 floor, reported). Cloth self-contact is not in the mirror: the check fails if it matters.
-Results: out/model/residual-anatomy/<experiment><tag>.json and a table on stdout. Each experiment < 10 min.
+the engine's float32 floor, reported). Cloth self-contact is not in the mirror: such steps are skipped with a note.
+Results: out/model/residual-anatomy/<experiment><tag>.json and a table on stdout. Report with the findings:
+out/model/residual-anatomy.md. Each experiment takes < 10 min; `oracles` and `loop` only one scene at a time
+(--cases drape | cap | swing, with --tag=-drape ...).
 """
 import argparse, gc, json, math, sys, time
 from dataclasses import replace
@@ -837,11 +842,56 @@ def run_oracles(args):
     return rows
 
 
+def run_loop(args):
+    """Closed loop, motion cases: an oracle kept on for BURN_IN + 1 consecutive steps from the saved state, so
+    that what it gains feeds the next step's start as in a rollout (`oracles` changes one step only, after a
+    burn-in with the plain network). Per variant: the residual of every step, and the last step's error."""
+    variants = {"plain": (None, False), "coarse4": (4, False), "extrapolated": (None, True), "both": (4, True)}
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        if name.endswith(("rest", "kick")):
+            continue
+        free = ~sim.model.pinned[:, None]
+        for K in (8, 15):
+            row = {"case": name, "K": K}
+            for label, (factor, extrapolate) in variants.items():
+                ev.restore(sim, snap)
+                sim.solver.config = replace(sim.solver.config, iterations=K)
+                residuals = []
+                try:
+                    for _ in range(BURN_IN + 1):
+                        state, control = sim.state, next_control(sim)
+                        acceleration = state.velocity - state.previous_velocity
+                        sim.solver.prepare(state, control)
+                        mirror = Mirror(sim, state)
+                        check_mirror(sim, state, mirror)
+                        if extrapolate:
+                            walk(sim.solver, state, state.inertial + sim.dt * acceleration * free)
+                        correct = coarse_correction(sim, mirror, factor) if factor else None
+                        xs = iterate(sim, state, control, K, correct=correct)
+                        check_mirror(sim, state, mirror)
+                        residuals.append(mirror.residual(xs[-1]))
+                        sim.solver.finish(state)
+                        sim.body = sim._scheduled_body = control.body_next
+                except SelfContact as found:
+                    print(f"{name} K={K} {label}: skipped at step {len(residuals) + 1}, {found}", flush=True)
+                    continue
+                star = mirror.newton(xs[-1])
+                error = lambda x: float(error_um(mirror, modes, x, star).square().sum().sqrt())
+                row[label] = {"res": residuals, "err_start_um": error(xs[0]), "err_um": error(xs[-1])}
+            rows.append(row)
+            print(f"{name} K={K}, last step residual / start error -> error um: " + ", ".join(
+                f"{label} {v['res'][-1]:.3g} / {v['err_start_um']:.3g} -> {v['err_um']:.3g}"
+                for label, v in row.items() if label in variants), flush=True)
+    return rows
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles"])
+    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop"])
     p.add_argument("--weights", type=Path, default=WEIGHTS)
-    p.add_argument("--cases", type=lambda s: tuple(s.split(",")), help="case names or their beginnings, e.g. swing,cap-100")
+    p.add_argument("--cases", type=lambda s: tuple(s.split(",")),
+                   help="case names or their beginnings, e.g. swing,cap-100- (cap-100 also selects cap-1000-...)")
     p.add_argument("--tag", default="")
     args = p.parse_args()
     gc.disable()  # see eval_network.cleanup
@@ -851,7 +901,7 @@ def main():
         make_states(args.weights)
         return
     rows = {"anatomy": run_anatomy, "curves": run_curves, "folds": run_folds, "reach": run_reach,
-            "oracles": run_oracles}[args.experiment](args)
+            "oracles": run_oracles, "loop": run_loop}[args.experiment](args)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.experiment}{args.tag}.json").write_text(json.dumps(
         {"weights": str(args.weights), "code": ev.git_head(), "rows": rows}, indent=1))
