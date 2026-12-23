@@ -466,6 +466,18 @@ re-runs below. Upstream's README describes 12-05 (500k steps, 48 min 47 s on a 4
 struck out); nothing says how 12-08, which shipped with the training code, was trained. So the shipped recipe
 does reproduce the checkpoint it documents; 12-08 is a better run of unknown recipe (1M steps matches it).
 
+How much to believe a difference (`out/eval/curves-report.md`: ~110 checkpoints of 8 runs, quick mode):
+- The headline's noise is franka. Its windows are chaotic and a blown-up one is dropped from the mean (moves
+  the score up to 20 %). Late checkpoints 10k apart (weights within 0.1 % of each other) spread 1.12× / 1.23×
+  at K = 8 / 15 on the headline but ±3 % on the geomean without franka. **Compare networks on the geomean
+  without franka, and report franka separately.** Repeats of one checkpoint: 1–5 % (20 % with a franka blow-up).
+- Seeds of one recipe at 1M differ ~10 % without franka (K = 8: 0.72 vs 0.79; K = 15: 0.219 vs 0.244). On that
+  measure the 1M recipes are level: budgets 0.79 / 0.242, both 0.84 / 0.244. The gaps quoted below between
+  plain, budgets and both at 1M are mostly franka. 500k → 1M is real but smaller than the headline says:
+  0.82–0.86 / 0.27–0.32 → 0.72–0.79 / 0.22–0.24.
+- Mid-run (LR still high) checkpoints jitter up to 1.38× even 10k apart; a run cut short does not rank recipes:
+  the final order of plain / budgets / both holds only from 900k on, and score(100k) / score(1M) is 1.9–5.0.
+
 Training recipe options (ours; defaults = upstream): `train.material_log` (names in `material_ranges` sampled
 log-uniformly, default `[edge_ke]`), `train.tri_ka_ratio: [lo, hi]` (tri_ka = tri_ke × ratio, replaces the tri_ka
 range). The run also writes `episodes.jsonl` (one line per ended episode: reason done/stretch/dropped/nonfinite,
