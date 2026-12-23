@@ -40,9 +40,12 @@ through contact. Newton PR not used.
   tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
-  `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest).
-  Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius.
-  Open: contact re-detection is the largest cost outside the iterations (3–4 per step in fast scenes);
+  `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest), contact detections on the
+  walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases).
+  Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius, a wider
+  detection margin.
+  Open: ~1 detection per step remains while bodies move fast (removing it needs a per-step detection radius on
+  the GPU or incremental candidate updates; the margin sweep suggests little is left);
   the first step after a rest is under-solved (step scale has to climb back).
 - [ ] A better network (CODE.md "Network evaluation"). Done: pipeline reproduces the released network at 1M
   steps; budgets 5–60 help on the soft-cloth bank and at long budgets; a stiffer material range fixes the
