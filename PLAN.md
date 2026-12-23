@@ -79,8 +79,10 @@ through contact. Newton PR not used.
     −31 / −24 / −16 % at K = 5 / 8 / 15. Not the default: it gains energy where the solve barely moves a mode
     (the released can slides off the ground; cup, crumple settle slower). Open: a start that keeps the velocity
     of such modes (or a network trained with this start), then default; co-sim solvers. The stalled modes are
-    rigid/sheet-scale, what a two-level network is meant to converge: retest with it. Candidate use before
-    that: per scene, on cloth-only scenes without free-sliding bodies (sphere, drapes, trampoline) at K 8–10.
+    rigid/sheet-scale, what a two-level network is meant to converge: retest with it. Per-scene use with
+    the released network: only `beam-mass-ratio` qualified (K 15 → 12); sphere, jelly, trampoline,
+    rigid-trampoline, squishy-ball, twist, teapot-random, beam-stiffness-ratio did not (draped cloth does not
+    rest, bodies roll away or rebound low, stiff pinned cloth gains energy, teapot diverges; CODE.md).
   - Two-level network: built (`network.coarse`, CODE.md "Two-level network", `out/model/two-level.md`) and
     judged with 60k-step fine-tunes of the 1M network. A coarse level 4 edges apart recovers about half of the
     exact coarse solve's gain on stiff cloth in smooth motion (tri_ke 100–300: error 2.3–3.2× lower at equal K,
@@ -118,6 +120,7 @@ through contact. Newton PR not used.
   `DeformableBody` can have it back (5–10 % on breakdancing, basketball); breakdancing has no tuned
   `query_radius`; kernels per step cannot be counted with the conditional graphs (profilers miss or undercount
   them).
-- [ ] Time on an actual 3080; pick dt/iteration budgets per scene class.
+- [ ] Time on an actual 3080; pick dt/iteration budgets per scene class. Extrapolated start per scene done
+  (above: one scene); lower K with the default start not looked at per scene.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
 - [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.

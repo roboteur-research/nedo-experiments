@@ -963,6 +963,39 @@ walk then goes to the chosen start. Eager `Solver.prepare` and the captured `Ite
 - Not done: `DeformableBody`, `JointBody` (the energy test needs the step's gradient at their 5 start-guess call
   sites, one of them a captured kernel launch; not worth it while opt-in). Not tested: BDF2, `view.py` grab.
 
+Per scene (released network; rule: a scene takes the smallest K of 6 / 8 / 10 / 12 at which the extrapolated
+start is at least as accurate as its own setting today, i.e. completes, scene quantities within today's spread
+or closer to a K = 60 default-start run, rest speed, stretch, depth, crossings no worse, its eval groups no worse
+than K = 15 default, checks no worse; ≥ 4 runs per setting, `--set` on the scene YAML):
+- Uses it: `beam-mass-ratio`, K = 12 (was 15). Trajectory rms to the K = 60 mean 0.037–0.047 mm (today
+  0.10–0.13; the sag is 4.9 mm, first overshoot 7.1), first overshoot of the tip −7.14 … −7.06 mm (today
+  −7.13 … −7.08, K = 60 −6.95; 12 runs each), rest speed at 2 s 0.004–0.009 mm/s (0.026–0.035). K = 10 overshoots
+  to −7.25. Step 0.706 → 0.592 ms (B/A 0.842 [0.820, 0.863]), 11.8 → 14.1× real time.
+- Not: `sphere` (5-layer drape held to 10 s): does not rest at 8 / 10 / 12 in 3 / 3 / 2 of 4 / 4 / 6 runs
+  (0.06–0.63 mm/s; today 0.017–0.019, K = 60 0.012–0.013, default start at K = 12 0.021–0.024 in 4 of 4: the
+  start, not K); its eval groups at tri_ke 10 (closing 1.7 / 3.9× at K = 10 / 8) only from 12.
+  `trampoline`: first ball's rebound 364–401 mm at K ≤ 10 (today 402–407, K = 60 433–434); at 12 the small ball
+  leaves the sheet in 2 of 4 runs (0 of 8 today and K = 60). `rigid-trampoline`: soft ball rebound 277–339 mm
+  at every K (today 344–350, K = 60 400–403). `jelly`: at K = 10 the big ball rolls 0.3–0.4 m away with the
+  sheet in 3 of 4 runs; at 12 fine in 16 of 16 (ball and sheet drift between today's and K = 60's, second ball
+  rolls off the slab at 2.77–2.90 s, today 2.82–2.87, K = 60 2.68), but with the scene run on to 8 s the sheet
+  and ball move at 1.0–1.8 mm/s (today 0.4–0.9, K = 60 1.7) and the drape check stays at 0.8 mm/s in 1 of 9
+  runs at K = 10 and 12 (default K = 15: 0 of 6): not demonstrably safe one step above a failure.
+  `squishy-ball`: the ball rolls away (end speed 91–295 mm/s at K = 8–12, today 70–74, K = 60 31–33).
+  `teapot-random` (K = 30): NaN at K ≤ 10 in 4 of 4 runs, at 12 in 2 of 4. `beam-stiffness-ratio`: farther from
+  K = 60 at every K (trajectory rms 71–144 mm, today 54; tip sag 421 … 373 mm, today 424, K = 60 427).
+  `twist` (K = 10, so 6 / 8): eval groups for its self-contact (stacked × 1.5–1.7, closing × 1.3–3.9 at K = 8).
+- Not candidates: `can`, `cup`, `crumple` (the failure above; the checks agree: cup 1.0–7.7 mm/s at every K,
+  crumple FAIL in 3 of 12); co-sim scenes (not implemented); scenes already at K = 5 (`ballet`, `rumba`, `jump`,
+  `two-layers`, `franka`, `teapot-flat`; nothing to lower).
+- Eval on the released network (`--set solver.initialization=extrapolated`, 3 runs) against K = 15 default:
+  "all" × 2.53 / 1.63 / 1.16 / 0.84 at K = 6 / 8 / 10 / 12; ke100 / ke300 smooth × 0.27–0.69, ke10 smooth
+  1.67 / 1.02 / 0.63 / 0.41, cloth+tet 0.95 / 0.80 / 0.70 / 0.62; closing worse to K = 10, stacked level at 12;
+  kick, garment, franka worse at every K (× 1.4–2.3 at 12). Checks (3 runs): slide 0.95, then 0.997 from 8;
+  swing at tri_ke 10 clean from 8; stiff swing return 1.96 / 1.81 / 1.18 / 0.95 (band 0.76–0.79; default
+  start 0.57–0.58 at 15, 0.65 at 12, 0.78 at 10): it gains energy on stiff pinned cloth; trampoline 0.69–0.86
+  (default 15 0.84–0.86).
+
 Step-scale reset after rest (tried, dropped): raising the network's log step scale to log(initial_scale) = −9.2
 on the first step after rest (kick cases, adaptive start), after its first iteration (what a gradient-jump test in
 `_accept` could do): kick-step error cap-10 2.2× / 1.3× lower at K = 8 / 15, cap-100 3× / 1.5×, swing-10 1.2× /
@@ -1076,7 +1109,9 @@ rigid-trampoline 2.64 → 2.98). ms per step over the whole scene and its phases
 detections per step (walk + iterations; co-sim: all joint detections), candidate pairs (vt + ee), largest edge
 stretch at the end of either run. At the scene's own K (A/B runs of the same code, 2 each): ballet 1.43 ms
 (K = 5), rumba 1.07 (5), jump 0.87 (5), two-layers 1.39 (5), franka 0.82 (5), basketball 7.33 (20), kick 19.4
-(40), teapot-random 1.28 (30).
+(40), teapot-random 1.28 (30), beam-mass-ratio 0.59 (12, extrapolated start: 14.1× real time; its row below
+is K = 15 with the default start, which a re-run of the table now gets only with
+`--set solver.initialization=adaptive`).
 
 | scene (verts) | ms per step | × rt | phases | detections | pairs | stretch |
 |---|---|---|---|---|---|---|

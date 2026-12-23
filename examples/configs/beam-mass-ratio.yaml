@@ -11,7 +11,10 @@ physics:
   body_contact_stiffness: 0.0
   cloth_contact_stiffness: 0.0
 solver:
-  iterations: 15
+  # 12 with the extrapolated start: closer to the K = 60 sag than 15 with the default start, same overshoot
+  # (CODE.md "Extrapolated start guess", per scene)
+  iterations: 12
+  initialization: extrapolated
   cuda_graph: true
   reuse_contacts: true
   dat: false
