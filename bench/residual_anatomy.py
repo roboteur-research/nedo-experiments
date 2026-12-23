@@ -36,11 +36,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 from infer import Simulation, load_plan_and_scene  # noqa: E402
-from nedo.state import Control, History  # noqa: E402
-import eval_network as ev  # noqa: E402  (snapshot / restore of a simulation)
+from nedo.state import History  # noqa: E402
+import eval_states as ev  # noqa: E402  (snapshot / restore of a simulation)
+from eval_states import next_control, walk  # noqa: E402
 
 DEV = torch.device("cuda")
-WEIGHTS = ROOT / "outputs/train-1m/weights_1000000.pt"  # in a worktree pass --weights (outputs/ is not tracked)
+WEIGHTS = ev.GENERATOR  # the 1M network, in the main checkout's outputs/
 OUT = ROOT / "out/model/residual-anatomy"
 SCENES = {
     "drape": ("sphere", ["scene.layers=1", "scene.settle_seconds=10"]),
@@ -268,14 +269,6 @@ class Mirror:
 
 # ------------------------------------------------------------------------------------------------ one step, opened
 
-def next_control(sim):
-    """The Control of the step after `sim.state` (as `Simulation._advance` builds it)."""
-    t = (sim.state.frame + 1) * sim.dt
-    body = sim.scene.body_at(t)
-    pins = sim.scene.pins_at(t).to(body.device) if sim.solver.has_pins else None
-    return Control(sim._scheduled_body, body, pins, None)
-
-
 def open_step(sim, snap, K):
     """Restore `snap`, run BURN_IN steps at K iterations; returns (state, control) the next step starts from.
     `snap["kick"]` (set by `each_case` for the phase `kick`, on the rest state): that step starts with a bump
@@ -288,17 +281,6 @@ def open_step(sim, snap, K):
         distance = (rest - rest.mean(0)).norm(dim=1) / (rest.amax(0) - rest.amin(0)).max()
         sim.state.velocity[:, 1] += 0.5 * torch.exp(-0.5 * (distance / 0.1) ** 2) * ~sim.model.pinned
     return sim.state, next_control(sim)
-
-
-def walk(solver, state, target):
-    """Move the step's start guess to `target` through DAT, as `Solver.prepare` does."""
-    state.candidate = state.positions.detach()
-    for _ in range(8):
-        projection = solver.dat.project(state.collision_snapshot, target, state.candidate)
-        state.candidate = projection.positions.detach()
-        if not projection.needs_refresh[0]:
-            break
-        state.collision_snapshot = solver.detect(state.candidate)
 
 
 def begin(sim, base, control):

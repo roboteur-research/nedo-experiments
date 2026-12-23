@@ -27,8 +27,7 @@ through contact. Newton PR not used.
   Open: collider contact under rotation (its displacement is taken one step off, and its stored slip does not
   turn with the collider: a sheet creeps on a turntable); deep stacks at K = 15 (the top sheets slide a few cm
   while set down, then hang over the edge and never quite rest; fine at K = 30); a sheet set on a fully pinned
-  sheet never rests at K = 15 with stick on; the stick table does not grow when it is full; rebuild the
-  evaluation state bank (it holds per-vertex anchors, not stick points, and the trampoline's old ball mesh).
+  sheet never rests at K = 15 with stick on; the stick table does not grow when it is full.
   Damping for tets exists (`tet_material.damping`, capped), off by default: under Euler it only costs bounce.
   Membrane damping exists but costs convergence, so off.
   Stick in the co-sim solvers. Stacks of 5 vertex-aligned sheets tunnel while landing (also upstream).
@@ -61,6 +60,15 @@ through contact. Newton PR not used.
   steps (three seeds: level with it at K = 5–15 without franka, better at K ≥ 30). Recipe changes (budgets,
   stiffer material ranges incl. mid/wide) gave no win on soft cloth and are closed. Default checkpoint stays
   the released 2026-12-08: no network of ours beats it at K ≤ 15.
+  How we measure (CODE.md "Network evaluation"): `bench/eval_network.py` scores one step against its converged
+  answer on saved states at tri_ke 10 / 100 / 300 (repeats to 0.2–2 %), runs closed-loop behaviour checks, and
+  compares scorings against measured noise; baselines in `out/eval/v3/`. The claims above are from the old
+  score (soft cloth, residual). On the new one seed 1 of the 1M recipe is 3–12 % better than the release at
+  every K and all three seeds 3–20 % on tri_ke 100 from K = 8, level at K = 5; but its released can moves 2–4×
+  faster. Open: decide the default checkpoint on that (checks of seeds 2, 3 not run); a certified x* for the
+  can, franka's dragged states and tri_ke 1000 (none of the solvers we have converges them); more repeats of
+  the checks (cup, crumple, can vary 10–140 % between runs); score coarse networks' controls on the PyTorch
+  path too.
   What limits convergence is measured (CODE.md "What limits convergence"): conditioning, not the step scale;
   the network is level with the best one-level first-order method. So, in this order:
   - [x] Extrapolated start guess (energy test + acceleration-consistency weight): opt-in
@@ -78,7 +86,8 @@ through contact. Newton PR not used.
     fine-tunes). A second fine block (depth 2) instead: level on soft cloth, better at contact and franka,
     half the gain or less on stiff cloth. Next: from-scratch runs `train_coarse_1m.yaml` against the 1M seeds
     and `train_1m_depth2.yaml` (stiff range: `train_coarse_stiff_1m.yaml`); score with
-    `residual_anatomy.py anatomy --stiffness 10,30,100,300` and the bank `--without trampoline`.
+    `bench/eval_network.py --without trampoline` and `--compare` against `out/eval/v3/train-1m` (the one-step
+    error by stiffness and phase is the `anatomy` measurement on fixed states, with the noise known).
     Then, only for a winner: fused kernels (the coarse nodes can ride in the four launches as a group with its
     own weights), cloth + tets, the first-step loss, retest the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level

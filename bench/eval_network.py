@@ -1,207 +1,309 @@
-"""Score a network checkpoint on fixed conditions, so that checkpoints can be compared.
+"""Score a network checkpoint, or an engine change, on fixed conditions; compare scorings.
 
-    eval_network.py --make-bank                       # once: ext/eval_bank/, released checkpoint at K = 60
-    eval_network.py --weights CKPT [--iterations 5,8,10,15,30] [--out DIR] [--quick] [--parts bank,checks,scenes]
-                    [--set solver.initialization=extrapolated ...]   # a solver/physics option on top of the bank
+    eval_network.py --weights CKPT [--iterations 5,8,15,30] [--out DIR] [--repeats N] [--parts step,checks]
+                    [--set solver.initialization=extrapolated ...]   # a solver option on top
+    eval_network.py --compare BASELINE_DIR DIR [DIR ...]     # ratios to the baseline, marked against its noise
+    eval_network.py --make-states                            # once per physics: the state set (eval_states.py)
 
-Writes DIR/eval.json (everything, incl. per-state numbers) and DIR/eval.md (one table: rows = metrics, columns = K).
-Run with the repo .venv, CUDA_VISIBLE_DEVICES and TRITON_CACHE_DIR set (see CODE.md).
-Fair comparison: all scenes are built from the YAML copies frozen in ext/eval_bank/configs and checked against the
-bank's fingerprints, but the code is not frozen: score the checkpoints to compare with the same code (eval.json
-records the commit), and re-score the baseline after changes to nedo/ or examples/scenes.py.
+Writes DIR/eval.json (every run, per case) and DIR/eval.md. Run with the repo .venv, CUDA_VISIBLE_DEVICES and
+TRITON_CACHE_DIR set (see CODE.md). It scores the code it is run from (any worktree); weights, the state set and
+the baselines (out/eval/v3) are the main checkout's. Scenes are built from YAMLs frozen with the state set and
+checked against its fingerprints. Scorings are comparable if they have the same `engine` (eval.json; the
+committed nedo/, examples/scenes.py, infer.py): after a change there re-score the baseline, and rebuild the state
+set if the change is to the physics (`step` then stops, saying so).
 
-1. bank: restart from every saved state of `ext/eval_bank/` and run WINDOW steps at K iterations. The first BURN_IN
-   steps let the network's own history (step scale) settle from its initial value; the rest are scored. Residual of
-   a step = mean over free vertices of |g_i| / (m_i gravity), g = the gradient of the incremental potential at the
-   accepted end-of-step positions (a force: m (x - x_inertial)/dt^2 + m g + dU/dx, contact, friction, damping).
-   A window "blows up" if positions go non-finite or an edge stretches > 4x (it is then left out of the means).
-   Compare checkpoints by the geometric mean over states: the arithmetic mean is dominated by trampoline and franka.
-   Run to run (released checkpoint, same code) the geomean moved 0.5-12 %: franka's windows and the first-contact
-   step of the drape landing vary 3-14x between runs. The geomean of per-state step medians ignores such single
-   steps and moved 1-4 %.
-2. checks: 40 degree slide (acceleration / exact), 20 degree hold (slip in 2 s), free fall, swinging pinned sheet
-   (first return height, steps on which mechanical energy rises), single-sheet drape (v_rms in the last s of 8 s).
-3. scenes: whole example scenes to the end: completes?, max edge stretch, max collider penetration.
+Parts (default: step,checks):
+  step    one-step accuracy: for every saved state, ONE time step at K iterations against that step's converged
+          answer (eval_states.py), as the share of the start guess's error that is left. Rows are groups of
+          states: cloth stiffness x phase (free flight, smooth swinging and sliding, contact closing, rest,
+          stacked sheets, kick = the first step after rest), cloth + tets, plastic, garment, franka. Never one
+          mean over all of them: "all" is the geomean of the moving groups but franka and plastic, "ke<stiffness>"
+          that of one stiffness. "all" hides trade-offs between stiffnesses and everything at rest.
+  checks  closed-loop behaviour, each tied to a failure we have had, as value and pass / fail against CHECKS' bands
+          (the range the converged engine gives, widened by its run-to-run spread).
+  bank    the old score (30-step windows from ext/eval_bank, residual in vertex weights), for continuity.
+  scenes  whole example scenes to the end: completes?, max edge stretch, max collider depth.
+`--repeats N` runs everything N times; the spread is the noise `--compare` marks differences against, so score a
+baseline with repeats (3-5) once.
 """
-import argparse, gc, hashlib, json, math, shutil, subprocess, sys, time
-from dataclasses import asdict
+import argparse, json, math, sys, time
 from pathlib import Path
 
 import numpy as np
 import torch
-import trimesh
-import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from infer import Simulation, compute_metrics, load_plan_and_scene  # noqa: E402
-from nedo.state import State  # noqa: E402
+sys.path.insert(0, str(ROOT / "bench"))
+from infer import compute_metrics  # noqa: E402
+import eval_states as es  # noqa: E402
+from eval_states import MAIN, RELEASED, cleanup, free_speed, geomean, git_head, restore, sha256  # noqa: E402
 
-DEV = torch.device("cuda")
-RELEASED = ROOT / "checkpoints/2026-12-08.pt"
-BANK_DIR = ROOT / "ext/eval_bank"
-BANK_K = 60
+STATES = es.Frozen(es.STATES_DIR)
+BANK = es.Frozen(MAIN / "ext/eval_bank")
+SCENES = ["sphere", "crumple", "franka", "trampoline", "ballet", "two-layers"]
+WITHOUT = []  # --without
+GRAVITY = 9.81
+
+
+# ---------------------------------------------------------------- one-step accuracy
+
+def eval_step(weights, Ks, manifest):
+    """{case: {K: {err_um, share, res, long}}} for every case of the state set."""
+    out = {}
+    for stem in dict.fromkeys(info["file"][:-3] for info in manifest["cases"].values()):
+        scene, _, ke = stem.partition("-")
+        if scene in WITHOUT:
+            continue
+        sim = es.build_scene(STATES, scene, int(ke) if ke else None, weights, Ks[0], eager=True)
+        smooth = es.smoother(sim)
+        for case in es.load_cases(stem):
+            name, steps = f"{stem} {case['name']}", case["steps"][-len(case["stars"]):]
+            if not manifest["cases"][name]["certified"]:
+                continue
+            snap, star = [(snap, star) for snap, star in zip(steps, case["stars"]) if es.certified(star)][-1]
+            now = es.residual_at_star(sim, snap, star["x"])
+            if now > 3 * star["res_star"] + 0.01:
+                raise RuntimeError(f"{name}: its saved x* no longer solves the step (residual {now:.3g}, was "
+                                   f"{star['res_star']:.3g} when the set was built): the physics changed; rebuild the "
+                                   "set (--make-states) and re-score the baselines")
+            out[name] = {str(K): es.score_case(sim, case, K, smooth) for K in Ks}
+        del sim
+        cleanup()
+    return out
+
+
+def step_weights(manifest, cases):
+    """The rows of the step tables as {row: ({case: weight}, moving)}: a row's number is the weighted geomean of its
+    cases'. A group weighs its cases equally; "all" (the moving groups but franka: chaotic, half of its states
+    without x*, and plastic: x* known to 7-10 % only) and "ke<stiffness>" weigh their groups equally."""
+    groups = {}
+    for name, info in manifest["cases"].items():
+        if name in cases:
+            groups.setdefault(info["group"], []).append(name)
+    rows = {f"{group} ({len(names)})": ({name: 1 / len(names) for name in names},
+                                        all(manifest["cases"][name]["need_um"] >= es.MOVING_UM for name in names))
+            for group, names in groups.items()}
+    moving = {label: weights for label, (weights, moves) in rows.items()
+              if moves and not label.startswith(("franka", "plastic"))}
+    heads = {"all": moving, **{f"ke{ke}": {label: weights for label, weights in moving.items() if label.startswith(f"ke{ke} ")}
+                               for ke in es.STIFFNESS}}
+    heads = {label: ({name: weight / len(members) for weights in members.values() for name, weight in weights.items()}, True)
+             for label, members in heads.items() if members}
+    return {**heads, **rows}
+
+
+def step_rows(manifest, step, K, cases=None):
+    """{row: {err_um, share, long, res}} at K, from the scored cases (those also in `cases`, if given): weighted
+    geomeans (`long`: mean) as `step_weights` says; `share` only for rows whose cases all move."""
+    rows = {}
+    for label, (weights, moves) in step_weights(manifest, set(step) if cases is None else cases & set(step)).items():
+        mean = lambda key, f=math.log: sum(weight * f(step[name][str(K)][key]) for name, weight in weights.items())
+        rows[label] = {"err_um": math.exp(mean("err_um")), "share": math.exp(mean("share")) if moves else None,
+                       "long": mean("long", float), "res": math.exp(mean("res"))}
+    return rows
+
+
+# ---------------------------------------------------------------- behaviour checks
+
+WATCH = 30  # steps between looks at the stretch and the collider depth
+
+
+def look(sim, worst):
+    """Keep the largest edge stretch and collider depth [mm] seen in `worst`."""
+    m = compute_metrics(sim.state, sim.model, sim.solver, None, sim.body, {}, sim.dt, 0.0)
+    worst["stretch"] = max(worst["stretch"], m["edge_max"])
+    worst["depth_mm"] = max(worst["depth_mm"], m.get("body_max_depth_mm", 0.0))
+
+
+def advance(sim, steps, worst):
+    while steps > 0:
+        sim.advance(min(WATCH, steps))
+        steps -= WATCH
+        look(sim, worst)
+
+
+def rest_speed(sim, steps, worst):
+    """v_rms [mm/s] of the free vertices over the next `steps` steps, sampled every 10."""
+    squares = []
+    for _ in range(steps // 10):
+        advance(sim, 10, worst)
+        squares.append(free_speed(sim).square().mean())
+    return 1e3 * float(torch.stack(squares).mean().sqrt())
+
+
+def com_speed(sim):
+    mass = sim.model.vertex_mass[:, None]
+    return 1e3 * float(((mass * sim.state.velocity).sum(0) / mass.sum()).norm())
+
+
+def check_slide(weights, K, worst):
+    """A sheet sliding down a 40 degree slope: acceleration over the exact g (sin - mu cos). Under-solved, it lags."""
+    sim, downhill = es.incline(STATES, weights, K, 40.0)
+    advance(sim, 90, worst)
+    v1 = float(sim.state.velocity.mean(0) @ downhill)
+    advance(sim, 90, worst)
+    v2 = float(sim.state.velocity.mean(0) @ downhill)
+    a = math.radians(40.0)
+    return {"accel_ratio": (v2 - v1) / (90 * sim.dt) / (GRAVITY * (math.sin(a) - es.FRICTION * math.cos(a)))}
+
+
+def check_swing(weights, K, worst, stiffness=()):
+    """A 31x31 sheet pinned at two adjacent corners, released horizontal, 4 s: steps on which its mechanical energy
+    rises (implicit Euler only loses energy; an inexact solve gains some), and how high it comes back."""
+    sim, cfg = STATES.build("jelly", [*es.SWING, *stiffness], weights, K)
+    mass, g = sim.model.vertex_mass.double(), cfg.physics.gravity
+    side = float(sim.scene.rest[:, 0].max() - sim.scene.rest[:, 0].min())
+    unit = float(mass.sum()) * g * side / 2  # potential energy released when the sheet hangs straight down
+    ys, energy = [], []
+    for step in range(1200):
+        terms = sim.advance(1, measure=True)
+        x, v = sim.state.positions.double(), sim.state.velocity.double()
+        ke = 0.5 * float((mass * v.square().sum(1)).sum())
+        pe = float((mass * x[:, 1]).sum()) * g
+        energy.append(ke + pe + float(terms["stretching"]) + float(terms["bending"]))
+        ys.append(float((mass * x[:, 1]).sum() / mass.sum()))
+        if step % WATCH == 0:
+            look(sim, worst)
+    ys, energy = np.array(ys), np.array(energy)
+    low = ys.min()
+    peaks = [i for i in range(5, len(ys) - 5) if ys[i] == ys[i - 5:i + 6].max() and ys[i] - low > 0.05 * (0.5 - low)]
+    return {"return_height": float((ys[peaks[0]] - low) / (0.5 - low)) if peaks else None,
+            "energy_rises": int((np.diff(energy) > 1e-7 * unit).sum())}
+
+
+def check_stiff_swing(weights, K, worst):
+    """The same at 10x the membrane stiffness, where a network's step-scale control has gained energy."""
+    return check_swing(weights, K, worst, ["material.tri_ke=100", "material.tri_ka=200"])
+
+
+def check_drape(weights, K, worst):
+    """One sheet onto the sphere: v_rms over the last of 8 s."""
+    sim, _ = STATES.build("sphere", es.DRAPE, weights, K)
+    advance(sim, 2100, worst)
+    return {"rest_mm_s": rest_speed(sim, 300, worst)}
+
+
+def check_cup(weights, K, worst):
+    """The plastic cup: v_rms over 0.5 s, 2 s after the scene's end."""
+    sim, _ = STATES.build("cup", [], weights, K)
+    advance(sim, round(float(sim.scene.times[-1]) / sim.dt) + 450, worst)
+    return {"rest_mm_s": rest_speed(sim, 150, worst)}
+
+
+def check_crumple(weights, K, worst):
+    """The crumpled sheet after its release: v_rms over the last of 10 s."""
+    sim, _ = STATES.build("crumple", [], weights, K)
+    advance(sim, 2700, worst)
+    return {"rest_mm_s": rest_speed(sim, 300, worst)}
+
+
+def check_can(weights, K, worst):
+    """The crushed can, released at 3.2 s: rms speed of its centre of mass over 5.3-6.3 s, and that over the same
+    of 3.3-4.3 s. It must slow down (a start guess that kept the acceleration of a mode the solve barely moves
+    made it speed up and leave the ground)."""
+    sim, _ = STATES.build("can", [], weights, K)
+
+    def speed(steps):  # rms over `steps` steps, sampled every 10: the can rocks
+        squares = []
+        for _ in range(steps // 10):
+            advance(sim, 10, worst)
+            squares.append(com_speed(sim) ** 2)
+        return math.sqrt(sum(squares) / len(squares))
+
+    advance(sim, 990, worst)
+    after_release = speed(300)
+    advance(sim, 300, worst)
+    return {"speed_mm_s": speed(300), "after_release_mm_s": after_release}
+
+
+def check_trampoline(weights, K, worst):
+    """The first ball on the trampoline: the share of its fall it comes back up (too little = numerical damping)."""
+    sim, _ = STATES.build("trampoline", [], weights, K)
+    ball = sim.model.groups == 1
+    ys = [float(sim.state.positions[ball, 1].mean())]
+    for step in range(300):
+        sim.advance(1)
+        ys.append(float(sim.state.positions[ball, 1].mean()))
+        if step % WATCH == 0:
+            look(sim, worst)
+    low = int(np.argmin(ys))
+    return {"recovered": (max(ys[low:]) - ys[low]) / (ys[0] - ys[low])}
+
+
+# check: (function, {value: (label, lowest and highest value that pass, "log" | "lin": how its noise is taken)}).
+# The bands are around what the engine gives converged, in the comments (released network at K = 60, 2 runs; the
+# stiff swing: K = 120 and 240, either network), wide enough for the run-to-run spread at K = 30.
+CHECKS = {
+    "slide": (check_slide, {"accel_ratio": ("40° slide: acceleration / exact", 0.97, 1.02, "lin")}),  # 0.998
+    "swing": (check_swing, {"energy_rises": ("swing: steps with energy rise (of 1200)", 0, 0, "lin"),  # 0
+                            "return_height": ("swing: first return height / drop", 0.77, 0.81, "lin")}),  # 0.790
+    "stiff_swing": (check_stiff_swing, {
+        "energy_rises": ("swing, tri_ke 100: steps with energy rise (of 1200)", 0, 0, "lin"),  # 0
+        "return_height": ("swing, tri_ke 100: first return height / drop", 0.76, 0.79, "lin")}),  # 0.773-0.777
+    "drape": (check_drape, {"rest_mm_s": ("drape: v_rms in the last s of 8 [mm/s]", 0, 0.05, "log")}),  # 0.011-0.012
+    "cup": (check_cup, {"rest_mm_s": ("cup: v_rms 2 s after its end [mm/s]", 0, 1.0, "log")}),  # 0.32-0.40
+    # 0.33-0.38; chaotic below K = 60 (K = 15: 0.06-2.6 over 5 runs), so one FAIL means little
+    "crumple": (check_crumple, {"rest_mm_s": ("crumple: v_rms in the last s of 10 [mm/s]", 0, 1.5, "log")}),
+    # 5.9-6.2 (extrapolated start: 60-1200)
+    "can": (check_can, {"speed_mm_s": ("can: speed of its centre of mass, 5.3-6.3 s [mm/s]", 0, 30.0, "log")}),
+    # 0.945-0.947
+    "trampoline": (check_trampoline, {"recovered": ("trampoline: share of the ball's fall recovered", 0.93, 0.96, "lin")}),
+}
+WORST = {"stretch": ("largest edge stretch in the checks", 0, 3.2, "lin"),  # 2.87 (the cup under its punch)
+         "depth_mm": ("largest collider depth in the checks [mm]", 0, 1.0, "lin")}  # 0
+
+
+def eval_checks(weights, K):
+    """{check: values}, plus `stretch`, `depth_mm` (the worst of all checks) and `failures` (checks that raised
+    or ended non-finite: a blow-up)."""
+    out, worst, failures = {}, {"stretch": 0.0, "depth_mm": 0.0}, []
+    for name, (function, _) in CHECKS.items():
+        if name in WITHOUT:
+            continue
+        started = time.monotonic()
+        try:
+            out[name] = function(weights, K, worst)
+            if not all(v is None or math.isfinite(v) for v in out[name].values()):
+                failures.append(name)
+        except Exception as error:  # a diverged run can overflow buffers; that is a failed check, the rest go on
+            out[name] = {"error": f"{type(error).__name__}: {str(error)[:160]}"}
+            failures.append(name)
+        out[name]["seconds"] = round(time.monotonic() - started, 1)
+        print(f"K={K} {name}: {out[name]}", flush=True)
+        cleanup()
+    return {**out, **worst, "failures": failures}
+
+
+def check_rows(checks):
+    """{label: (value or None, passes)} of one K, in table order; checks left out are left out."""
+    rows = {}
+    for name, (_, values) in CHECKS.items():
+        for key, (label, low, high, _) in values.items() if name in checks else ():
+            value = checks[name].get(key)
+            rows[label] = (value, value is not None and low <= value <= high)
+    for key, (label, low, high, _) in WORST.items():
+        rows[label] = (checks[key], low <= checks[key] <= high)
+    rows["checks that blew up"] = (len(checks["failures"]), not checks["failures"])
+    return rows
+
+
+# ---------------------------------------------------------------- the old score: windows from the state bank
+
 WINDOW, BURN_IN = 30, 10
 BLOWUP_STRETCH = 4.0
 
-# Bank scenes: (config, overrides, snapshot times [s] with what happens in the scored part of the window,
-# t + 0.033 ... t + 0.1 s). The sheets of `sphere` touch it at 0.143 s.
-DRAPE = ["scene.layers=1", "scene.settle_seconds=10"]  # one sheet, the sphere does not turn
-SWING = ["scene.pin=two_corners", "scene.sheet_height=0.5", "scene.resolution=31", "scene.balls=[]"]
-BANK = {
-    "drape1": ("sphere", DRAPE,
-               {0.02: "free fall", 0.1: "landing", 0.2: "after impact", 0.6: "sliding off the sphere", 4.0: "rest"}),
-    "drape5": ("sphere", [],
-               {0.1: "landing", 0.25: "after impact", 0.5: "draping", 3.0: "sphere rotating, sliding", 5.5: "hold"}),
-    "crumple": ("crumple", [],
-                {1.0: "squeeze", 2.0: "squeeze, compact", 2.7: "pressed, static", 3.9: "release", 6.0: "rest"}),
-    "trampoline": ("trampoline", [],
-                   {0.1: "balls falling", 0.3: "impact", 0.6: "rebound", 2.0: "bouncing", 3.5: "rolling"}),
-    "franka": ("franka", [],
-               {0.5: "dropped", 5.5: "carried fast", 16.5: "manipulated", 21.5: "near rest", 26.5: "stretched"}),
-    "jump": ("jump", [],
-             {0.5: "standing", 2.0: "moving", 3.5: "jumping", 6.0: "jumping, stretched", 9.0: "jumping"}),
-}
-SCENES = ["sphere", "crumple", "franka", "trampoline", "ballet", "two-layers"]
-QUICK = {"iterations": [8, 15], "checks": ["incline40", "swing"], "scenes": ["crumple"]}
 
-# Scene parameters are frozen with the bank: `--make-bank` copies every scene YAML it uses (and the base config) to
-# BANK_DIR/configs, and everything is built from those copies. It also records a fingerprint of each built scene
-# (mesh and resolved parameters); a build that differs (the code changed how a scene is generated) is an error.
-FINGERPRINTS = {}  # key -> fingerprint; filled by --make-bank, else loaded from the manifest and checked
-RECORDING = False
-NEW_PARAMS = set()  # parameters not in the bank's fingerprints, reported in eval.json and eval.md
-SET = []  # --set overrides (section.key=value) applied to every scene; exempt from the fingerprint check
-
-
-def checked(sim, key):
-    m = sim.model
-    tensors = [m.rest, m.faces] + ([m.tets] if getattr(m, "tets", None) is not None else [])
-    mesh = hashlib.sha256(b"".join(t.detach().cpu().numpy().tobytes() for t in tensors)).hexdigest()[:16]
-    params = {s: {k: v for k, v in asdict(getattr(sim.config, s)).items() if k not in ("iterations", "cuda_graph")}
-              for s in ("material", "physics", "solver")}
-    found = {"mesh": mesh, "params": json.loads(json.dumps(params, default=str))}
-    if RECORDING:
-        FINGERPRINTS[key] = found
-        return sim
-    ref = FINGERPRINTS[key]
-    diffs = ["mesh"] if found["mesh"] != ref["mesh"] else []
-    exempt = {entry.split("=", 1)[0] for entry in SET}
-    diffs += [f"{s}.{k}: {ref['params'][s][k]} -> {v}" for s, d in found["params"].items() for k, v in d.items()
-              if k in ref["params"][s] and ref["params"][s][k] != v and f"{s}.{k}" not in exempt]
-    for s, d in found["params"].items():  # parameters the code added since: fine if their default is the old physics
-        NEW_PARAMS.update(f"{s}.{k}={v}" for k, v in d.items() if k not in ref["params"][s])
-    if diffs:
-        raise RuntimeError(f"scene '{key}' differs from the bank's ({'; '.join(diffs)}): the code changed since the "
-                           "bank was built; rebuild it (--make-bank) and re-score the baselines")
-    return sim
-
-
-def build(config, overrides, weights, K, eager=False):
-    plan, cfg, scene = load_plan_and_scene(BANK_DIR / "configs" / f"{config}.yaml", DEV,
-                                           [*overrides, *SET, f"solver.iterations={K}", f"solver.cuda_graph={not eager}"])
-    return checked(Simulation(plan, cfg, scene, weights), " ".join([config, *overrides])), cfg
-
-
-def freeze_configs():
-    names = {c for c, _, _ in BANK.values()} | {"sphere", "jelly", *SCENES}
-    (BANK_DIR / "configs").mkdir()
-    shutil.copy(ROOT / "config.yaml", BANK_DIR / "configs/config.yaml")
-    for name in names:
-        plan = yaml.safe_load((ROOT / "examples/configs" / f"{name}.yaml").read_text())
-        assert plan["base_config"] == "../../config.yaml", plan["base_config"]
-        plan["base_config"] = "config.yaml"
-        if "sequence" in plan:
-            plan["sequence"] = str((ROOT / "examples/configs" / plan["sequence"]).resolve())
-        (BANK_DIR / "configs" / f"{name}.yaml").write_text(yaml.safe_dump(plan, sort_keys=False))
-
-
-def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
-
-
-def git_head():
-    run = lambda *a: subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    return run("rev-parse", "--short", "HEAD") + ("-dirty" if run("status", "--porcelain", "--untracked-files=no") else "")
-
-
-def cleanup():
-    """Free dropped simulations and their GPU memory before the next build."""
-    gc.collect()
-    torch.cuda.empty_cache()
-
-
-def free_speed(sim):
-    return sim.state.velocity[~sim.model.pinned].norm(dim=1)
-
-
-# ---------------------------------------------------------------- state bank
-
-STICK_TABLE = ("stick_keys", "stick_coords", "stick_stamp", "stick_state")  # `Energy` tensors of the cloth-cloth stick points
-
-def snapshot(sim):
-    """Everything a restart needs: kinematic state plus the material state kept in the energy
-    (plastic bending state, static friction: stored collider slip and the table of cloth-cloth stick points).
-    The network history is not kept."""
-    energy, state = sim.solver.base_energy, sim.state
-    clone = lambda t: None if t is None else t.detach().cpu().clone()
-    return {"frame": state.frame, "positions": clone(state.positions), "velocity": clone(state.velocity),
-            "previous_velocity": clone(state.previous_velocity), "bending_state": clone(energy.bending_state),
-            "body_slip": clone(energy.body_slip), "rest": clone(sim.model.rest),
-            **{name: clone(getattr(energy, name)) for name in STICK_TABLE}}
-
-
-def restore(sim, snap):
-    """Put a bank snapshot into a freshly built (or reused) Simulation of the same scene. Energy state is written
-    in place: a captured step graph holds pointers to it. A new State object makes the solver re-prepare
-    (contacts, body planes) and start a fresh network history."""
-    if not torch.equal(sim.model.rest.cpu(), snap["rest"]):
-        raise RuntimeError("scene rebuilt differently from the bank (rest shape / vertex order)")
-    energy = sim.solver.base_energy
-    for name in ("bending_state", "body_slip"):
-        if (getattr(energy, name) is None) != (snap[name] is None):
-            raise RuntimeError(f"energy state {name} present in only one of bank / scene")
-        if snap[name] is not None:
-            getattr(energy, name).copy_(snap[name])
-    if "stick_keys" in snap:
-        for name in STICK_TABLE:
-            getattr(energy, name).copy_(snap[name])
-    else:  # a bank from before the per-pair stick points (per-vertex anchors): cloth-cloth contacts start unstuck
-        energy.clear_stick_points()
-    sim.state = State(snap["positions"].to(DEV), snap["velocity"].to(DEV),
-                      previous_velocity=snap["previous_velocity"].to(DEV), frame=snap["frame"])
-    sim.body = sim._scheduled_body = sim.scene.body_at(snap["frame"] * sim.dt)
-
-
-def make_bank(weights):
-    if BANK_DIR.exists() and any(BANK_DIR.iterdir()):
-        sys.exit(f"{BANK_DIR} exists; delete it to rebuild (every checkpoint must be scored on the same bank)")
-    BANK_DIR.mkdir(parents=True, exist_ok=True)
-    freeze_configs()
-    global RECORDING
-    RECORDING = True
-    manifest = {"weights": str(weights), "weights_sha256": sha256(weights), "K": BANK_K, "code": git_head(),
-                "scenes": {}, "fingerprints": FINGERPRINTS}
-    for name, (config, overrides, times) in BANK.items():
-        sim, _ = build(config, overrides, weights, BANK_K)
-        states, info = [], []
-        for t, what in times.items():
-            sim.advance(round(t / sim.dt) - sim.state.frame)
-            speed = free_speed(sim)
-            states.append(snapshot(sim))
-            info.append({"t": t, "frame": sim.state.frame, "what": what,
-                         "v_rms_mm_s": 1e3 * float(speed.square().mean().sqrt()),
-                         "edge_max": float(sim.model.edge_ratios(sim.state.positions).max())})
-            print(f"bank {name} t={t} {what}: v_rms {info[-1]['v_rms_mm_s']:.1f} mm/s", flush=True)
-        torch.save({"config": config, "overrides": overrides, "states": states}, BANK_DIR / f"{name}.pt")
-        manifest["scenes"][name] = {"config": config, "overrides": overrides, "states": info}
-        del sim
-        cleanup()
-    incline(weights, BANK_K, 40.0)  # record the fingerprints of what the checks and whole-scene runs build
-    for config, overrides in [("sphere", DRAPE), ("jelly", SWING), *[(s, []) for s in SCENES]]:
-        build(config, overrides, weights, BANK_K)
-        cleanup()
-    (BANK_DIR / "manifest.json").write_text(json.dumps(manifest, indent=1))
+def bank_snapshot(sim, snap):
+    """A snapshot of the bank (whole stick tables, no barrier load) in the form `restore` takes."""
+    commit = int(snap["stick_state"][0])
+    slots = (snap["stick_stamp"][commit & 1] == commit).nonzero().flatten()
+    load = sim.solver.base_energy.barrier_load
+    kept = ("frame", "positions", "velocity", "previous_velocity", "bending_state", "body_slip", "rest")
+    return {**{k: snap[k] for k in kept},
+            "barrier_load": None if load is None else torch.zeros_like(load).cpu(),
+            "stick": {"state": snap["stick_state"], "slots": slots, "keys": snap["stick_keys"][commit & 1, slots],
+                      "coords": snap["stick_coords"][commit & 1, slots]}}
 
 
 def residual_recorder(sim):
@@ -253,134 +355,47 @@ def run_window(sim, rows):
     return rows, bool(reason), reason
 
 
-def eval_bank(weights, K, eager=False, without=()):
-    manifest = json.loads((BANK_DIR / "manifest.json").read_text())
+def eval_bank(weights, K):
+    """Restart from every state of the bank and run WINDOW steps at K; the first BURN_IN let the network's history
+    settle, the rest are scored: mean over the steps of the residual (mean over free vertices of |g_i| / (m_i g)).
+    A window that blows up (non-finite, or an edge stretched > 4x) is left out of the means. Franka's windows are
+    chaotic (3-14x between runs): compare on `geomean_no_franka`."""
+    manifest = json.loads((BANK.dir / "manifest.json").read_text())
     out = {}
     for name in manifest["scenes"]:
-        if name in without:
+        if name in WITHOUT:
             continue
-        bank = torch.load(BANK_DIR / f"{name}.pt", weights_only=True)
-        sim, _ = build(bank["config"], bank["overrides"], weights, K, eager)  # one per scene, reused for its states
+        bank = torch.load(BANK.dir / f"{name}.pt", weights_only=True)
+        sim, _ = BANK.build(bank["config"], bank["overrides"], weights, K)  # one per scene, reused for its states
         recorded = residual_recorder(sim)
         states = []
         for snap, info in zip(bank["states"], manifest["scenes"][name]["states"]):
-            restore(sim, snap)
+            restore(sim, bank_snapshot(sim, snap))
             rows, blew, reason = run_window(sim, recorded)
-            scored = rows[BURN_IN:]
             states.append({"t": info["t"], "what": info["what"], "blowup": blew, "reason": reason,
-                           "residual": float(np.mean(scored)) if not blew else None, "per_step": rows})
+                           "residual": float(np.mean(rows[BURN_IN:])) if not blew else None})
             print(f"  K={K} {name} t={info['t']}: residual {states[-1]['residual']} {reason}", flush=True)
             if blew:  # do not reuse a simulation that diverged
                 del sim
                 cleanup()
-                sim, _ = build(bank["config"], bank["overrides"], weights, K, eager)
+                sim, _ = BANK.build(bank["config"], bank["overrides"], weights, K)
                 recorded = residual_recorder(sim)
         out[name] = states
         del sim
         cleanup()
-    good = [s["residual"] for v in out.values() for s in v if not s["blowup"]]
-    medians = [np.median(s["per_step"][BURN_IN:]) for v in out.values() for s in v if not s["blowup"]]
-    return {"states": out,
-            "mean": float(np.mean(good)), "geomean": float(np.exp(np.mean(np.log(good)))),
-            "geomedian": float(np.exp(np.mean(np.log(medians)))),
-            "per_scene": {n: float(np.mean([s["residual"] for s in v if not s["blowup"]] or [np.nan]))
-                          for n, v in out.items()},
+    good = lambda names: [s["residual"] for n in names for s in out.get(n, ()) if not s["blowup"]]
+    return {"states": out, "geomean": geomean(good(out)),
+            "geomean_no_franka": geomean(good([n for n in out if n != "franka"])),
+            "franka": geomean(good(["franka"])) if good(["franka"]) else None,
             "blowups": [f"{n}@{s['t']}" for n, v in out.items() for s in v if s["blowup"]]}
-
-
-# ---------------------------------------------------------------- checks with exact answers
-
-FRICTION, GRAVITY = 0.6, 9.81
-
-
-def incline(weights, K, angle_degrees):
-    """tests/test_friction.py::_incline: a 20 cm sheet dropped 3 mm onto a slab tilted about z; downhill is -x."""
-    plan, cfg, scene = load_plan_and_scene(
-        BANK_DIR / "configs/sphere.yaml", DEV,
-        ["scene.layers=1", "scene.side=0.2", "scene.resolution=21", "scene.layer_gap=0.004",
-         "scene.layer_rotation_step_degrees=0", f"material.friction={FRICTION}",
-         f"material.cloth_friction={FRICTION}", *SET, f"solver.iterations={K}"])
-    angle = math.radians(angle_degrees)
-    c, s = math.cos(angle), math.sin(angle)
-    rotation = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=DEV)
-    slab = trimesh.creation.box(extents=[4.0, 0.1, 4.0])
-    for _ in range(3):
-        slab = slab.subdivide()
-    slab.apply_translation([0.0, -0.05, 0.0])
-    slab_vertices = torch.tensor(slab.vertices, dtype=torch.float32, device=DEV) @ rotation.T
-    scene.body_faces = torch.tensor(slab.faces, dtype=torch.long, device=DEV)
-    scene.body_fn = lambda t: slab_vertices
-    flat = scene.rest.clone()
-    flat[:, 1] += 0.003 - flat[:, 1].min()
-    scene.positions = flat @ rotation.T
-    return checked(Simulation(plan, cfg, scene, weights), "incline"), torch.tensor([-c, -s, 0.0], device=DEV)
-
-
-def check_incline40(weights, K):
-    sim, downhill = incline(weights, K, 40.0)
-    sim.advance(90)
-    v1 = float(sim.state.velocity.mean(0) @ downhill)
-    sim.advance(90)
-    v2 = float(sim.state.velocity.mean(0) @ downhill)
-    a = math.radians(40.0)
-    return {"accel_ratio": (v2 - v1) / (90 * sim.dt) / (GRAVITY * (math.sin(a) - FRICTION * math.cos(a)))}
-
-
-def check_incline20(weights, K):
-    sim, downhill = incline(weights, K, 20.0)
-    sim.advance(150)
-    start = sim.state.positions.mean(0)
-    sim.advance(600)
-    return {"slip_um_2s": 1e6 * float((sim.state.positions.mean(0) - start) @ downhill)}
-
-
-def check_drape(weights, K):
-    """Single sheet onto the sphere (no rotation): free fall over the first 0.1 s, then v_rms in the last s of 8."""
-    sim, cfg = build("sphere", DRAPE, weights, K)
-    sim.advance(30)  # the sheet starts 0.1 m above the sphere: contact at 0.143 s
-    mass = sim.model.vertex_mass
-    vy = float((sim.state.velocity[:, 1] * mass).sum() / mass.sum())
-    row = {"freefall_v_ratio": vy / (-cfg.physics.gravity * 30 * sim.dt)}
-    for second in range(8):
-        acc = 0.0
-        for _ in range(30):
-            sim.advance(10)
-            acc += float(free_speed(sim).square().mean())
-    row["v_rms_last_mm_s"] = 1e3 * (acc / 30) ** 0.5
-    row["finite"] = bool(torch.isfinite(sim.state.positions).all())
-    return row
-
-
-def check_swing(weights, K):
-    """A 31x31 sheet pinned at two adjacent corners, released horizontal, 4 s (as in the iterations study)."""
-    sim, cfg = build("jelly", SWING, weights, K)
-    mass, g = sim.model.vertex_mass.double(), cfg.physics.gravity
-    side = float(sim.scene.rest[:, 0].max() - sim.scene.rest[:, 0].min())
-    unit = float(mass.sum()) * g * side / 2  # potential energy released when the sheet hangs straight down
-    ys, energy = [], []
-    for _ in range(1200):
-        terms = sim.advance(1, measure=True)
-        x, v = sim.state.positions.double(), sim.state.velocity.double()
-        ke = 0.5 * float((mass * v.square().sum(1)).sum())
-        pe = float((mass * x[:, 1]).sum()) * g
-        energy.append(ke + pe + float(terms["stretching"]) + float(terms["bending"]))
-        ys.append(float((mass * x[:, 1]).sum() / mass.sum()))
-    ys, energy = np.array(ys), np.array(energy)
-    low = ys.min()
-    peaks = [i for i in range(5, len(ys) - 5) if ys[i] == ys[i - 5:i + 6].max() and ys[i] - low > 0.05 * (0.5 - low)]
-    return {"return_height": float((ys[peaks[0]] - low) / (0.5 - low)) if peaks else None,
-            "energy_rises": int((np.diff(energy) > 1e-7 * unit).sum())}
-
-
-CHECKS = {"incline40": check_incline40, "incline20": check_incline20, "drape": check_drape, "swing": check_swing}
 
 
 # ---------------------------------------------------------------- whole scenes
 
 def run_scene(weights, K, name):
     """An example scene to its end, measured at its check_stride like infer.py's metrics.jsonl."""
-    sim, _ = build(name, [], weights, K)
-    plan, scene, state = sim.plan, sim.scene, sim.state
+    sim, _ = STATES.build(name, [], weights, K)
+    plan, scene = sim.plan, sim.scene
     steps = plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / sim.dt + 1e-7)))
     edge_max, depth = 0.0, 0.0
     row = {"steps": steps}
@@ -396,111 +411,207 @@ def run_scene(weights, K, name):
     return row
 
 
-# ---------------------------------------------------------------- report
+# ---------------------------------------------------------------- report and comparison
 
-def table(result):
-    Ks = result["iterations"]
-    res = result["by_K"]
-    lines = []
+def flat(manifest, run, K, cases):
+    """One run's comparable numbers at K: {row: (value, "log" | "lin")}; the step rows from `cases` only."""
+    rows = {}
+    if "step" in run:
+        rows.update({f"step: {label}": (row["err_um"], "log")
+                     for label, row in step_rows(manifest, run["step"], K, cases).items()})
+    if "checks" in run:
+        checks = run["checks"][str(K)]
+        for name, (_, values) in CHECKS.items():
+            rows.update({label: (checks.get(name, {}).get(key), kind) for key, (label, _, _, kind) in values.items()})
+        rows.update({label: (checks[key], kind) for key, (label, _, _, kind) in WORST.items()})
+    if "bank" in run:
+        bank = run["bank"][str(K)]
+        rows.update({"bank residual, geomean without franka": (bank["geomean_no_franka"], "log"),
+                     "bank residual, franka": (bank["franka"], "log"),
+                     "bank residual, geomean of all states": (bank["geomean"], "log")})
+    return rows
 
-    def line(label, fn):
-        cells = []
-        for k in Ks:
-            try:
-                cells.append(fn(res[str(k)]))
-            except (KeyError, TypeError, IndexError):
-                cells.append("–")
-        if any(c != "–" for c in cells):
-            lines.append(f"| {label} | " + " | ".join(cells) + " |")
 
+def table(header, Ks, rows):
+    """Markdown table; rows = {label: [cell per K]}."""
+    lines = [f"| {header} | " + " | ".join(f"K={k}" for k in Ks) + " |", "|---|" + "---|" * len(Ks)]
+    return "\n".join(lines + [f"| {label} | " + " | ".join(cells) + " |" for label, cells in rows.items()])
+
+
+def report(result, manifest):
+    """eval.md of a scoring: the first run's numbers."""
+    Ks, run = result["iterations"], result["runs"][0]
+    text = [f"`{Path(result['weights']).name}` (sha256 {result['weights_sha256']}), code {result['code']}, engine "
+            f"{result['engine']}"
+            f"{'' if result['engine'] == manifest['engine'] else ' (the states were built on ' + manifest['engine'] + ')'}"
+            f"{''.join(f', --set {s}' for s in result['set'])}; {len(result['runs'])} run(s), the first shown; "
+            f"seconds per part: {run['seconds']}"
+            f"{'; parameters newer than the frozen scenes: ' + ', '.join(result['new_params']) if result['new_params'] else ''}"]
     g = lambda v: f"{v:.3g}"
-    line("**bank residual, geomean of states** [vertex weights]", lambda r: g(r["bank"]["geomean"]))
-    line("bank residual, geomean of per-state step medians", lambda r: g(r["bank"]["geomedian"]))
-    line("bank residual, mean of states", lambda r: g(r["bank"]["mean"]))
-    for name in BANK:
-        line(f"bank: {name}", lambda r, n=name: g(r["bank"]["per_scene"][n]))
-    line("bank windows blown up", lambda r: ", ".join(r["bank"]["blowups"]) or "0")
-    line("40° slide: acceleration / exact", lambda r: f"{r['checks']['incline40']['accel_ratio']:.3f}")
-    line("20° hold: slip in 2 s [µm]", lambda r: f"{r['checks']['incline20']['slip_um_2s']:.2f}")
-    line("free fall 0.1 s: v / (g t)", lambda r: f"{r['checks']['drape']['freefall_v_ratio']:.4f}")
-    line("swing: first return height / drop", lambda r: f"{r['checks']['swing']['return_height']:.3f}")
-    line("swing: steps with energy rise (of 1200)", lambda r: str(r["checks"]["swing"]["energy_rises"]))
-    line("drape 1 layer: v_rms last s of 8 [mm/s]", lambda r: f"{r['checks']['drape']['v_rms_last_mm_s']:.3f}")
+    if "step" in run:
+        by_K = [step_rows(manifest, run["step"], K) for K in Ks]
+        cell = lambda row: f"{100 * row['share']:.3g} %" if row["share"] is not None else f"{row['err_um']:.2g} µm"
+        text.append(table("one step: error left, % of the start guess's (µm where the start guess is the answer)",
+                          Ks, {label: [cell(rows[label]) for rows in by_K] for label in by_K[0]}))
+        text.append(table("one step: share of the error that is long-wave [%]", Ks,
+                          {label: [f"{100 * rows[label]['long']:.0f}" for rows in by_K] for label in by_K[0]}))
+        text.append(table("one step: residual [vertex weights]", Ks,
+                          {label: [g(rows[label]["res"]) for rows in by_K] for label in by_K[0]}))
+    if "checks" in run:
+        by_K = [check_rows(run["checks"][str(K)]) for K in Ks]
+        cell = lambda value, passes: ("–" if value is None else g(value)) + (" ok" if passes else " FAIL")
+        text.append(table("behaviour check (pass band in CHECKS)", Ks,
+                          {label: [cell(*rows[label]) for rows in by_K] for label in by_K[0]}))
+    if "bank" in run:
+        bank = [run["bank"][str(K)] for K in Ks]
+        rows = {"bank residual, geomean without franka": [g(b["geomean_no_franka"]) for b in bank],
+                "bank residual, franka": ["–" if b["franka"] is None else g(b["franka"]) for b in bank],
+                "bank residual, geomean of all states": [g(b["geomean"]) for b in bank],
+                "bank windows blown up": [", ".join(b["blowups"]) or "0" for b in bank]}
+        text.append(table("old score [vertex weights]", Ks, rows))
+    if "scenes" in run:
+        cell = lambda s: ("ok" if s["completes"] else f"FAIL@{s['reached']}") + f" {s['edge_max']:.2f} / {s['depth_mm']:.1f}"
+        text.append(table("scene: completes, max stretch / depth [mm]", Ks,
+                          {name: [cell(run["scenes"][str(K)][name]) for K in Ks] for name in SCENES}))
+    return "\n\n".join(text)
+
+
+# Two-sided 99 % points of Student's t by degrees of freedom: how many sigma a difference must exceed when sigma
+# itself comes from that few repeats (3 from 10 degrees on).
+T99 = {1: 63.7, 2: 9.92, 3: 5.84, 4: 4.60, 5: 4.03, 6: 3.71, 7: 3.50, 8: 3.36, 9: 3.25}
+
+
+def compare(directories):
+    """Every scoring against the first: ratio (log rows) or `baseline -> value` (lin rows) per row and K, from the
+    means over each one's runs; `*` = beyond the baseline's run-to-run noise at 99 % (it needs >= 2 runs; the
+    checks, one number per run, need 5 or more to resolve much). Step rows are taken over the cases both scored."""
+    manifest = json.loads((es.STATES_DIR / "manifest.json").read_text())
+    results = [json.loads((Path(d) / "eval.json").read_text()) for d in directories]
+    base = results[0]
+    transform = lambda value, kind: math.log(value) if kind == "log" else value
+    g = lambda v: f"{v:.3g}"
+
+    def numbers(result, K, cases=None):
+        """{row: (kind, [transformed value per run])}; rows a run lacks (None) are left out."""
+        runs = [flat(manifest, run, K, cases) for run in result["runs"]]
+        return {label: (kind, [transform(run[label][0], kind) for run in runs])
+                for label, (_, kind) in runs[0].items() if all(run[label][0] is not None for run in runs)}
+
+    def noise(K, cases=None):
+        """{row: (sigma of one run, its degrees of freedom)} of the baseline at K. A step row's from the variances
+        of its cases over the runs: the cases are measured independently, so a row of n cases has n times the
+        degrees of freedom of a single number."""
+        runs = base["runs"]
+        out = {label: (float(np.std(values, ddof=1)), len(runs) - 1) for label, (_, values) in numbers(base, K, cases).items()}
+        step = [run["step"] for run in runs if "step" in run]
+        for label, (weights, _) in step_weights(manifest, set(step[0]) if cases is None else cases).items() if step else ():
+            variance = {name: float(np.var([math.log(s[name][str(K)]["err_um"]) for s in step], ddof=1)) for name in weights}
+            out[f"step: {label}"] = (math.sqrt(sum(weight ** 2 * variance[name] for name, weight in weights.items())),
+                                     len(weights) * (len(runs) - 1))
+        return out
+
+    print(f"baseline: {directories[0]} ({base['weights']}, code {base['code']}{''.join(' --set ' + s for s in base['set'])}), "
+          f"{len(base['runs'])} runs")
+    if len(base["runs"]) > 1:
+        rows = {}
+        for K in base["iterations"]:
+            kinds = numbers(base, K)
+            for label, (sigma, _) in noise(K).items():
+                rows.setdefault(label, []).append(f"{100 * sigma:.1f} %" if kinds[label][0] == "log" else g(sigma))
+        rows = {label: cells for label, cells in rows.items() if len(cells) == len(base["iterations"])}
+        print("\n" + table("run-to-run noise of the baseline, 1 sigma (% of the value; absolute for the checks without %)",
+                           base["iterations"], rows))
+    for directory, result in zip(directories[1:], results[1:]):
+        Ks = [K for K in base["iterations"] if K in result["iterations"]]
+        cases = set(base["runs"][0].get("step", ())) & set(result["runs"][0].get("step", ()))
+        rows = {}
+        for K in Ks:
+            ours, theirs = numbers(result, K, cases), numbers(base, K, cases)
+            sigmas = noise(K, cases) if len(base["runs"]) > 1 else {}
+            for label, (kind, values) in ours.items():
+                if label not in theirs:
+                    continue
+                a, b = theirs[label][1], values
+                difference = float(np.mean(b) - np.mean(a))
+                sigma, freedom = sigmas.get(label, (math.inf, 1))
+                if kind == "log":  # three repeats can agree to 0.1 % by chance; no ratio within 1-2 % is marked
+                    sigma = max(sigma, 0.005)
+                beyond = abs(difference) > T99.get(freedom, 3.0) * sigma * math.sqrt(1 / len(a) + 1 / len(b))
+                cell = f"{math.exp(difference):.3g}" if kind == "log" else f"{g(np.mean(a))} → {g(np.mean(b))}"
+                rows.setdefault(label, []).append(cell + (" *" if beyond else ""))
+        rows = {label: cells for label, cells in rows.items() if len(cells) == len(Ks)}
+        print(f"\n{directory} ({result['weights']}, code {result['code']}{''.join(' --set ' + s for s in result['set'])}), "
+              f"{len(result['runs'])} runs" + ("" if result["engine"] == base["engine"] else
+                                                f"; engine {result['engine']}, NOT the baseline's {base['engine']}"))
+        print(table("ratio to the baseline (step, bank, speeds) or baseline → value; * = beyond its noise", Ks, rows))
+
+
+def make_states():
+    if es.STATES_DIR.exists() and any(es.STATES_DIR.iterdir()):
+        sys.exit(f"{es.STATES_DIR} exists; delete it to rebuild (then every baseline must be re-scored)")
+    STATES.freeze(sorted({spec["config"] for spec in es.SCENES.values()} - {"incline"} | {"sphere", "jelly", "cup", *SCENES}))
+    manifest = es.make_states(STATES)
+    eval_checks(RELEASED, 15)  # records the fingerprints of what the checks and the whole-scene runs build
     for name in SCENES:
-        def cell(r, n=name):
-            s = r["scenes"][n]
-            head = "ok" if s["completes"] else f"FAIL@{s['reached']}"
-            return f"{head} {s['edge_max']:.2f} / {s['depth_mm']:.1f}"
-        line(f"{name}: completes, max stretch / depth [mm]", cell)
-    header = "| metric | " + " | ".join(f"K={k}" for k in Ks) + " |\n|---|" + "---|" * len(Ks)
-    return header + "\n" + "\n".join(lines)
+        STATES.build(name, [], RELEASED, 15)
+        cleanup()
+    (es.STATES_DIR / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", type=Path, default=RELEASED)
-    p.add_argument("--iterations", default="5,8,10,15,30")
+    p.add_argument("--iterations", default="5,8,15,30")
     p.add_argument("--out", type=Path)
-    p.add_argument("--quick", action="store_true", help=f"K {QUICK['iterations']} (unless --iterations is given), "
-                   f"bank + {QUICK['checks']} + {QUICK['scenes']}")
-    p.add_argument("--parts", default="bank,checks,scenes")
-    p.add_argument("--eager", action="store_true", help="bank on the eager solver path (solver.cuda_graph=false)")
-    p.add_argument("--without", default="", help="bank scenes to leave out, e.g. trampoline: its optimizer groups "
-                   "need the fused network, which a network with a coarse level does not have")
-    p.add_argument("--make-bank", action="store_true")
+    p.add_argument("--parts", default="step,checks", help="of step, checks, bank, scenes")
+    p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
                    help="override for every scene (e.g. solver.initialization=extrapolated); repeatable")
+    p.add_argument("--without", default="", help="scenes (of the state set, the bank) and checks to leave out, e.g. "
+                   "trampoline: its optimizer groups need the fused network, which one with a coarse level lacks")
+    p.add_argument("--compare", nargs="+", type=Path, metavar="DIR", help="with one DIR: its eval.md again, from "
+                   "its eval.json (after a change of the tables or the pass bands)")
+    p.add_argument("--make-states", action="store_true")
     a = p.parse_args()
-    SET.extend(a.set)
+    torch.set_grad_enabled(False)
+    if a.compare and len(a.compare) == 1:
+        result = json.loads((a.compare[0] / "eval.json").read_text())
+        text = report(result, json.loads((es.STATES_DIR / "manifest.json").read_text()))
+        (a.compare[0] / "eval.md").write_text(text + "\n")
+        return print(text)
+    if a.compare:
+        return compare(a.compare)
+    if a.make_states:
+        return make_states()
+    es.SET.extend(a.set)
+    WITHOUT.extend(a.without.split(","))
     weights = a.weights.resolve()
-    if a.make_bank:
-        make_bank(weights)
-        return
     Ks = [int(k) for k in a.iterations.split(",")]
-    if a.quick and "--iterations" not in sys.argv:
-        Ks = QUICK["iterations"]
-    checks = QUICK["checks"] if a.quick else list(CHECKS)
-    scenes = QUICK["scenes"] if a.quick else SCENES
     parts = a.parts.split(",")
-    out = a.out or ROOT / "out/eval" / weights.stem
+    out = a.out or MAIN / "out/eval" / weights.stem
     out.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads((BANK_DIR / "manifest.json").read_text())
-    FINGERPRINTS.update(manifest["fingerprints"])
-    result = {"weights": str(weights), "weights_sha256": sha256(weights), "code": git_head(),
-              "bank": {"weights_sha256": manifest["weights_sha256"], "K": manifest["K"], "code": manifest["code"]},
-              "window": WINDOW, "burn_in": BURN_IN, "quick": a.quick, "eager": a.eager, "set": SET, "iterations": Ks,
-              "by_K": {}, "seconds": {}}
-    started = time.monotonic()
-    for K in Ks:
-        r = result["by_K"][str(K)] = {}
-        t0 = time.monotonic()
-        if "bank" in parts:
-            r["bank"] = eval_bank(weights, K, a.eager, a.without.split(","))
-        if "checks" in parts:
-            r["checks"] = {}
-            for c in checks:
-                r["checks"][c] = CHECKS[c](weights, K)
-                print(f"K={K} {c}: {r['checks'][c]}", flush=True)
-                cleanup()
-        if "scenes" in parts:
-            r["scenes"] = {}
-            for name in scenes:
-                r["scenes"][name] = run_scene(weights, K, name)
-                print(f"K={K} {name}: {r['scenes'][name]}", flush=True)
-                cleanup()
-        result["seconds"][str(K)] = round(time.monotonic() - t0, 1)
-        (out / "eval.json").write_text(json.dumps(result, indent=1))  # partial results survive a crash
-    result["seconds"]["total"] = round(time.monotonic() - started, 1)
-    result["new_params"] = sorted(NEW_PARAMS)
-    text = table(result)
+    manifest = json.loads((es.STATES_DIR / "manifest.json").read_text())
+    result = {"weights": str(weights), "weights_sha256": sha256(weights), "code": git_head(), "engine": es.engine(),
+              "set": es.SET, "without": WITHOUT, "iterations": Ks, "states_engine": manifest["engine"], "runs": []}
+    for _ in range(a.repeats):
+        run = {"seconds": {}}
+        for part in parts:
+            started = time.monotonic()
+            if part == "step":
+                run["step"] = eval_step(weights, Ks, manifest)
+            elif part == "checks":
+                run["checks"] = {str(K): eval_checks(weights, K) for K in Ks}
+            elif part == "bank":
+                run["bank"] = {str(K): eval_bank(weights, K) for K in Ks}
+            elif part == "scenes":
+                run["scenes"] = {str(K): {name: run_scene(weights, K, name) for name in SCENES} for K in Ks}
+            run["seconds"][part] = round(time.monotonic() - started, 1)
+        result["runs"].append(run)
+        (out / "eval.json").write_text(json.dumps(result, indent=1))  # finished runs survive a crash
+    result["new_params"] = sorted(es.NEW_PARAMS)
     (out / "eval.json").write_text(json.dumps(result, indent=1))
-    head = (f"`{weights.name}` (sha256 {result['weights_sha256']}), code {result['code']}, bank by "
-            f"{manifest['weights_sha256']} at K={manifest['K']}; window {WINDOW} steps, first {BURN_IN} unscored"
-            f"{', eager path' if a.eager else ''}{', quick' if a.quick else ''}"
-            f"{''.join(f', --set {s}' for s in SET)}; {result['seconds']['total']:.0f} s"
-            f"{'; parameters newer than the bank: ' + ', '.join(result['new_params']) if NEW_PARAMS else ''}\n\n")
-    (out / "eval.md").write_text(head + text + "\n")
-    print(head + text)
+    (out / "eval.md").write_text(report(result, manifest) + "\n")
+    print(report(result, manifest))
 
 
 if __name__ == "__main__":

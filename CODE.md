@@ -27,13 +27,14 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, graph_streams, collider_barrier, coarse) — plain-python tests (no pytest
+  train_bounds, graph_streams, collider_barrier, coarse, eval_states) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
     `--tag=-x --extra=" --set a.b=c"` for variants.
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
-  - `eval_network.py` — checkpoint scorecard (see "Network evaluation").
+  - `eval_network.py` — scores a checkpoint or an engine change and compares scorings; `eval_states.py` — its
+    saved states with their converged steps, and the one-step score (see "Network evaluation").
   - `residual_anatomy.py` — one step taken apart against its converged solution (see "What limits convergence").
   - `model_dynamics.py` — dynamics checks (free flight, pendulum, elastic modes, spin, energy, mass) as a
     measured-vs-theory table: engine at K = 15…120 against its own float64 reference (same model, converged
@@ -55,7 +56,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams collider_barrier coarse; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams collider_barrier coarse eval_states; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -539,27 +540,185 @@ Measured alone on the GPU, alternating old/new: late regime (resumed at 500k) 16
 lagging any check by a step, pipelining the next step's selection (generator order). Resets cost ~5 ms each
 (SMPL posing ~4 ms of small ops), ~27 % of the early step, ~4 % late.
 
-## Network evaluation (`bench/eval_network.py`, ours)
+## Network evaluation (`bench/eval_network.py`, `bench/eval_states.py`, ours)
 
-A scorecard to compare checkpoints on identical conditions; `out/eval/<checkpoint>/eval.{md,json}`.
-Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + slide + swing + crumple) ~100 s.
-`--without trampoline` leaves bank scenes out (a network without fused kernels cannot run optimizer groups).
-- State bank `ext/eval_bank/` (`--make-bank`, once): 30 snapshots of 6 scenes (single and 5-layer drape,
-  crumple, trampoline, franka, jump) at free fall / impact / sliding / squeeze / rest, from the released
-  network at K = 60. A snapshot = positions, velocity, previous velocity, frame, plus the state kept in `Energy`
-  (plastic `bending_state`, stick `body_slip` and the `stick_*` table tensors, written in place: the graph
-  holds their pointers). The bank on disk was rebuilt at f71d00b and carries live stick points (the one from
-  before the stick points and the new ball mesh is `ext/eval_bank_fcf52f0`; scores on the two are not
-  comparable). Not the network history: each checkpoint starts its own and
-  gets 10 unscored steps, then 20 scored. Restart = rebuild the scene, put a new `State` in `Simulation`.
-  Checked: restored + history reproduces the continued run to the run-to-run noise; dropping stick or plastic
-  state does not.
-- Score: end-of-step |g_i| / (m_i g) over free vertices, read on the graph path by wrapping
-  `Solver._finalize_resident` / `finish` with one measured step per `advance`. Eager path and a fresh build per
-  state agree to the run-to-run spread (2–3 % per state). Use the geomean over states: identical runs moved it
-  0.5–12 % (franka's windows and the drape's first-contact step vary 3–14×); geomean of per-step medians 1–4 %.
-- Scene YAMLs are frozen into the bank (`configs/`) and every build is fingerprinted (mesh, resolved
-  parameters) against it; the code is not frozen, so compare checkpoints scored with the same commit.
+One command judges a checkpoint or an engine change. It scores the code it is run from (any worktree); weights,
+the state set and the baselines are the main checkout's (found through git, no path to set up).
+```
+bench/eval_network.py --weights CKPT --out DIR [--repeats N] [--iterations 5,8,15,30] [--parts step,checks]
+                      [--set solver.initialization=extrapolated] [--without trampoline]
+bench/eval_network.py --compare out/eval/v3/train-1m DIR [DIR ...]   # ratios; * = beyond the baseline's noise
+bench/eval_network.py --compare DIR                                  # DIR/eval.md again, from its eval.json
+bench/eval_network.py --make-states                                  # the state set, once per change of physics
+```
+Alone on a GPU, K = 5, 8, 15, 30: `step` 48–49 s, `checks` 92–94 s. `DIR/eval.json` holds every run and case.
+
+**One-step accuracy** (`step`): what networks and solver changes are compared on. For saved states, ONE time
+step at K iterations against x*, the positions that step converges to, as the rms distance of the free vertices
+[µm] and as the share of the start guess's distance that is left ("51 %" = half of the correction the step
+needed is still missing). The residual, the old score, is reported next to it and sees little of this (it is
+54–90 % short-wave, the leftover error long-wave), and so is the long-wave share of the error.
+- State set `ext/eval_states_v3/` (9 min to build; 340 MB; `--make-states`, from the 1M network at K = 60):
+  77 cases, each 7 consecutive states. Cloth at tri_ke 10 / 100 / 300 (tri_ka = 2 tri_ke): a sheet draped on
+  the sphere (free fall, first touch, impact, sliding with folds, rest), a small sheet on top of it (impact,
+  slide, rest, kick), the pinned swing (falling, rising; at rest; kicked), a sheet sliding down the 40° slope,
+  5 stacked sheets (touch, impact, draping, sphere turning, hold). Once each: `trampoline` (cloth + tets, 5),
+  `crumple` (plastic, 5), `jump` (garment on a dancer, 3), `franka` (5), `can` (2). Rows of the table are
+  groups, stiffness × phase (`ke100 smooth`, …), all moving or all at rest (start guess < 5 µm from x*: read
+  µm there, the share means nothing); "ke10 / ke100 / ke300" and "all" are geomeans over the moving groups
+  (not franka, not plastic). "all" hides trade-offs between stiffnesses and everything at rest.
+- x* is a property of the state, computed at build time by solvers that share no path: 400 iterations of the
+  1M and of the released network and, where the float64 `Mirror` of `residual_anatomy.py` models the step
+  (cloth without self-contact: 36 cases), Newton on it. Known to the distance between the two that agree
+  best: 0.01–0.09 µm at tri_ke 10, 0.03–0.4 at 100, 0.1–2.5 at 300, which in motion is 0.02 / 0.1 / 0.3 % of
+  the start guess's distance (medians; worst 5 %), 3–4 % for trampoline, garment and franka, 8 % for crumple
+  (≤ 10 % required, else the step is not scored). A snapshot holds everything of the step:
+  positions, velocities, plastic rest angles, collider slip, the live cloth-cloth stick points, the load the
+  barrier carried in the last iteration; contacts are detected anew, collider pose and pins follow from the
+  frame. A snapshot put back after the simulation moved on gives the step to the noise of repeating it at
+  once (rms 0.04 µm at K = 5, 0.07 at 15; largest vertex 0.2–0.3 and 0.6–1.5 µm), and not without its stick
+  points (`tests/test_eval_states.py`). Scoring first checks that x* still solves the step (the engine's
+  residual at it) and stops if not: the physics changed, rebuild the set and re-score the baselines.
+- No x*, so not scored: the `can` (400 iterations of either network leave a residual of 8–19 vertex weights:
+  its stiff plastic shell does not converge), franka's "carried fast" and "stretched" (cloth dragged by the
+  gripper: residual 2–94), and 7 single steps of 5 more cases where the two networks differ by 10–30 % of
+  the correction (one with both at the residual floor, a stack sliding on the turning sphere: more than one
+  answer). So franka has 2 moving cases left and is no group to judge by. tri_ke 1000 was not tried. Not in the
+  set either: `rigid-trampoline` (its deformable step is the plain solver's and could be scored, but a
+  snapshot would have to hold the MuJoCo state; not done) and the co-simulated body scenes (`DeformableBody`,
+  `JointBody` step differently: no `prepare` / `iterate` to score one step with).
+- The network's history decides as much as the network: a K = 60 history at a K = 5 step gives 2–4× the error
+  of the network's own (drape impact 108 vs 26 µm), a cold one 18 µm instead of 0.03 at rest. So a candidate
+  first solves the 3 states before the 4 measured ones at its K, each from its saved state (its errors do not
+  move the states, x* stays valid), carrying only its history, which starts as the generator's. Measured on
+  3 scenes, both networks: 3 such steps give the error of 10, or of 10 from a cold history, to 1–5 % (drape
+  impact at K = 5: ±20 %); starting from the released network's own K = 60 history instead of the 1M's: ≤ 5 %,
+  but +50 % for that impact at K = 5 (+15–40 % at K = 8).
+  Letting the candidate run free before the measured step instead moves it off the saved states: the kick's
+  error then depends on how long it rested (38 → 99 µm from 3 to 10 steps at K = 8). The step 2 after a first
+  touch at K = 5 moves 2–3× with any detail of the history, hence 4 measured steps per case, not 1.
+- Repeatability, 1 σ of one run (released network, 3 runs): "all" 0.2 / 1.0 / 1.0 / 2.1 % at K = 5 / 8 / 15 /
+  30, ke100 and ke300 0.1–0.3 % at K ≤ 8 and 1.2–2.7 % above, ke10 0.7 / 3.3 / 2.8 / 6.6 % (from K = 15 soft
+  cloth is at the float32 floor: 0.3–2 µm errors made of 0.1 µm noise). With one fixed history a step repeats
+  to 3 digits at K ≤ 8: the noise is float noise in the warm-up, amplified.
+- On the eager path (`Solver.prepare` + `iterate`), one step at a time; the captured graph's own prepare is
+  only exercised by the checks. What one step cannot see: energy gain, drift, not coming to rest, and the
+  states a low-K run gets itself into (the saved ones come from K = 60). The checks are for those.
+
+**Behaviour checks** (`checks`), closed loop on the graph path, each tied to a failure we have had. Pass band =
+around the converged engine's value (K = 60), wide enough for the spread at K = 30; values of the released
+network at K = 5 / 8 / 15 / 30 (4–5 runs) / 60 (2 runs):
+
+| check | catches | band | 5 | 8 | 15 | 30 | 60 |
+|---|---|---|---|---|---|---|---|
+| 40° slide, acceleration / exact | sluggish, under-solved sliding | 0.97–1.02 | 0.55–0.56 | 0.71–0.72 | 0.91–0.92 | 0.98 | 1.00 |
+| swing, steps with an energy rise (of 1200) | energy gained by an inexact solve | 0 | 209–228 | 85–90 | 0 | 0 | 0 |
+| swing, first return height / drop | the same, as damping | 0.77–0.81 | 0.70 | 0.72 | 0.78 | 0.79 | 0.79 |
+| swing at tri_ke 100, energy rises | the step scale gaining energy on stiff cloth | 0 | 421–539 | 486–504 | 376–464 | 241–263 | 40–42 |
+| swing at tri_ke 100, return height | | 0.76–0.79 | 1.12–1.17 | 1.01–1.07 | 0.58–0.61 | 0.69 | 0.75 |
+| drape, v_rms in the last s of 8 [mm/s] | cloth that does not rest | < 0.05 | 0.029–0.033 | 0.028–0.029 | 0.012–0.014 | 0.011–0.013 | 0.011–0.012 |
+| cup, v_rms 2 s after its end [mm/s] | the same, plastic | < 1 | 3.4–22 | 4.6–14 | 1.3–2.5 | 0.21–0.37 | 0.32–0.40 |
+| crumple, v_rms in the last s of 10 [mm/s] | the same, crushed ball | < 1.5 | 0.8–2.4 | 0.3–1.3 | 0.06–2.6 | 0.17–1.1 | 0.33–0.38 |
+| can, speed of its centre of mass at 5.3–6.3 s [mm/s] | the released can speeding up along the ground | < 30 | 18–28 | 19–41 | 6–14 | 11–14 | 6 |
+| trampoline, share of the ball's fall recovered | balls bouncing too little | 0.93–0.96 | 0.69–0.71 | 0.73–0.75 | 0.84–0.86 | 0.92 | 0.945–0.947 |
+| largest edge stretch / collider depth [mm] in all of them | blow-ups, tunnelling | < 3.2 / < 1 | 2.7–2.8 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 |
+
+So the released network at its usual K = 15 fails slide, cup and trampoline, and the stiff swing at every K up
+to 60: that swing (two corners pinned, released horizontal) is clean only from K = 120 for either network (0
+rises, return 0.773–0.777 at K = 120 and 240; the 1M network at K = 60: 31 rises, 0.759). The crumple check is
+weak: 40× between runs at K = 15, one FAIL means little. The slow ones: crumple (8 s at K = 30), drape (6), can
+(5), cup (5); the rest ≤ 4 s each.
+
+**Comparing** (`--compare BASELINE DIR…`): per row and K the ratio to the baseline (step rows, speeds) or
+`baseline → value`, with `*` where the difference is beyond the baseline's run-to-run noise at 99 %. The noise
+of a step row is pooled from its cases' variances over the baseline's repeats (independent measurements, so 3
+repeats suffice); a check is one number per run and needs ≥ 5 repeats to resolve anything (Student's t).
+`eval.json` records the `engine` (hashes of the committed `nedo/`, `examples/scenes.py`, `infer.py`):
+scorings with the same engine are comparable whatever else was committed since; `--compare` says when they
+are not.
+
+Baselines, `out/eval/v3/` (engine cfee9dc-baf2aa3-a89c278, i.e. master 9107e6c), error left [%] at K = 5 / 8 /
+15 / 30:
+
+| scoring | all | ke10 | ke100 | ke300 |
+|---|---|---|---|---|
+| released `2026-12-08` (3 runs) | 51.5 / 28.8 / 9.5 / 2.2 | 32.6 / 10.5 / 1.56 / 0.098 | 55.9 / 38.4 / 15.1 / 4.2 | 79.3 / 59.4 / 30.6 / 14.2 |
+| `train-1m` (2 runs) | 49.9 / 26.2 / 8.9 / 1.9 | 30.9 / 8.9 / 1.48 / 0.084 | 53.6 / 34.9 / 13.5 / 3.5 | 78.9 / 57.0 / 28.6 / 12.8 |
+| `train-1m-seed2` (step only) | 51.1 / 28.5 / 10.8 / 2.3 | 32.8 / 10.8 / 2.67 / 0.166 | 55.7 / 37.3 / 14.1 / 3.7 | 78.2 / 57.9 / 29.5 / 12.6 |
+| `train-1m-seed3` (step only) | 51.7 / 27.7 / 9.2 / 1.9 | 33.6 / 10.0 / 1.53 / 0.088 | 55.3 / 35.8 / 14.1 / 3.4 | 79.3 / 58.8 / 30.5 / 12.4 |
+| older release `2026-12-05` | 53.2 / 31.7 / 12.5 / 2.8 | 35.5 / 14.1 / 3.27 / 0.19 | 57.7 / 40.0 / 17.4 / 5.0 | 80.6 / 60.2 / 32.2 / 15.0 |
+| `train-1m-extrapolated` (`--set solver.initialization=extrapolated`) | 27.6 / 14.0 / 4.9 / 1.2 | 12.4 / 3.4 / 0.65 / 0.058 | 31.0 / 19.2 / 7.0 / 1.7 | 55.4 / 39.2 / 19.0 / 8.4 |
+
+Also there: `2026-12-08-K60` (the checks at K = 60), `bank/<network>` (the old score on this engine),
+`ft2-control` and `ft2-coarse4` (a fine-tuned control and a two-level network, `--without trampoline`).
+By group, released network: smooth motion is what stiffness costs (ke10 / ke100 / ke300 smooth: 26 / 74 / 94 %
+left at K = 5, 1.8 / 33 / 65 % at 15, 0.1 / 13 / 44 % at 30; closing 16 / 32 / 72 % at K = 5 and 0.3 / 8 / 20 %
+at 15), the first step after rest is the worst soft-cloth case at low K (kick 65 / 23 / 2 %), stacks 43–64 %
+→ 5–23 % (K = 5 → 15), trampoline 56 / 41 / 26 / 14 %, garment 38 / 20 / 7 / 3 %. Crumple hardly converges
+within a step (93 / 89 / 80 / 65 %). Franka's two cases end farther from x* than the start guess at its scene's
+K = 5 (114 %; 121 % at 8, 32 % at 15). 44–50 % of the error's power is long-wave ("all"), 62–70 % on ke100 and
+ke300 smooth.
+
+How much to believe a difference:
+- Scoring noise: above, 0.2–2 % on "all", 0.1–1.4 % on ke100 / ke300 up to K = 15.
+- Training noise is larger. Seeds 2 and 3 of the 1M recipe over seed 1: ke100 0.96–1.07, ke300 0.97–1.06;
+  "all" 1.03 / 1.09 / 1.21 / 1.23 and 1.04 / 1.05 / 1.04 / 0.98. Seed 2's excess is one thing, the
+  first step after rest on soft cloth (ke10 kick 2.0 / 8.7 / 16× at K = 8 / 15 / 30, rest rows 1.4–2.0×; its
+  moving rows 0.81–1.13): a geomean counts 0.06 → 1 µm like 60 → 1000. So: a recipe has to beat ~7 % on the
+  ke100 / ke300 rows; read ke10 from K = 15 on group by group, it is about errors below 2 µm.
+- The checks need several runs per side: cup, crumple and can move 10–140 % (1 σ of the log) between runs.
+
+What the score says about earlier conclusions (ratios of the error left, K = 5 / 8 / 15 / 30):
+- More iterations: 52 → 29 → 9.5 → 2.2 %. 12-05 against 12-08: 1.03 / 1.10 / 1.31 / 1.31 (ke10 1.09 / 1.34 /
+  2.1 / 1.95); the old score on this engine says 1.10 / 1.13 / 1.60 / 1.56. Same verdict.
+- Extrapolated start (1M network): "all" × 0.55 / 0.53 / 0.55 / 0.62; smooth × 0.15–0.24 (ke10, K ≤ 15),
+  0.22–0.24 (ke100), 0.50 (ke300); closing × 0.29–0.88, stacks × 0.39–0.86, trampoline × 0.5; kick × 0.85–1.08,
+  rest and free flight × 1.0. Its checks: slide 0.79 / 0.997 / 0.998 / 0.998, swing rises 1 / 0 / 0 / 0,
+  trampoline 0.82 / 0.81 / 0.90 / 0.945, and the two known failures: the can 25–35× faster at K = 15–30
+  (~1 m/s), the cup 80× (K = 15) and 7× (30). All as measured before ("Extrapolated start guess"): it helps
+  wherever the acceleration carries on, also while a sheet lands, and not on a velocity jump.
+- The three 1M seeds against the release: 0.97–1.00 at K = 5, 0.91–0.99 at 8, 0.93–1.13 at 15, 0.87–1.08 at 30
+  ("all"). On tri_ke 100, which the bank does not have, all three are better from K = 8: 0.91–0.97 / 0.90–0.94 /
+  0.80–0.88; seed 1 is on "all" at every K, beyond the scoring noise (the old score: 0.99 / 1.00 at K = 8 / 15,
+  with 1–9 % noise).
+- **Contradicted**: "the 1M network is 8 % behind the release at K = 5" (old score, 5–14 % over the seeds). On
+  the error it is level: 0.97 / 0.99 / 1.00 ("all"), 0.95–1.03 on ke10. The one-step residual still shows it
+  for seeds 2 and 3 (1.06–1.12 on ke10): it was a statement about the residual, which is short-wave. Residual
+  and error also disagree in sign elsewhere at the 10 % level (seed 3 on ke100 at K ≤ 8: residual 1.07–1.10,
+  error 0.93–0.99; seed 1 on the trampoline: 1.04–1.14 against 0.96–1.02).
+- New: the 1M network leaves the released can moving at 24–40 mm/s at K = 15–30 (release: 6–14), over the band
+  in one of two runs at each; its drape rests at 0.005–0.009 mm/s, 2–4× below the release's. The older release
+  12-05 fails the drape at every K (0.77 / 0.76 / 0.08 / 0.18 mm/s) and crumple at K = 30 (15 mm/s).
+- Not what "the 1M network has the stiff-swing fix" suggests: that was the 10° swing of a sheet pinned along
+  an edge (`bench/solver_defects.py`; 0 rises from K = 30). On the check's swing at tri_ke 100 the 1M network
+  has 492 / 527 / 442 / 287 rises at K = 5 / 8 / 15 / 30 and the release 495 / 491 / 420 / 250 (means of 2 and
+  3 runs); neither gains more with more iterations there, both are clean from K = 120.
+- A two-level network against its fine-tuned control (`ft2-coarse4` / `ft2-control`, the two-level one on
+  the PyTorch path, 85 s): ke100 smooth × 0.64 / 0.53 / 0.38 / 0.30, ke300 smooth × 0.80 / 0.77 / 0.69 / 0.56,
+  closing × 0.76 / 0.51 (ke100, K = 8 / 15), crumple × 0.80 … 0.44, garment × 0.75–0.87; worse on the first
+  step after rest (× 1.25–1.84 at K ≤ 15), on the soft stack (× 1.2–1.6 from K = 8) and on franka (× 1.25–1.75):
+  each a finding of "Two-level network" below, made there with other tools. The gains on stiff smooth motion
+  are smaller here (1.3–2.6× at K ≤ 15 against 2.3–3.2× in closed loop): one step from fixed states does not
+  compound, and "smooth" includes sliding in contact.
+
+Retired with this: `--quick`, `--make-bank`, `--eager`, the K = 10 column, the 20° hold and free-fall checks
+(0.05 µm and 1.0000 in every scoring ever made; `tests/test_friction.py` and `test_integrator.py` hold them),
+the script outside the repo that took franka out of the mean, and the scoring checkout in a temp folder.
+Not worth their time in the old full suite, so no longer routine: whole-scene completions (`--parts scenes`:
+half or more of its 9–12 min; every scene completed in every scoring, and ballet's stretch varies 4–20×
+between seeds; 55 s at K = 15 now), bank runs at K = 45 / 60 (soft cloth is at the float32 floor from K = 30;
+for a high-K question use `--iterations 60` and read the ke100 / ke300 rows), the stiff sweeps of scratch
+scripts (drape, strip and swing up to tri_ke 3000: a repeat moved the strip residual 25 % and rest speeds
+1.8×; the ke100 / ke300 rows and the stiff swing check stand in, tri_ke ≥ 1000 has no stand-in).
+
+### The old score (`--parts bank`, optional) and what it found
+
+Windows of 30 steps (10 unscored) from the 30 states of `ext/eval_bank/` (soft cloth only; released network at
+K = 60), residual |g_i| / (m_i g) at the end of each step on the graph path, geomean over states; the report
+now also gives the geomean without franka, which is what to compare on (franka's windows are chaotic). Kept
+for continuity; the bank cannot be rebuilt (`--make-bank` is gone), so it ends with the next change to one of
+its scenes. `--parts scenes` runs six whole scenes to the end (completes, max stretch, collider depth).
+Everything below was measured with it.
 
 Baseline on the current bank (code f71d00b, `out/eval/v2/`), geomean residual [vertex weights] at
 K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. Noise between identical runs:
@@ -761,11 +920,14 @@ on the first step after rest (kick cases, adaptive start), after its first itera
 
 ```
 train.py --config train_ft.yaml --resume outputs/ft-start/checkpoint.pt --output outputs/ft-<name> [--steps N]
-bench/eval_network.py --weights outputs/ft-<name>/weights_1060000.pt --quick --iterations 5,8,15,30 --out DIR
+bench/eval_network.py --weights outputs/ft-<name>/weights_1060000.pt --out out/eval/ft-<name>   # --parts step: 50 s
+bench/eval_network.py --compare out/eval/v3/ft2-control out/eval/ft-<name>   # the fine-tuned control, never the start
 ```
 Continues the 1M run from step 1M (its pool, optimizer state and sampler; `--steps` = absolute end step, keep the
 YAML's schedule end equal to it) for 60k steps: 9–11 min on GPU 0 shared with a training and a scoring job (90–125
-steps/s); a quick score ~2.3 min. `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's `ends`
+steps/s); a score 2.4 min alone on a GPU. `out/eval/v3/ft2-control` is the control of `train_ft_stiff.yaml`
+(`--without trampoline --parts step`, as a network with a coarse level has to be scored); a fine-tune on another
+range needs its own control. `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's `ends`
 counter (that run's code did not save it yet). Any config may resume a checkpoint: the configured network may
 have parameters the checkpoint lacks if it still starts as the checkpoint's function (a new part ends in a layer
 of zeros; `runner.load_grown` compares the two networks bit for bit on a random input and refuses otherwise).
@@ -773,7 +935,7 @@ They get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 i
 input's weights stayed at rms < 1e-3 over 30k steps (Muon moves each entry ~6e-7 per step at LR 3e-6).
 A fine-tune's own checkpoint cannot be resumed with new parameters (its "new" optimizer is not mapped back).
 
-What it measures (bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
+What it measures (on the old score: bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
 - Scoring noise is small: 1M network 2.13 / 0.741 / 0.235 / 0.080, spread 1–5 %; the code here vs f71d00b
   agrees (2.14 / 0.757 / 0.239 / 0.078).
 - Training noise is not: the 1M run's own late checkpoints (960k–990k, LR ≤ 1e-6) score 0.79–0.84 at K = 8 and
