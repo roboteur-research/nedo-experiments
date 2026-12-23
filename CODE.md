@@ -448,7 +448,17 @@ Recipe experiments (branch `train-exp`, checkout `.cache/wt-trainexp`; options `
   `budgets` (0.012 mm/s), K = 45 / 60 sound except franka.
 - Stiff cloth in motion is not helped by any of them: drape residual at tri_ke 300 / 1000 is 2.7–3.6 / 12–13
   for all five networks. Training on it makes the solve stable, not faster.
-In training: `train_budgets_1m.yaml` and `train_both_1m.yaml` (1M steps).
+At 1M steps neither experiment beats the plain recipe trained as long (`train_1m.yaml`, 2.14 / 0.76 / 0.49 /
+0.24 / 0.078): `budgets` scores 2.40 / 0.91 / 0.58 / 0.28 / 0.094 and is still broken on stiff cloth (strip at
+tri_ke 1000–3000 far shorter than rest, 100/200 swing gains energy at every K); `both` scores 3.23 / 0.99 /
+0.63 / 0.32 / 0.100 with franka 2.5–8× worse, i.e. its soft-cloth cost grows. And the plain 1M network
+already has the stiff-cloth fixes: strip 0.99 of theory at tri_ke 1000 and 3000, pinned swing at 25/50 and
+100/200 right from K = 30 (0.81, 0 rising steps; the released network gains energy there). So the
+stiff-membrane energy gain was under-training, not the material range. What the 500k comparison showed
+(budgets ahead of its controls) did not hold. Still open for the 1M network: K = 5 (8 % behind the release),
+crumple at K = 5–8, the 100/200 swing at K = 15 (0.91, 114 rising steps), and one stiff-sweep drape at
+tri_ke 10 that did not rest (7.5 mm/s, one run). One seed each; `train_1m_seed2.yaml` and `train_2m.yaml` are
+running (`.cache/run_training.sh` starts runs detached, with resume).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
