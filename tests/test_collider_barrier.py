@@ -2,6 +2,7 @@
 
 Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_collider_barrier.py  (also pytest-compatible)
 """
+import math
 import sys
 from pathlib import Path
 
@@ -138,6 +139,26 @@ def test_barrier_load_is_in_the_wrench():
     weight = float(sim.model.vertex_mass.sum()) * 9.81
     assert float(sim.state.positions[:, 1].min()) > 0.0
     assert abs(force - weight) < 0.02 * weight, (force, weight)
+
+
+def test_barrier_load_has_friction():
+    """The same cube on a 20 degree slope (friction 0.6 holds to 31): the load the barrier carries counts for
+    friction. With the penalty's share alone (1.6 of 8.7 N per vertex) it slid off."""
+    angle = math.radians(20.0)
+    c, s = math.cos(angle), math.sin(angle)
+    tilt = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    rest, tets = _cuboid_tets(2, 2, 2, 0.05)
+    rest[:, [0, 2]] -= 0.05
+    rest[:, 1] += 0.0019
+    plate_vertices, plate_faces = _plate(0.5, 3.0)
+    sim = _tet_sim(rest @ tilt.T, tets, (plate_vertices @ _tensor(tilt).T, plate_faces), 30,
+                   overrides=["material.density=8000.0"])
+    downhill, normal = _tensor([-c, -s, 0.0]), _tensor([-s, c, 0.0])
+    sim.advance(150)
+    start = sim.state.positions.mean(0)
+    sim.advance(600)
+    assert abs(float((sim.state.positions.mean(0) - start) @ downhill)) < 1e-4  # 0.1 mm in 2 s
+    assert float((sim.state.positions @ normal).min()) > 0.0
 
 
 def test_swept_planes_face_where_the_vertex_was():

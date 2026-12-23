@@ -99,9 +99,8 @@ class Solver:
         # DeformableBody, whose colliders take part in DAT.
         self.barrier = self.body_query is not None and not network.training
         self._pinned_u8 = model.pinned.view(torch.uint8)
-        # (N, collider components) [N]: what the barrier carried of each contact at the last iteration.
-        self.barrier_load = model.rest.new_zeros(
-            (len(model.rest), len(self.body_query.components))) if self.barrier else None
+        if self.barrier:
+            base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
@@ -172,7 +171,7 @@ class Solver:
 
     def release_held(self, gradient, positions, planes):
         """Collider barrier, in place: `gradient` (at `positions`) without the load the barrier carries, which goes
-        to `barrier_load`. "Held" = within 1 % of the barrier's gap, for rounding."""
+        to `Energy.barrier_load`. "Held" = within 1 % of the barrier's gap, for rounding."""
         if not self.barrier:
             return
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
@@ -180,7 +179,7 @@ class Solver:
                 (positions, wp.vec3), self._pinned_u8,
                 (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
                 float(1.01 * BARRIER_GAP * self.model.config.body_contact_radius),
-                (gradient, wp.vec3), self.barrier_load])
+                (gradient, wp.vec3), self.base_energy.barrier_load])
 
     def _truncate(self, state, proposed):
         if self.dat is None:
@@ -503,10 +502,8 @@ class Solver:
         velocity = state.velocity  # friction needs the step's displacement: Euler's velocity is that over dt
         if self.bdf2 and state.previous_positions is not None:
             velocity = (state.positions - state.previous_positions) / self.model.config.dt
-        # The barrier's share is that of the step's last iteration: one iteration late.
         return self.base_energy.body_wrench(
-            state.positions, velocity, self.last_body_contact, body_stiffness=body_stiffness,
-            barrier_load=self.barrier_load)
+            state.positions, velocity, self.last_body_contact, body_stiffness=body_stiffness)
 
     @torch.no_grad()
     def step_many(self, state: State, controls, *, body_stiffness=None, cloth_stiffness=None,

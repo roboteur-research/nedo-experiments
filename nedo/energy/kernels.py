@@ -208,6 +208,26 @@ def _body_contact_terms(
 
 
 @wp.func
+def _barrier_friction(
+    i: int, x_i: wp.vec3, current_i: wp.vec3,
+    body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
+    friction: float, epsilon: float, slip: wp.array2d[wp.vec3], barrier_load: wp.array2d[float],
+):
+    """Friction gradient of the loads the collider barrier carries (`release_held` in collision/body.py), which
+    are no part of the penalty's load in `_body_contact_terms`: the same law on the same slip. The loads are those
+    of the previous iteration."""
+    gradient = wp.vec3(0.0)
+    for shape in range(barrier_load.shape[1]):
+        if barrier_load[i, shape] > 0.0:
+            relative = x_i - current_i - body_displacement[i, shape]
+            if slip.shape[0] > 0:
+                relative += slip[i, shape]
+            _, f_grad = friction_work(relative, normals[i, shape], friction * barrier_load[i, shape], epsilon)
+            gradient += f_grad
+    return gradient
+
+
+@wp.func
 def _leash(offset: wp.vec3, length: float):
     distance = wp.length(offset)
     if distance > length:
@@ -263,18 +283,18 @@ def body_wrench_kernel(
     `slip` (empty = none) is the stick state already committed for the step, which then is the whole relative
     displacement that friction saw (clamped where it saturates, which leaves the force as it was).
     `barrier_load` (empty = none): what the collider barrier carries of each contact beyond the penalty
-    (`release_held`)."""
+    (`release_held` in collision/body.py)."""
     i = wp.tid()
     for shape in range(points.shape[1]):
         normal = normals[i, shape]
         _, load = contact_potential(wp.dot(x[i] - points[i, shape], normal), body_radius, body_stiffness)
         if load > 0.0:
+            if barrier_load.shape[0] > 0:
+                load += barrier_load[i, shape]
             relative = velocity[i] * dt - body_displacement[i, shape]
             if slip.shape[0] > 0:
                 relative = slip[i, shape]
             _, slip_force = friction_work(relative, normal, friction * load, epsilon)
-            if barrier_load.shape[0] > 0:
-                load += barrier_load[i, shape]
             force = slip_force - load * normal
             wp.atomic_add(wrench, shape, 0, force)
             wp.atomic_add(wrench, shape, 1, wp.cross(x[i], force))
@@ -728,8 +748,9 @@ def vertex_gradient(
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float, slip: wp.array2d[wp.vec3],
-    gradient: wp.array[wp.vec3], drift_stats: wp.array[wp.int32],
+    barrier_load: wp.array2d[float], gradient: wp.array[wp.vec3], drift_stats: wp.array[wp.int32],
 ):
+    """`barrier_load` (empty = none): the loads the collider barrier carries, for their friction."""
     i = wp.tid()
     if i == 0 and drift_stats.shape[0] >= 11:
         drift_stats[0] = 0
@@ -750,6 +771,9 @@ def vertex_gradient(
             i, x[i], current[i], points, body_displacement, normals,
             body_radius, body_stiffness, friction, epsilon, slip)
         total += contact_grad + slip_grad
+        if barrier_load.shape[0] > 0:
+            total += _barrier_friction(i, x[i], current[i], body_displacement, normals,
+                                       friction, epsilon, slip, barrier_load)
     gradient[i] = total
 
 

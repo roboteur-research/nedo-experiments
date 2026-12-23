@@ -212,6 +212,7 @@ def residual_recorder(sim):
 
     def record(energy, candidate, inertial, positions, body, pairs):
         g = energy.gradient(candidate, inertial, positions, body, cloth_pairs=pairs)
+        solver.release_held(g, candidate, body)  # what the collider barrier carries is no residual
         rows.append((g[free].norm(dim=1) / weight).mean())
 
     finish, finalize = solver.finish, solver._finalize_resident
