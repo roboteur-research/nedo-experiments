@@ -1,0 +1,862 @@
+"""What limits the learned solver's convergence within a time step? Measurements without training.
+
+    residual_anatomy.py states                      # once: saved states (1M network, K = 30, graph path)
+    residual_anatomy.py anatomy|curves|reach|oracles [--cases drape-100-impact,...] [--weights CKPT] [--tag T]
+
+Scenes: `drape` (one sheet falling onto the sphere: contact + friction) and `swing` (a sheet pinned at two corners:
+no contact), at tri_ke 10 / 100 / 1000 with tri_ka = 2 tri_ke, each in motion and at rest. A case is
+scene-tri_ke-phase. Every measured step is restarted from its saved state, run BURN_IN steps at the K under test
+(the network's own history), and then taken apart:
+
+  anatomy  x_K against x* (the same step solved to convergence in float64): residual, error, and the error by
+           wavelength (mass-weighted graph-Laplacian modes of the rest mesh), direction and energy term.
+  curves   the same per iteration, to 60 iterations.
+  reach    how far one iteration carries a change (hops on the mesh).
+  oracles  one ingredient of the step replaced by an ideal one at equal K: exact line search on the network's
+           update, a Galerkin coarse-grid correction after every network iteration, Newton and Jacobi-PCG from the
+           same start, other start guesses.
+
+x* and all residuals come from `Mirror`, a float64 copy of the step's incremental potential built from the
+engine's own tensors and checked against the engine's float32 gradient at every measured step (the difference is
+the engine's float32 floor, reported). Cloth self-contact is not in the mirror: the check fails if it matters.
+Results: out/model/residual-anatomy/<experiment><tag>.json and a table on stdout. Each experiment < 10 min.
+"""
+import argparse, gc, json, math, sys, time
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "bench"))
+from infer import Simulation, load_plan_and_scene  # noqa: E402
+from nedo.state import Control, History  # noqa: E402
+import eval_network as ev  # noqa: E402  (snapshot / restore of a simulation)
+
+DEV = torch.device("cuda")
+MAIN = Path("/home/xl0/work/projects/nedo")  # the main checkout: weights live there, not in a worktree
+WEIGHTS = MAIN / "outputs/train-1m/weights_1000000.pt"
+OUT = ROOT / "out/model/residual-anatomy"
+SCENES = {
+    "drape": ("sphere", ["scene.layers=1", "scene.settle_seconds=10"]),
+    # A sheet that covers only the top of the sphere: body contact and friction, but no fold touches another.
+    "cap": ("sphere", ["scene.layers=1", "scene.settle_seconds=10", "scene.side=0.6", "scene.resolution=31"]),
+    "swing": ("jelly", ["scene.pin=two_corners", "scene.sheet_height=0.5", "scene.resolution=31", "scene.balls=[]"]),
+}
+# Snapshot times [s] with extra overrides for the run that makes them. The sheets touch the sphere at 0.143 s.
+# The swing loses only 14 % per period to implicit Euler, so its rest state is made with global drag.
+# The drape's folds touch each other from ~0.3 s: `slide` and `rest` are for the `folds` experiment only.
+TIMES = {"drape": {"impact": (0.2, ()), "slide": (0.5, ()), "rest": (5.0, ())},
+         "cap": {"impact": (0.19, ()), "slide": (0.34, ()), "rest": (5.0, ())},
+         "swing": {"fall": (0.3, ()), "rest": (12.0, ("physics.damping_rate=3.0",))}}
+STIFFNESS = (10, 100, 1000)
+STATE_K, BURN_IN = 30, 10
+KS = (5, 8, 15, 30)
+BANDS = ("rigid", ">32h", "16-32h", "8-16h", "4-8h", "<4h")  # wavelength in vertex spacings h
+
+
+def build(scene, ke, K, eager, weights, extra=()):
+    config, overrides = SCENES[scene]
+    plan, cfg, built = load_plan_and_scene(
+        ROOT / "examples/configs" / f"{config}.yaml", DEV,
+        [*overrides, *extra, f"material.tri_ke={ke}", f"material.tri_ka={2 * ke}", f"solver.iterations={K}",
+         f"solver.cuda_graph={not eager}"])
+    return Simulation(plan, cfg, built, weights)
+
+
+def make_states(weights):
+    (OUT / "states").mkdir(parents=True, exist_ok=True)
+    for scene, times in TIMES.items():
+        for ke in STIFFNESS:
+            for extra in dict.fromkeys(e for _, e in times.values()):
+                sim = build(scene, ke, STATE_K, False, weights, extra)
+                for phase, (t, _) in ((p, v) for p, v in times.items() if v[1] == extra):
+                    sim.advance(round(t / sim.dt) - sim.state.frame)
+                    speed = 1e3 * float(ev.free_speed(sim).square().mean().sqrt())
+                    stretch = float(sim.model.edge_ratios(sim.state.positions).max())
+                    torch.save(ev.snapshot(sim), OUT / "states" / f"{scene}-{ke}-{phase}.pt")
+                    print(f"{scene}-{ke}-{phase}: t={t} v_rms {speed:.2f} mm/s, max edge stretch {stretch:.3f}", flush=True)
+                del sim
+                ev.cleanup()
+
+
+# ------------------------------------------------------------------------------------------------ float64 mirror
+
+def _triangle(x, dm, area, mu, bulk):
+    """Membrane energy of triangles x (..., 3, 3): area (mu/2 (I1 - 2 J) + bulk/2 (J - 1)^2)."""
+    a, b = x[..., 1, :] - x[..., 0, :], x[..., 2, :] - x[..., 0, :]
+    f0 = a * dm[..., 0, 0, None] + b * dm[..., 1, 0, None]
+    f1 = a * dm[..., 0, 1, None] + b * dm[..., 1, 1, None]
+    ratio = torch.linalg.cross(f0, f1).norm(dim=-1)
+    return area * (0.5 * mu * ((f0 * f0).sum(-1) + (f1 * f1).sum(-1) - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0) ** 2)
+
+
+def _angle(x):
+    """Dihedral angle of hinges x (..., 4, 3) = (two opposite vertices, two edge vertices)."""
+    x0, x1, x2, x3 = x.unbind(-2)
+    unit = lambda v: v / v.norm(dim=-1, keepdim=True)
+    n1, n2, edge = unit(torch.linalg.cross(x2 - x0, x3 - x0)), unit(torch.linalg.cross(x3 - x1, x2 - x1)), unit(x3 - x2)
+    return torch.atan2((edge * torch.linalg.cross(n1, n2)).sum(-1), (n1 * n2).sum(-1))
+
+
+def _hinge(x, weight, damping, start_angle):
+    """Bending energy plus the Kelvin-Voigt dissipation potential on the angle change since the step's start."""
+    angle = _angle(x)
+    rate = angle - start_angle
+    rate = torch.atan2(torch.sin(rate), torch.cos(rate))
+    return 0.5 * weight * (angle * angle + damping * rate * rate)
+
+
+def _contact(x, start, points, shift, normals, slip, load, radius, stiffness, friction, eps):
+    """Body contact of vertices x (..., 3) against their frozen planes (..., shapes, 3): cubic penalty, plus the
+    friction work at a given normal `load` (the engine's friction force is its gradient with the load held)."""
+    x = x[..., None, :]
+    penetration = (radius - ((x - points) * normals).sum(-1)).clamp_min(0.0)
+    relative = x - start[..., None, :] - shift + slip
+    tangent = relative - (relative * normals).sum(-1, keepdim=True) * normals
+    distance = ((tangent * tangent).sum(-1) + 1e-40).sqrt()
+    ratio = distance / eps
+    work = torch.where(distance < eps, distance * ratio * (1.0 - ratio / 3.0), distance - eps / 3.0)
+    return (stiffness * penetration ** 3 / (3.0 * radius) + friction * load * work).sum(-1)
+
+
+class Mirror:
+    """One time step's incremental potential in float64, from the engine's tensors after `Solver.prepare`:
+    inertia, gravity, membrane, bending (+ bending damping), body contact and friction (with the stored slip).
+    Friction is no potential (its normal load depends on x): `gradient` is the engine's force field, and energy
+    and Hessian take the load as given (`load`, default: at x), as a Newton solver with lagged friction does."""
+
+    def __init__(self, sim, state):
+        model, energy = sim.model, sim.solver.base_energy
+        cfg, material = model.config, model.material
+        assert model.tets is None and energy.bending_state is None and material.damping == 0.0
+        self.n, self.free = len(model.rest), ~model.pinned
+        self.mass, self.gravity, self.h = model.vertex_mass.double(), cfg.gravity, energy.inertia_dt
+        self.weight_unit = (self.mass * cfg.gravity)[self.free]  # a vertex's weight, the unit of residuals
+        self.faces, self.dm, self.area = model.faces, model.dm_inverse.double(), model.face_area.double()
+        self.mu, self.bulk = material.tri_ke, material.tri_ke + material.tri_ka
+        self.hinges, self.weight = model.bending_indices, model.bending_weight.double()
+        self.inertial, self.start = state.inertial.double(), state.positions.double()
+        self.damping = material.bend_damping / cfg.dt
+        self.start_angle = _angle(self.start[self.hinges])
+        self.body = None
+        if state.body_contact is not None:
+            b = state.body_contact
+            slip = energy.body_slip.double() if energy.body_slip is not None else torch.zeros_like(b.collision_points).double()
+            self.body = (self.start, b.collision_points.double(), b.collision_displacement.double(),
+                         b.collision_normals.double(), slip)
+            self.contact = (cfg.body_contact_radius, cfg.body_contact_stiffness, material.friction,
+                            cfg.friction_eps * cfg.dt)
+        self.vertex_ids = torch.arange(self.n, device=DEV)[:, None]
+        self._tri_hessian = torch.func.vmap(torch.func.hessian(_triangle), in_dims=(0, 0, 0, None, None))
+        self._hinge_hessian = torch.func.vmap(torch.func.hessian(_hinge), in_dims=(0, 0, None, 0))
+        self._contact_hessian = torch.func.vmap(torch.func.hessian(_contact),
+                                                in_dims=(0, 0, 0, 0, 0, 0, 0, None, None, None, None))
+
+    def load(self, x):
+        """Normal load [N] of every (vertex, collider component) contact at x."""
+        if self.body is None:
+            return None
+        radius, stiffness = self.contact[:2]
+        _, points, _, normals, _ = self.body
+        penetration = (radius - ((x[:, None] - points) * normals).sum(-1)).clamp_min(0.0)
+        return stiffness * penetration * penetration / radius
+
+    def terms(self, x, load=None):
+        """(inertia, gravity, membrane, bending, contact + friction) energies at x (N, 3) float64."""
+        offset = x - self.inertial
+        contact = x.new_zeros(())
+        if self.body is not None:
+            contact = _contact(x, *self.body, self.load(x).detach() if load is None else load, *self.contact).sum()
+        return torch.stack((
+            0.5 * (self.mass[self.free, None] * offset[self.free] ** 2).sum() / self.h ** 2,
+            self.gravity * (self.mass * x[:, 1]).sum(),
+            _triangle(x[self.faces], self.dm, self.area, self.mu, self.bulk).sum(),
+            _hinge(x[self.hinges], self.weight, self.damping, self.start_angle).sum(),
+            contact))
+
+    def energy(self, x, load=None):
+        return self.terms(x, load).sum()
+
+    def gradient(self, x, load=None):
+        with torch.enable_grad():
+            y = x.detach().requires_grad_()
+            (g,) = torch.autograd.grad(self.energy(y, load), y)
+        return g * self.free[:, None]
+
+    def residual(self, x):
+        """Mean over free vertices of |g_i| / (m_i gravity): the engine's score, in vertex weights."""
+        return float((self.gradient(x)[self.free].norm(dim=1) / self.weight_unit).mean())
+
+    def blocks(self, x, load=None):
+        """Element Hessians: [(cells (E, k), blocks (E, 3k, 3k), term name)] for membrane, bending and contact."""
+        out = [(self.faces, self._tri_hessian(x[self.faces], self.dm, self.area, self.mu, self.bulk), "membrane"),
+               (self.hinges, self._hinge_hessian(x[self.hinges], self.weight, self.damping, self.start_angle), "bending")]
+        if self.body is not None:
+            load = self.load(x) if load is None else load
+            out.append((self.vertex_ids, self._contact_hessian(x, *self.body, load, *self.contact)[:, None, :, None, :],
+                        "contact"))
+        return [(cells, b.flatten(1, 2).flatten(2), name) for cells, b, name in out]
+
+    def hessian(self, x, load=None, project=False):
+        """Dense (3N, 3N) Hessian at lagged load; pinned dofs are identity rows. `project`: element blocks made
+        positive semi-definite (then the matrix is positive definite)."""
+        H = torch.zeros(3 * self.n, 3 * self.n, dtype=torch.float64, device=DEV)
+        for cells, block, _ in self.blocks(x, load):
+            if project:
+                values, vectors = torch.linalg.eigh(block)
+                block = (vectors * values.clamp_min(0.0)[:, None, :]) @ vectors.mT
+            dofs = (3 * cells[:, :, None] + torch.arange(3, device=DEV)).flatten(1)
+            H.index_put_((dofs[:, :, None].expand_as(block), dofs[:, None, :].expand_as(block)), block, accumulate=True)
+        H.diagonal().add_((self.mass / self.h ** 2).repeat_interleave(3))
+        fixed = (~self.free).repeat_interleave(3)
+        H[fixed] = 0.0
+        H[:, fixed] = 0.0
+        H.diagonal()[fixed] = 1.0
+        return H
+
+    def spd_hessian(self, x, load=None):
+        """(H, Cholesky factor): the true Hessian if it is positive definite, else the projected one."""
+        H = self.hessian(x, load)
+        factor, info = torch.linalg.cholesky_ex(H)
+        if int(info):
+            H = self.hessian(x, load, project=True)
+            factor = torch.linalg.cholesky(H)
+        return H, factor
+
+    def search(self, x, step, load, gradient):
+        """Backtracking line search on the energy at lagged load; returns the step length taken. Near convergence
+        the energy change drowns in its float64 rounding (1e-13 relative is allowed for), so the step is taken."""
+        value, slope, scale = self.energy(x, load), float((gradient * step).sum()), 1.0
+        allowed = value + 1e-13 * value.abs()
+        while self.energy(x + scale * step, load) > allowed + 1e-4 * scale * slope and scale > 1e-8:
+            scale *= 0.5
+        return scale
+
+    def newton(self, x, steps=100, tolerance=1e-9, trace=None):
+        """Newton with line search and lagged friction from x, until a step is below `tolerance` [m] (else it
+        raises). With `trace` (a list that gets every iterate) it just runs `steps` steps."""
+        for _ in range(steps):
+            load, g = self.load(x), self.gradient(x)
+            _, factor = self.spd_hessian(x, load)
+            step = -torch.cholesky_solve(g.reshape(-1, 1), factor).view(-1, 3)
+            x = x + self.search(x, step, load, g) * step
+            if trace is not None:
+                trace.append(x)
+            elif float(step.abs().max()) < tolerance:
+                return x
+        if trace is None:
+            raise RuntimeError(f"mirror Newton did not converge: last step {float(step.abs().max()):.2e} m")
+        return x
+
+    def stiffness_ratio(self, x):
+        """Largest eigenvalue of the Hessian relative to the inertia term M / h^2, 1 + (omega_max h)^2: the
+        condition number of the step's problem (its smallest is ~1). Power iteration."""
+        scale = (self.h ** 2 / self.mass).sqrt().repeat_interleave(3) * self.free.repeat_interleave(3)
+        H = self.hessian(x)
+        v = torch.ones(3 * self.n, dtype=torch.float64, device=DEV)
+        for _ in range(200):
+            w = scale * (H @ (scale * v))
+            v = w / w.norm()
+        return float(v @ (scale * (H @ (scale * v))))
+
+
+# ------------------------------------------------------------------------------------------------ one step, opened
+
+def next_control(sim):
+    """The Control of the step after `sim.state` (as `Simulation._advance` builds it)."""
+    t = (sim.state.frame + 1) * sim.dt
+    body = sim.scene.body_at(t)
+    pins = sim.scene.pins_at(t).to(body.device) if sim.solver.has_pins else None
+    return Control(sim._scheduled_body, body, pins, None)
+
+
+def open_step(sim, snap, K):
+    """Restore `snap`, run BURN_IN steps at K iterations; returns (state, control) the next step starts from.
+    `snap["kick"]` (set by `each_case` for the phase `kick`, on the rest state): that step starts with a bump
+    of upward velocity, 0.5 m/s at the sheet's centre and 0.1 of its width wide: the first step after rest."""
+    ev.restore(sim, snap)
+    sim.solver.config = replace(sim.solver.config, iterations=K)
+    sim.advance(BURN_IN)
+    if snap["kick"]:
+        rest = sim.model.rest
+        distance = (rest - rest.mean(0)).norm(dim=1) / (rest.amax(0) - rest.amin(0)).max()
+        sim.state.velocity[:, 1] += 0.5 * torch.exp(-0.5 * (distance / 0.1) ** 2) * ~sim.model.pinned
+    return sim.state, next_control(sim)
+
+
+def walk(solver, state, target):
+    """Move the step's start guess to `target` through DAT, as `Solver.prepare` does."""
+    state.candidate = state.positions.detach()
+    for _ in range(8):
+        projection = solver.dat.project(state.collision_snapshot, target, state.candidate)
+        state.candidate = projection.positions.detach()
+        if not projection.needs_refresh[0]:
+            break
+        state.collision_snapshot = solver.detect(state.candidate)
+
+
+def begin(sim, base, control):
+    """A fresh copy of the step starting at `base`, prepared (start guess in `candidate`). Contacts are detected
+    anew rather than carried over, so that every run of the step starts identically."""
+    state = replace(base, history=base.history.clone(), collision_snapshot=None)
+    sim.solver.prepare(state, control)
+    return state
+
+
+def shift(sim, state, control, displacement):
+    """Move the candidate by `displacement` (float64), through pins and DAT like a network update."""
+    solver = sim.solver
+    state.candidate = solver._truncate(state, solver.constrain(state.candidate + displacement.float(), control)).detach()
+
+
+def iterate(sim, state, control, K, rescale=None, correct=None, correct_once=False, log=None):
+    """K network iterations as in the eager `Solver.step`; returns the iterates (K + 1, N, 3) float64.
+    `rescale(state, update, history) -> (update, history)` replaces the network's step. `correct(state)` returns
+    a displacement applied before every network iteration (`correct_once`: before the first only), so the step
+    ends with a network iteration; the network sees its own update plus the correction as its last update.
+    `log`: a list that gets, per iteration, (log step scale per axis, rms of the network's update, rms of what
+    DAT let through, the engine's float32 gradient)."""
+    solver, xs = sim.solver, [state.candidate.double()]
+    for k in range(K):
+        if correct is not None and not (k and correct_once):
+            shift(sim, state, control, correct(state))
+            if k:
+                state.history = History(state.history.last_gradient, (state.candidate - before)[None],
+                                        state.history.log_scale)
+        inputs = solver.network_inputs(state, state.candidate.detach())
+        update, history = solver.network_update(inputs)
+        if rescale is not None:
+            update, history = rescale(state, update, history)
+        before = state.candidate
+        solver.accept(state, solver.evaluate_update(state, control, update, history, compute_energy=False))
+        if log is not None:
+            log.append((history.log_scale.flatten().tolist(), float(update.square().mean().sqrt()),
+                        float((state.candidate - before).square().mean().sqrt()), inputs["gradient"][0]))
+        xs.append(state.candidate.double())
+    return torch.stack(xs)
+
+
+def check_mirror(sim, state, mirror):
+    """Engine float32 gradient against the mirror at the start guess, mean |difference| in vertex weights: the
+    float32 floor of the engine's gradient. A model mismatch (e.g. cloth self-contact) would be far above it."""
+    engine = sim.solver.network_inputs(state, state.candidate)["gradient"][0].double()
+    exact = mirror.gradient(state.candidate.double())
+    floor = float(((engine - exact)[mirror.free].norm(dim=1) / mirror.weight_unit).mean())
+    # In units of the membrane force of a 1 um edge error the floor measures ~0.006; allow 0.05.
+    if floor > 0.05e-6 * mirror.mu / float(mirror.weight_unit.mean()):
+        raise SelfContact(f"mirror and engine gradients differ by {floor:.2g} vertex weights")
+    return floor
+
+
+class SelfContact(Exception):
+    """The step has forces the mirror does not model (folds of the cloth touching, which comes and goes in an
+    impact): it cannot be measured against x*."""
+
+
+# ------------------------------------------------------------------------------------------------ decompositions
+
+class Modes:
+    """Mass-orthonormal eigenvectors of the rest mesh's graph Laplacian, ordered from long to short wavelength,
+    each assigned a wavelength by Weyl's law: mode j has wavelength sqrt(pi N / j) vertex spacings."""
+
+    def __init__(self, model):
+        n, mass = len(model.rest), model.vertex_mass.double()
+        adjacency = torch.zeros(n, n, dtype=torch.float64, device=DEV)
+        adjacency[model.edges[:, 0], model.edges[:, 1]] = 1.0
+        adjacency = adjacency + adjacency.T
+        self.adjacency = adjacency
+        root = mass.rsqrt()
+        laplacian = (torch.diag(adjacency.sum(1)) - adjacency) * root[:, None] * root[None, :]
+        _, vectors = torch.linalg.eigh(laplacian)
+        self.basis, self.mass = vectors * root[:, None], mass  # basis.T M basis = 1
+        wavelength = (math.pi * n / torch.arange(n, device=DEV).clamp_min(1)).sqrt()
+        self.band = torch.bucketize(-wavelength, torch.tensor([-32.0, -16.0, -8.0, -4.0], device=DEV)) + 1
+        self.band[0] = 0
+
+    def power(self, field, dual=False):
+        """Per band, sum_i m_i |field_i|^2 of a displacement field (N, 3); `dual`: a force field, in the M^-1
+        norm. The bands add up to the whole."""
+        coefficients = self.basis.T @ (field if dual else field * self.mass[:, None])
+        return torch.zeros(len(BANDS), dtype=torch.float64, device=DEV).index_add_(0, self.band, coefficients.square().sum(1))
+
+    def hops(self, vertex):
+        """Edge distance of every vertex from `vertex`."""
+        distance = torch.full((len(self.mass),), -1, dtype=torch.long, device=DEV)
+        frontier = torch.zeros(len(self.mass), dtype=torch.float64, device=DEV)
+        frontier[vertex] = 1.0
+        for d in range(len(self.mass)):
+            new = (frontier > 0) & (distance < 0)
+            if not bool(new.any()):
+                break
+            distance[new] = d
+            frontier = self.adjacency @ new.double()
+        return distance
+
+
+def normals(model, x):
+    tri = x[model.faces]
+    face = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    out = torch.zeros_like(x)
+    for corner in range(3):
+        out.index_add_(0, model.faces[:, corner], face)
+    return out / out.norm(dim=1, keepdim=True)
+
+
+def rms_um(power, mass):
+    return 1e6 * (power / mass.sum()).sqrt()
+
+
+def anatomy_row(sim, mirror, modes, xs, star):
+    """Residual, error and where the error is, for the last iterate of `xs` against the converged `star`."""
+    model, free = sim.model, mirror.free
+    x, error = xs[-1], (xs[-1] - star) * mirror.free[:, None]
+    normal = normals(model, star)
+    out_of_plane = (error * normal).sum(1, keepdim=True) * normal
+    total, power_n = modes.power(error), modes.power(out_of_plane)
+    row = {
+        "res_start": mirror.residual(xs[0]), "res": mirror.residual(x),
+        "err_start_um": float(rms_um(modes.power((xs[0] - star) * free[:, None]).sum(), modes.mass)),
+        "err_um": float(rms_um(total.sum(), modes.mass)), "err_max_um": 1e6 * float(error.norm(dim=1).max()),
+        "err_bands": (total / total.sum()).tolist(),
+        "out_of_plane": float(power_n.sum() / total.sum()),
+        "out_of_plane_bands": (power_n / total.sum()).tolist(),
+        "res_bands": (lambda p: (p / p.sum()).tolist())(modes.power(mirror.gradient(x), dual=True)),
+        "gap": float((mirror.energy(x, mirror.load(star)) - mirror.energy(star)) /
+                     (mirror.energy(xs[0], mirror.load(star)) - mirror.energy(star))),
+    }
+    # Error energy 1/2 e^T H e by term, H at x*.
+    flat = error.flatten()
+    parts = {"inertia": float((mirror.mass[:, None] * error.square()).sum() / mirror.h ** 2)}
+    for cells, block, name in mirror.blocks(star):
+        local = error[cells].flatten(1)
+        parts[name] = float(torch.einsum("ei,eij,ej->", local, block, local))
+    whole = sum(parts.values())
+    row["energy_terms"] = {name: value / whole for name, value in parts.items()}
+    # Where: share of the error power in the 5 % of vertices with the largest error, and at vertices in contact.
+    per_vertex = modes.mass * error.square().sum(1)
+    top = per_vertex.topk(max(1, len(per_vertex) // 20)).values.sum()
+    row["top5_share"] = float(top / per_vertex.sum())
+    load = mirror.load(star)
+    if load is not None:
+        touching = load.sum(1) > 0
+        row["contact_vertices"] = float(touching.double().mean())
+        row["contact_share"] = float(per_vertex[touching].sum() / per_vertex.sum())
+    if bool(model.pinned.any()):
+        near = torch.stack([modes.hops(int(p)) for p in model.pinned.nonzero().flatten()]).amin(0) <= 4
+        row["pin_vertices"] = float(near.double().mean())
+        row["pin_share"] = float(per_vertex[near].sum() / per_vertex.sum())
+    return row
+
+
+# ------------------------------------------------------------------------------------------------ experiments
+
+def cases(names, folds=False):
+    """Selected cases; by default those the mirror models, with `folds` the drape's self-contact states.
+    The phase `kick` is the rest state with a velocity bump on the measured step (`open_step`)."""
+    for scene, times in TIMES.items():
+        for ke in STIFFNESS:
+            for phase in (*times, "kick"):
+                name = f"{scene}-{ke}-{phase}"
+                if (names is None or name.startswith(names)) and folds == (scene == "drape" and phase != "impact"):
+                    yield name, scene, ke
+
+
+def each_case(args, folds=False):
+    """(name, eager simulation, snapshot, graph-Laplacian modes) per selected case; one simulation per scene and
+    stiffness."""
+    sim, key = None, None
+    for name, scene, ke in cases(args.cases, folds):
+        if key != (scene, ke):
+            del sim
+            ev.cleanup()
+            sim, key = build(scene, ke, 15, True, args.weights), (scene, ke)
+            modes = Modes(sim.model)
+        snap = torch.load(OUT / "states" / f"{name.replace('kick', 'rest')}.pt", weights_only=True)
+        yield name, sim, {**snap, "kick": name.endswith("kick")}, modes
+
+
+def solve_step(sim, snap, K, iterations=None, log=None):
+    """Burn in at K, run the next step for `iterations` (default K) network iterations, converge it.
+    Returns (state before the step, control, mirror, iterates, x*, float32 floor of the engine's gradient),
+    or None (with a note) if the step has cloth self-contact."""
+    base, control = open_step(sim, snap, K)
+    state = begin(sim, base, control)
+    mirror = Mirror(sim, state)
+    try:
+        floor = check_mirror(sim, state, mirror)
+        xs = iterate(sim, state, control, iterations or K, log=log)
+        check_mirror(sim, state, mirror)
+    except SelfContact as found:
+        print(f"K={K}: step skipped, {found}", flush=True)
+        return None
+    star = mirror.newton(xs[-1])
+    return base, control, mirror, xs, star, floor
+
+
+def error_um(mirror, modes, x, star):
+    """Mass-weighted rms distance of the free vertices from x* [um], per band of `BANDS`."""
+    return rms_um(modes.power((x - star) * mirror.free[:, None]), modes.mass)
+
+
+def run_anatomy(args):
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        for K in KS:
+            if (solved := solve_step(sim, snap, K)) is None:
+                continue
+            base, control, mirror, xs, star, floor = solved
+            row = {"case": name, "K": K, "float32_gradient_floor": floor, "stiffness_ratio": mirror.stiffness_ratio(star),
+                   # the best a float32 position can do: residual of x* rounded to float32
+                   "float32_position_floor": mirror.residual(star.float().double()),
+                   "v_rms_mm_s": 1e3 * float(base.velocity[mirror.free].square().sum(1).mean().sqrt()),
+                   "log_scale": base.history.log_scale.flatten().tolist(),
+                   **anatomy_row(sim, mirror, modes, xs, star)}
+            rows.append(row)
+            bands = " ".join(f"{100 * b:3.0f}" for b in row["err_bands"])
+            terms = " ".join(f"{k[:3]} {100 * v:3.0f}" for k, v in row["energy_terms"].items())
+            print(f"{name:18s} K={K:2d} res {row['res_start']:9.3g} -> {row['res']:9.3g}  err {row['err_start_um']:8.2f}"
+                  f" -> {row['err_um']:8.2f} um (max {row['err_max_um']:8.1f})  gap {row['gap']:8.2e}  bands% {bands}"
+                  f"  normal {100 * row['out_of_plane']:3.0f}%  energy% {terms}  top5 {100 * row['top5_share']:3.0f}%"
+                  f"  floors {row['float32_gradient_floor']:.2g} {row['float32_position_floor']:.2g}"
+                  f"  stiffness ratio {row['stiffness_ratio']:.0f}", flush=True)
+    return rows
+
+
+def run_curves(args):
+    """Residual and error per wavelength band after every iteration of one step (burn-in at K = 15), to 60."""
+    rows, shown, spans = [], (0, 1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60), ((0, 5), (5, 15), (15, 30), (30, 60))
+    for name, sim, snap, modes in each_case(args):
+        log = []
+        if (solved := solve_step(sim, snap, 15, iterations=60, log=log)) is None:
+            continue
+        _, _, mirror, xs, star, _ = solved
+        bands = torch.stack([error_um(mirror, modes, x, star) for x in xs])
+        total = bands.square().sum(1).sqrt()
+        row = {"case": name, "res": [mirror.residual(x) for x in xs], "err_um": total.tolist(),
+               "err_bands_um": bands.tolist(), "log_scale": [entry[0] for entry in log],
+               # the residual's share per band, in the M^-1 norm
+               "res_bands": [(lambda p: (p / p.sum()).tolist())(modes.power(mirror.gradient(x), dual=True)) for x in xs],
+               "dat_passed": [entry[2] / entry[1] for entry in log],
+               "float32_position_floor": mirror.residual(star.float().double()),
+               # factor per iteration by which the error shrinks over each span of iterations: whole, then per band
+               "rates": {f"{a}-{b}": ((torch.cat((total[None], bands.T))[:, b] / torch.cat((total[None], bands.T))[:, a])
+                                      ** (1 / (b - a))).tolist() for a, b in spans}}
+        rows.append(row)
+        print(f"\n{name}: k | residual | error um | by band {' '.join(BANDS)} | log scale | DAT passed")
+        for k in shown:
+            scale = f"{sum(row['log_scale'][k - 1]) / 3:6.2f} {row['dat_passed'][k - 1]:5.2f}" if k else ""
+            print(f"  {k:2d} {row['res'][k]:9.3g} {row['err_um'][k]:9.3f} | "
+                  + " ".join(f"{b:8.3f}" for b in row["err_bands_um"][k]) + f" | {scale}")
+        for span, rates in row["rates"].items():
+            print(f"  rate {span:>5s}: {rates[0]:.3f} | " + " ".join(f"{r:8.3f}" for r in rates[1:]))
+        print(f"  float32 position floor of the residual: {row['float32_position_floor']:.2g}", flush=True)
+    return rows
+
+
+def run_folds(args):
+    """The drape once its folds touch (cloth self-contact, not in the mirror): the engine's float32 residual
+    only, and how much of the network's update DAT lets through."""
+    rows = []
+    for name, sim, snap, modes in each_case(args, folds=True):
+        free = ~sim.model.pinned
+        unit = (sim.model.vertex_mass * sim.model.config.gravity)[free].double()
+        score = lambda g: float((g[free].norm(dim=1) / unit).mean())
+        for K in (*KS, 60):
+            base, control = open_step(sim, snap, K)
+            state, log = begin(sim, base, control), []
+            pairs = [len(t) for t in state.collision_snapshot.contacts.tensors()]
+            xs = iterate(sim, state, control, K, log=log)
+            end = sim.solver.network_inputs(state, state.candidate)["gradient"][0].double()
+            power = modes.power(end, dual=True)
+            row = {"case": name, "K": K, "pairs": [pairs[0], pairs[2]], "res_start": score(log[0][3].double()),
+                   "res": score(end), "res_bands": (power / power.sum()).tolist(),
+                   "dat_passed": sum(entry[2] / entry[1] for entry in log) / K,
+                   "log_scale": sum(log[-1][0]) / 3}
+            # x* stand-in where the network itself converges: the same step after 240 iterations in all.
+            far = iterate(sim, state, control, 240 - K)[-1]
+            row["res_240"] = score(sim.solver.network_inputs(state, state.candidate)["gradient"][0].double())
+            text = f"no reference: res {row['res_240']:.3g} at 240 iterations"
+            if row["res_240"] < 0.05 * row["res"]:
+                error = modes.power((xs[-1] - far) * free[:, None])
+                row["err_um"], row["err_bands"] = float(rms_um(error.sum(), modes.mass)), (error / error.sum()).tolist()
+                text = f"err {row['err_um']:7.2f} um  bands% " + " ".join(f"{100 * b:3.0f}" for b in row["err_bands"])
+            rows.append(row)
+            print(f"{name:18s} K={K:2d} pairs {pairs[0]:4d} vt {pairs[2]:4d} ee  res {row['res_start']:8.3g} -> "
+                  f"{row['res']:8.3g}  res bands% " + " ".join(f"{100 * b:3.0f}" for b in row["res_bands"])
+                  + f"  DAT passed {row['dat_passed']:.2f}  log scale {row['log_scale']:.1f}  {text}", flush=True)
+    return rows
+
+
+def run_reach(args):
+    """How far a change travels per iteration, in mesh edges ("hops") from the changed vertex (the sheet's centre).
+    net: one network evaluation with a 3 rms bump on one vertex's gradient: change of the direction output
+         (update / the step scale of the same evaluation) by hop, and the change of the log step scale, which is
+         global.
+    step: the start guess of that vertex moved by 200 um: distance between the moved and the unmoved run after
+         k iterations, by hop, next to the distance between two unmoved runs (the engine is not deterministic)."""
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        base, control = open_step(sim, snap, 15)
+        state = begin(sim, base, control)
+        rest = sim.model.rest
+        centre = int((rest - rest.mean(0)).norm(dim=1).argmin())
+        hops = modes.hops(centre)
+        by_hop = lambda change: [float(change[hops == d].max()) for d in range(6)] + [float(change[hops >= 6].max())]
+
+        inputs = sim.solver.network_inputs(state, state.candidate)
+        update, history = sim.solver.network_update(inputs)
+        bumped = inputs["gradient"].clone()
+        bumped[0, centre, 1] += 3 * bumped.square().mean().sqrt()
+        changed, changed_history = sim.solver.network_update({**inputs, "gradient": bumped})
+        direction = lambda u, h: u[0] / h.log_scale[0].exp()
+        net = by_hop((direction(changed, changed_history) - direction(update, history)).norm(dim=1))
+        scale = float((changed_history.log_scale - history.log_scale).mean())
+
+        runs = []
+        for moved in (0.0, 0.0, 2e-4):
+            state = begin(sim, base, control)
+            state.candidate = state.candidate.clone()
+            state.candidate[centre, 1] += moved
+            runs.append(iterate(sim, state, control, 8))
+        step = {k: {"moved_um": by_hop(1e6 * (runs[2] - runs[0])[k].norm(dim=1)),
+                    "noise_um": max(by_hop(1e6 * (runs[1] - runs[0])[k].norm(dim=1)))} for k in (1, 2, 3, 5, 8)}
+        rows.append({"case": name, "hops_to_edge": int(hops.max()), "net_direction": net, "net_log_scale": scale,
+                     "step": step})
+        print(f"{name}: by hop 0 1 2 3 4 5 | largest beyond")
+        print("  network, direction: " + " ".join(f"{v:7.2g}" for v in net[:6]) + f" | {net[6]:7.2g}"
+              f"   log step scale {scale:+.3f}")
+        for k, s in step.items():
+            print(f"  {k} iterations [um]:  " + " ".join(f"{v:7.3g}" for v in s["moved_um"][:6])
+                  + f" | {s['moved_um'][6]:7.3g}   noise {s['noise_um']:.2g}", flush=True)
+    return rows
+
+
+# ------------------------------------------------------------------------------------------------ oracles
+
+def line_search(mirror, x, u):
+    """The factor a > 0 that minimises the energy (friction load held at x) along x + a u: a scan over
+    2^-6 .. 2^8, then golden section."""
+    load = mirror.load(x)
+    f = lambda a: float(mirror.energy(x + a * u, load))
+    grid = [2.0 ** j for j in range(-6, 9)]
+    values = [f(a) for a in grid]
+    best = min(range(len(grid)), key=values.__getitem__)
+    lo, hi = grid[max(best - 1, 0)], grid[min(best + 1, len(grid) - 1)]
+    ratio = (math.sqrt(5) - 1) / 2
+    a, b = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
+    fa, fb = f(a), f(b)
+    for _ in range(20):
+        if fa < fb:
+            hi, b, fb = b, a, fa
+            a = hi - ratio * (hi - lo)
+            fa = f(a)
+        else:
+            lo, a, fa = a, b, fb
+            b = lo + ratio * (hi - lo)
+            fb = f(b)
+    return 0.5 * (lo + hi)
+
+
+def axis_search(mirror, x, u, start):
+    """Per-axis factors c (3,) minimising the energy along x + c * u (the network's step scale is per axis):
+    Newton in that subspace from c = start, curvature by differences of the gradient."""
+    load = mirror.load(x)
+    c = torch.full((3,), start, dtype=torch.float64, device=DEV)
+    value, eps = mirror.energy(x + c * u, load), 1e-3 * start
+    for _ in range(8):
+        g = mirror.gradient(x + c * u, load)
+        curvature = torch.stack([((mirror.gradient(x + (c + eps * axis) * u, load) - g) * u).sum(0) / eps
+                                 for axis in torch.eye(3, dtype=torch.float64, device=DEV)])
+        values, vectors = torch.linalg.eigh(0.5 * (curvature + curvature.T))
+        step = -(vectors / values.clamp_min(1e-3 * values.abs().max())) @ (vectors.T @ (g * u).sum(0))
+        length = 1.0
+        while mirror.energy(x + (c + length * step) * u, load) > value and length > 1e-4:
+            length *= 0.5
+        if length <= 1e-4:
+            break
+        c = c + length * step
+        value = mirror.energy(x + c * u, load)
+    return c.clamp_min(1e-3 * start)
+
+
+def exact_scale(mirror, per_axis, feed_back):
+    """`rescale` for `iterate`: the network's update times the energy-minimising factor (one, or one per axis).
+    `feed_back`: the network's step-scale state takes the factor too; else the network keeps its own scale."""
+    def rescale(state, update, history):
+        x, u = state.candidate.double(), update[0].double() * mirror.free[:, None]
+        factor = line_search(mirror, x, u)
+        factor = axis_search(mirror, x, u, factor) if per_axis else torch.full((3,), factor, device=DEV)
+        factor = factor.float()
+        scale = history.log_scale + factor.log() if feed_back else history.log_scale
+        return update * factor, History(history.last_gradient, history.last_update, scale)
+    return rescale
+
+
+def prolongation(model, factor):
+    """(N, coarse nodes) bilinear interpolation from a regular grid of `factor` vertex spacings laid over the
+    rest sheet. Pinned vertices get no correction."""
+    rest = model.rest.double()
+    axes = (rest.amax(0) - rest.amin(0)).argsort()[1:]  # the plane of the flat rest sheet
+    uv = rest[:, axes] - rest[:, axes].amin(0)
+    spacing = factor * math.sqrt(float(model.face_area.sum()) / len(rest))
+    cells = (uv.amax(0) / spacing).ceil()
+    t = uv / uv.amax(0) * cells
+    corner = torch.minimum(t.floor(), cells - 1)
+    f, corner, width = t - corner, corner.long(), int(cells[1]) + 1
+    P = torch.zeros(len(rest), (int(cells[0]) + 1) * width, dtype=torch.float64, device=DEV)
+    rows = torch.arange(len(rest), device=DEV)
+    for du in (0, 1):
+        for dv in (0, 1):
+            weight = (f[:, 0] if du else 1 - f[:, 0]) * (f[:, 1] if dv else 1 - f[:, 1])
+            P[rows, (corner[:, 0] + du) * width + corner[:, 1] + dv] += weight
+    P[model.pinned] = 0.0
+    return P[:, P.sum(0) > 0]
+
+
+def block_jacobi(H):
+    """r -> D^-1 r with D the 3x3 diagonal blocks of H (one per vertex); works on a vector or on columns."""
+    dofs = torch.arange(len(H), device=DEV).view(-1, 3)
+    inverse = torch.linalg.inv(H[dofs[:, :, None], dofs[:, None, :]])
+    return lambda r: (inverse @ r.view(len(dofs), 3, -1)).view(r.shape)
+
+
+def coarse_space(sim, factor, smooth=True):
+    """H -> P (3N, 3 coarse nodes): three displacement dofs per node of `prolongation`. `smooth`: the bilinear
+    interpolation after one damped block-Jacobi sweep with H (as in smoothed aggregation), which takes the kinks
+    out of it; they cost membrane residual on stiff cloth."""
+    bilinear = torch.kron(prolongation(sim.model, factor), torch.eye(3, dtype=torch.float64, device=DEV))
+    return lambda H: bilinear - 2 / 3 * block_jacobi(H)(H @ bilinear) if smooth else bilinear
+
+
+def coarse_correction(sim, mirror, factor, smooth=True):
+    """`correct` for `iterate`: the Galerkin coarse-grid Newton step, P (P^T H P)^-1 P^T (-g), with H the
+    projected Hessian at the current iterate, backtracked on the energy."""
+    space = coarse_space(sim, factor, smooth)
+
+    def correct(state):
+        x = state.candidate.double()
+        load, g = mirror.load(x), mirror.gradient(x)
+        H = mirror.hessian(x, load, project=True)
+        P = space(H)
+        step = (P @ torch.linalg.solve(P.T @ H @ P, -(P.T @ g.flatten()))).view(-1, 3)
+        return mirror.search(x, step, load, g) * step
+
+    return correct
+
+
+def pcg(mirror, x, counts, space=None):
+    """Preconditioned CG on the Newton system at x. Returns {k: x + the step after k CG iterations, backtracked
+    on the energy} for k in `counts`: one linearisation and k Hessian products. Preconditioner: block Jacobi
+    (3x3 per vertex), plus, with `space` (from `coarse_space`), the coarse solve P (P^T H P)^-1 P^T (additive
+    two-level)."""
+    load, g = mirror.load(x), mirror.gradient(x)
+    H, _ = mirror.spd_hessian(x, load)
+    precondition = block_jacobi(H)
+    if space is not None:
+        P, jacobi = space(H), precondition
+        factor = torch.linalg.cholesky(P.T @ H @ P)
+        precondition = lambda r: jacobi(r) + P @ torch.cholesky_solve((P.T @ r)[:, None], factor)[:, 0]
+    r = -g.flatten()
+    z = precondition(r)
+    p, d, out = z.clone(), torch.zeros_like(r), {}
+    for k in range(1, max(counts) + 1):
+        Hp, rz = H @ p, r @ z
+        alpha = rz / (p @ Hp)
+        d, r = d + alpha * p, r - alpha * Hp
+        z = precondition(r)
+        p = z + (r @ z) / rz * p
+        if k in counts:
+            step = d.view(-1, 3)
+            out[k] = x + mirror.search(x, step, load, g) * step
+    return out
+
+
+def run_oracles(args):
+    """At equal K from the same state and network history: what does the step gain if one ingredient is ideal?
+    Every entry is (residual [vertex weights], rms error against x* [um])."""
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        for K in (5, 8, 15):
+            if (solved := solve_step(sim, snap, K, iterations=30)) is None:
+                continue
+            base, control, mirror, xs, star, _ = solved
+            score = lambda x: (mirror.residual(x), float(error_um(mirror, modes, x, star).square().sum().sqrt()))
+
+            def network(start=None, **how):
+                state = begin(sim, base, control)
+                if start is not None:
+                    walk(sim.solver, state, start.float())
+                return iterate(sim, state, control, K, **how)
+
+            # Coarse grids of 2, 4, 8 vertex spacings, and one cell for the whole sheet (4 nodes: 64 > its width).
+            coarse = {factor: coarse_correction(sim, mirror, factor) for factor in (2, 4, 8, 64)}
+            row = {"case": name, "K": K, "start": score(xs[0]), "inertial": score(mirror.inertial),
+                   "net": score(xs[K]), "net15": score(xs[15]), "net30": score(xs[30]),
+                   "coarse_nodes": {factor: prolongation(sim.model, factor).shape[1] for factor in coarse},
+                   # exact line search on the network's update: one factor, the same fed back to the network's
+                   # scale state, a factor per axis (fed back)
+                   "ls": score(network(rescale=exact_scale(mirror, False, False))[-1]),
+                   "ls_fb": score(network(rescale=exact_scale(mirror, False, True))[-1]),
+                   "ls3_fb": score(network(rescale=exact_scale(mirror, True, True))[-1])}
+            for factor, correct in coarse.items():
+                row[f"coarse{factor}"] = score(network(correct=correct)[-1])  # before every network iteration
+            row["coarse4_first"] = score(network(correct=coarse[4], correct_once=True)[-1])
+            row["coarse4_bilinear"] = score(network(correct=coarse_correction(sim, mirror, 4, smooth=False))[-1])
+            trace = []
+            mirror.newton(xs[0], steps=8, trace=trace)
+            row["newton"] = [score(x) for x in trace]
+            row["newton_vs_star_um"] = 1e6 * float((trace[-1] - star).abs().max())
+            row["pcg"] = {k: score(x) for k, x in pcg(mirror, xs[0], (5, 8, 15, 30)).items()}
+            for factor in (2, 4):
+                two_level = pcg(mirror, xs[0], (5, 8, 15, 30), coarse_space(sim, factor))
+                row[f"pcg_coarse{factor}"] = {k: score(x) for k, x in two_level.items()}
+            # Start guesses: constant acceleration in all three axes (the engine's: vertical only, clamped), and x*.
+            extrapolated = mirror.inertial + sim.dt * (base.velocity - base.previous_velocity).double() * mirror.free[:, None]
+            for label, start in (("extrapolated", extrapolated), ("star", star)):
+                ys = network(start=start)
+                row[f"start_{label}"] = [score(ys[0]), score(ys[-1])]
+            reach = lambda key: next((n + 1 for n, s in enumerate(row["newton"]) if s[0] <= row[key][0]), None)
+            row["newton_steps_to"] = {"net15": reach("net15"), "net30": reach("net30")}
+            rows.append(row)
+            cell = lambda s: f"{s[0]:.3g}/{s[1]:.3g}"
+            print(f"{name} K={K}, residual / error um: start {cell(row['start'])}, network {cell(row['net'])}"
+                  f" (15 its {cell(row['net15'])}, 30 its {cell(row['net30'])})\n"
+                  f"  line search {cell(row['ls'])}, fed back {cell(row['ls_fb'])}, per axis {cell(row['ls3_fb'])}\n"
+                  f"  coarse 4h every iteration {cell(row['coarse4'])}, first only {cell(row['coarse4_first'])},"
+                  f" bilinear {cell(row['coarse4_bilinear'])}; every iteration 2h {cell(row['coarse2'])}, 8h {cell(row['coarse8'])},"
+                  f" one cell {cell(row['coarse64'])}\n"
+                  f"  PCG {K} its: Jacobi {cell(row['pcg'][K])}, + coarse 4h {cell(row['pcg_coarse4'][K])},"
+                  f" + coarse 2h {cell(row['pcg_coarse2'][K])};"
+                  f" Newton steps 1.. " + " ".join(cell(s) for s in row["newton"][:4])
+                  + f"; to the network's residual at 15 / 30 its: {row['newton_steps_to']['net15']} / "
+                  f"{row['newton_steps_to']['net30']} steps; after 8 it is within {row['newton_vs_star_um']:.2g} um of x*\n"
+                  f"  start extrapolated {cell(row['start_extrapolated'][0])} -> {cell(row['start_extrapolated'][1])},"
+                  f" start at x* -> {cell(row['start_star'][1])}", flush=True)
+    return rows
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles"])
+    p.add_argument("--weights", type=Path, default=WEIGHTS)
+    p.add_argument("--cases", type=lambda s: tuple(s.split(",")), help="case names or their beginnings, e.g. swing,cap-100")
+    p.add_argument("--tag", default="")
+    args = p.parse_args()
+    gc.disable()  # see eval_network.cleanup
+    torch.set_grad_enabled(False)
+    started = time.monotonic()
+    if args.experiment == "states":
+        make_states(args.weights)
+        return
+    rows = {"anatomy": run_anatomy, "curves": run_curves, "folds": run_folds, "reach": run_reach,
+            "oracles": run_oracles}[args.experiment](args)
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"{args.experiment}{args.tag}.json").write_text(json.dumps(
+        {"weights": str(args.weights), "code": ev.git_head(), "rows": rows}, indent=1))
+    print(f"{time.monotonic() - started:.0f} s")
+
+
+if __name__ == "__main__":
+    main()
