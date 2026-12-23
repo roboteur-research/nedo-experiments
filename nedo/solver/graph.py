@@ -19,7 +19,7 @@ from ..energy import StitchEnergy
 from ..energy.kernels import plastic_flow
 from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
-from ..warp_utils import from_torch, owned_stream, stream_from_torch
+from ..warp_utils import from_torch, no_gc, owned_stream, stream_from_torch
 
 # Status buffer layout shared between Python and captured Warp kernels.
 ITER_INDEX = wp.constant(0)
@@ -338,7 +338,7 @@ class IterationGraph:
         # Private pool keeps temporary allocations valid across conditional captures.
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
-        with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
+        with (no_gc(), torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=warp_stream, external=True)
             try:

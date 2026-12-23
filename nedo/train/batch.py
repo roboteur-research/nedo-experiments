@@ -12,7 +12,7 @@ from ..energy.physical import EnergyTerms, set_trajectory_state
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..solver.solver import StepResult
 from ..state import BodyContact, ContactSnapshot, History
-from ..warp_utils import exclusive_stream, from_torch, warp_stream
+from ..warp_utils import exclusive_stream, from_torch, no_gc, warp_stream
 
 
 wp.set_module_options({"enable_backward": False, "fuse_fp": False})
@@ -485,13 +485,13 @@ class _StaticGraphBucket:
             self.fwd_graph = torch.cuda.CUDAGraph()
             self.bwd_graph = torch.cuda.CUDAGraph()
             # The finiteness checks of the network outputs and the parameter gradients ride along in the graphs.
-            with torch.cuda.graph(self.fwd_graph, pool=graph_pool, stream=capture_stream):
+            with no_gc(), torch.cuda.graph(self.fwd_graph, pool=graph_pool, stream=capture_stream):
                 self._pack_graph()
                 self.updates, self.next_log_scale, self.raw_gradient = compiled(
                     self.gradient, self.last_gradient, self.last_update, self.log_scale,
                     self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr)
                 self.scales_valid = _valid_scales(self.next_log_scale[:batch_size])
-            with torch.cuda.graph(self.bwd_graph, pool=graph_pool, stream=capture_stream):
+            with no_gc(), torch.cuda.graph(self.bwd_graph, pool=graph_pool, stream=capture_stream):
                 torch._foreach_zero_(static_grads)
                 self.updates.backward(self.upstream_grad)
                 self.grads_finite = _grads_finite_tensor(static_grads).reshape(1)

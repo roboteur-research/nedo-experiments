@@ -123,9 +123,7 @@ def git_head():
 
 
 def cleanup():
-    """Free dropped simulations here, outside any graph capture. Automatic garbage collection is off (see `main`):
-    a CUDA graph destroyed by a collection that happens to run during a later capture kills the process
-    ("operation not permitted when stream is capturing", then a double free)."""
+    """Free dropped simulations and their GPU memory before the next build."""
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -443,7 +441,6 @@ def main():
     p.add_argument("--eager", action="store_true", help="bank on the eager solver path (solver.cuda_graph=false)")
     p.add_argument("--make-bank", action="store_true")
     a = p.parse_args()
-    gc.disable()  # see `cleanup`
     weights = a.weights.resolve()
     if a.make_bank:
         make_bank(weights)

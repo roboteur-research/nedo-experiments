@@ -59,9 +59,6 @@ through contact. Newton PR not used.
   f71d00b into `out/eval/v2/`; repeat the 1M network's tri_ke 10 drape (one run did not rest); decide the
   default checkpoint; then make `.venv-sa` the `.venv` on both machines (runs still use the old one), remove
   `/workspace/cache` on the node, and retire the `.cache/wt-trainexp` worktree.
-  Open: a GC that frees a dropped simulation during another graph's capture crashes the process (why
-  `eval_network.py` turns GC off; the viewer leaves it on). Candidate fixes: no reference cycles in a
-  simulation, or GC off around captures.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30

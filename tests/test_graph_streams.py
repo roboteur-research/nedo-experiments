@@ -1,8 +1,10 @@
-"""Inference step graphs: destroying one must not free memory that another live one replays with.
+"""Graph lifetimes in inference: destroying a step graph must not free memory that another live one replays
+with, and no graph may be destroyed by a garbage collection during a capture.
 
 Run: CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton .venv/bin/python tests/test_graph_streams.py
 (also pytest-compatible)
 """
+import gc
 import os
 import sys
 from pathlib import Path
@@ -16,6 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from bench.model_dynamics import Case, grid
+from examples.scenes import _sheet
+from nedo.collision.hash import Detector, GridQuery
+from nedo.config import PhysicsConfig, SolverConfig
+from nedo.model import Material, ModelBuilder
 from nedo.nn.network import LearnedOptimizer
 
 DEV = torch.device("cuda")
@@ -51,6 +57,40 @@ def test_rebuilds_keep_live_workspace():
     torch.cuda.empty_cache()
     live.advance(2)
     torch.cuda.synchronize()
+
+
+def _detector():
+    vertices, faces = _sheet(20, 0.5, 0.0)
+    rest = torch.as_tensor(vertices, dtype=torch.float32, device=DEV)
+    model = ModelBuilder(rest, torch.as_tensor(faces, device=DEV)).build(Material(), PhysicsConfig())
+    detector = Detector(model, SolverConfig(vt_buffer_size=256, ee_buffer_size=512))
+    return detector, rest
+
+
+def test_no_collection_during_capture():
+    """A collection that runs while a graph is being captured and frees a dropped graph destroys it
+    (`CUDAGraph::reset`), which CUDA does not permit while a stream is capturing: the capture fails. Here the
+    garbage is a captured contact query held in a cycle; the capture of the next one collects where an automatic
+    collection could run (any allocation), if automatic collection is on."""
+    calculate = GridQuery.calculate
+
+    def collecting(query):
+        if torch.cuda.is_current_stream_capturing() and gc.isenabled():
+            gc.collect()
+        calculate(query)
+
+    dropped, rest = _detector()
+    dropped.detect(rest, 0.02, capture=True)
+    dropped.cycle = dropped
+    del dropped
+    detector, rest = _detector()
+    GridQuery.calculate = collecting
+    try:
+        detector.detect(rest, 0.02, capture=True)
+    finally:
+        GridQuery.calculate = calculate
+    torch.cuda.synchronize()
+    assert detector.captured_query.graph is not None
 
 
 if __name__ == "__main__":

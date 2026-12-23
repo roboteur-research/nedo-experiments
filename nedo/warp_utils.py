@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 from functools import lru_cache
+import gc
 import weakref
 
 import torch
@@ -42,6 +44,20 @@ def owned_stream(owner, device) -> torch.cuda.Stream:
 
 
 _FREE_STREAMS = {}  # str(device) -> exclusive streams of owners that are gone
+
+
+@contextmanager
+def no_gc():
+    """Automatic garbage collection off for the duration (a CUDA graph capture), then as it was. A collection inside
+    a capture that frees a dropped graph destroys it (`CUDAGraph::reset`), which CUDA forbids while a stream is
+    capturing: the capture fails."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def warp_stream(device):

@@ -10,7 +10,7 @@ from ..collision.joint import BodyDAT
 from ..energy import StitchEnergy, cross_contact, scalar_terms
 from ..energy.contact import _pack_and_drift, _reset_cross_stats
 from ..state import ContactPairs, ContactSnapshot, History, State
-from ..warp_utils import from_torch, owned_stream, stream_from_torch
+from ..warp_utils import from_torch, no_gc, owned_stream, stream_from_torch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -624,7 +624,7 @@ class JointIterationGraph:
         torch.cuda.current_stream(self.device).wait_stream(stream)
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
-        with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
+        with (no_gc(), torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=warp_stream, external=True)
             try:

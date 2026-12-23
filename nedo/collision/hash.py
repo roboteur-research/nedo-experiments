@@ -6,7 +6,7 @@ import triton
 
 from ..config import SolverConfig
 from ..state import ContactPairs
-from ..warp_utils import exclusive_stream
+from ..warp_utils import exclusive_stream, no_gc
 from .counting import CountingEngine
 from .hash_kernels import (
     grid_centers_extent,
@@ -197,7 +197,7 @@ class GridQuery:
                 self.calculate()
             torch.cuda.current_stream(device).wait_stream(stream)
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=stream):
+            with no_gc(), torch.cuda.graph(self.graph, stream=stream):
                 self.calculate()
 
     def _query_slot(self, slot: _QuerySlot):
