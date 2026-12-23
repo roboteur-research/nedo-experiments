@@ -556,6 +556,36 @@ self-contact, so steps with folds touching are skipped. Experiments: `states` (o
 - Not covered: cloth self-contact beyond the engine residual (stiff folds at rest plateau at ~1.1 vertex weights
   for any K), tets, plasticity, stiff bending, anything learned.
 
+## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
+
+```
+train.py --config train_ft.yaml --resume outputs/ft-start/checkpoint.pt --output outputs/ft-<name> [--steps N]
+bench/eval_network.py --weights outputs/ft-<name>/weights_1060000.pt --quick --iterations 5,8,15,30 --out DIR
+```
+Continues the 1M run from step 1M (its pool, optimizer state and sampler; `--steps` = absolute end step, keep the
+YAML's schedule end equal to it) for 60k steps: 9–11 min on GPU 0 shared with a training and a scoring job (90–125
+steps/s); a quick score ~2.3 min. `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's `ends`
+counter (that run's code did not save it yet). Any config may resume a checkpoint: parameters the configured
+network has and the checkpoint lacks must start at zero (same function; `runner.load_grown` refuses otherwise)
+and get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 in `train_ft.yaml`). At 1× a new
+input's weights stayed at rms < 1e-3 over 30k steps (Muon moves each entry ~6e-7 per step at LR 3e-6).
+A fine-tune's own checkpoint cannot be resumed with new parameters (its "new" optimizer is not mapped back).
+
+What it measures (bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
+- Scoring noise is small: 1M network 2.13 / 0.741 / 0.235 / 0.080, spread 1–5 %; the code here vs f71d00b
+  agrees (2.14 / 0.757 / 0.239 / 0.078).
+- Training noise is not: the 1M run's own late checkpoints (960k–990k, LR ≤ 1e-6) score 0.79–0.84 at K = 8 and
+  0.26–0.29 at 15, the 1M one 0.75 / 0.23: the start is a lucky draw. Fine-tuning the unchanged network at LR
+  1e-6, 3e-6, 1e-5 (cosine to 1e-7) lands in that band, 0.82–0.85 / 0.26–0.28 (5–17 % worse than the start),
+  without order in the LR; 3e-7 stays closest (2.23 / 0.76 / 0.25 / 0.078). So a single fine-tune carries
+  ~±10 % of training noise: compare against the fine-tuned control (same LR), never the start, and treat
+  differences < ~15 % as none. LR 3e-6 chosen: inside the band, high enough for the unchanged weights to adapt.
+- Not known: whether a fine-tune's verdict predicts that of a full run.
+- Tried with it, negative: the remaining iteration budget as a network input (two inputs through a zero-initialised
+  layer; branch `worktree-agent-a414fa38a5984b02a`, not merged). Scores equal to the fine-tuned controls at
+  K = 5 / 8 / 15 / 30 and the new weights stay at rms 0.003 (other inputs 0.39), as the no-headroom analysis
+  above predicted.
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 
 | scene | verts | iters | × real time |
