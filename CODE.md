@@ -459,6 +459,10 @@ Baseline on the current bank (code f71d00b, `out/eval/v2/`), geomean residual [v
 K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. Noise between identical runs:
 headline up to 4 % (15 % at K = 30, one drape landing state), step medians up to 4 %. On the old bank the older
 release 2026-12-05 was 20–90 % worse than 12-08 and diverged on franka at K ≥ 15.
+On the current bank 12-05 scores 0.89–0.91 / 0.38–0.41 at K = 8 / 15 (quick, two runs): the level of our 500k
+re-runs below. Upstream's README describes 12-05 (500k steps, 48 min 47 s on a 4090 = 171 steps/s, "98 minutes"
+struck out); nothing says how 12-08, which shipped with the training code, was trained. So the shipped recipe
+does reproduce the checkpoint it documents; 12-08 is a better run of unknown recipe (1M steps matches it).
 
 Training recipe options (ours; defaults = upstream): `train.material_log` (names in `material_ranges` sampled
 log-uniformly, default `[edge_ke]`), `train.tri_ka_ratio: [lo, hi]` (tri_ka = tri_ke × ratio, replaces the tri_ka
