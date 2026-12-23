@@ -814,7 +814,8 @@ the optimizer once more (encoder, one mean-aggregation block, head; 113,574 → 
 
 What 60k-step fine-tunes show (gain = fine-tuned control / two-level, both on the PyTorch path; closed loop of
 `residual_anatomy.py anatomy --stiffness 10,30,100,300`; three two-level networks trained apart agree to ±20 %;
-two controls differ by ≤ 12 %, once 1.4×):
+two controls differ by ≤ 12 %, once 1.4×; all scored on the solver of ea78f44, before the collider barrier and
+the walk-ahead detection):
 - Smooth motion (pinned swing, free drape), residual ; error against the converged step, K = 5 / 8 / 15:
   tri_ke 100 1.9–2.5 ; 2.7–2.9 / 2.1 ; 2.4–2.6 / 2.2–3.2 ; 2.8–3.1, tri_ke 300 1.7–2.0 ; 2.3–2.8 / 1.8–2.5 ; 2.6–2.7 /
   1.4–2.2 ; 2.7–3.2, tri_ke 30 1.2–1.8 ; 1.8–1.9 / 1.7–2.1 ; 1.5–1.7 / 1.4–1.9 ; 0.9–1.6, tri_ke 10 0.8–1.9 ; 1.0–2.0.
