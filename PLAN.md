@@ -73,9 +73,10 @@ through contact. Newton PR not used.
     network: not tested, nothing argues for it.
   Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
   our energies in the loop (tets, plasticity, DAT, stick); training data of our own.
-  In flight (2026-12-22): `outputs/train-2m` (GPU 1, detached, runs from `.cache/wt-trainexp`). When it ends:
-  score its last checkpoints without franka (is 2M better than 1M beyond the ~10 % seed spread?), then make
-  `.venv-sa` the `.venv` here (node a6000 is done) and retire `.cache/wt-trainexp`.
+  2M steps is no better than 1M (`out/eval/score2m-report.md`: within seed spread at K = 5–15, worse at
+  K = 30, where its swing gains energy). Longer training is closed too.
+  Housekeeping once no job uses the old env: make `.venv-sa` the `.venv` here (node a6000 is done) and retire
+  `.cache/wt-trainexp`.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
