@@ -51,6 +51,13 @@ through contact. Newton PR not used.
   budget as an input, a deeper or two-level network); the stiff swing at K = 15; K = 5; our energies in the
   loop (tets, plasticity, DAT, stick); training data of our own.
   Training branch `train-exp` (not merged to master): recipe options, crash fix, +18 % throughput.
+  In flight (2026-12-22), all detached from any session:
+  - here: `outputs/train-1m-seed2` (GPU 0), `outputs/train-2m` (GPU 1), started by `.cache/run_training.sh`;
+  - node a6000: `/workspace/nedo/outputs/train-both-{mid,wide}-1m` under `supervise.sh`.
+  When they finish: score each like the others (full suite, K 45/60, stiff sweep, swing) on the bank at code
+  f71d00b into `out/eval/v2/`; repeat the 1M network's tri_ke 10 drape (one run did not rest); decide the
+  default checkpoint; then make `.venv-sa` the `.venv` on both machines (runs still use the old one), remove
+  `/workspace/cache` on the node, and merge `train-exp` into master.
   Open: inference still captures its CUDA graphs on PyTorch's pooled streams (`solver/graph.py`,
   `deformable_body.py`, `joint_body.py`), the pattern behind the training crash (a destroyed graph frees the
   cuBLAS workspace of a stream another live graph replays on); the crash in `eval_network.py` that was worked
