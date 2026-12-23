@@ -55,10 +55,11 @@ through contact. Newton PR not used.
   stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
   What limits convergence is measured (CODE.md "What limits convergence"): conditioning, not the step scale;
   the network is level with the best one-level first-order method. So, in this order:
-  - [x] Extrapolated start guess with an energy guard: opt-in `solver.initialization: extrapolated` (CODE.md):
-    K ≈ 7–10 reaches today's K = 15 error on smooth steps, bank −6 / −14 / −16 % at K = 5 / 8 / 15. Not the
-    default: crumple does not come to rest at K = 15 (stick springs). Open: make it damp (or train with it),
-    then default; co-sim solvers.
+  - [x] Extrapolated start guess (energy test + acceleration-consistency weight): opt-in
+    `solver.initialization: extrapolated` (CODE.md): K ≈ 6–10 reaches today's K = 15 error on smooth steps, bank
+    −31 / −24 / −16 % at K = 5 / 8 / 15. Not the default: it gains energy where the solve barely moves a mode
+    (the released can slides off the ground; cup, crumple settle slower). Open: a start that keeps the velocity
+    of such modes (or a network trained with this start), then default; co-sim solvers.
   - A two-level network (coarse grid ~4 h or finer, acting every iteration), aimed at tri_ke 30–300: the exact
     coarse-solve oracle gives K = 8 the residual of plain K = 15–30 there. Score it on position error against
     a converged step (`bench/residual_anatomy.py`), not on the residual alone.

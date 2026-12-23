@@ -55,44 +55,47 @@ def _predict_step(
         target[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
 
 
-@wp.func
-def _extrapolated(i: int, inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3],
-                  previous_velocity: wp.array[wp.vec3], scale: float):
-    """x_hat + beta dt (v - v_prev): the last step's acceleration carried on, in all three axes."""
-    return inertial[i] + scale * (velocity[i] - previous_velocity[i])
-
-
 @wp.kernel(enable_backward=False)
-def _extrapolation_midpoint(inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3],
-                            previous_velocity: wp.array[wp.vec3], scale: float, groups: wp.array[wp.int32],
-                            target: wp.array[wp.vec3], midpoint: wp.array[wp.vec3]):
+def _extrapolation(inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
+                   last_acceleration: wp.array[wp.vec3], scale: float, groups: wp.array[wp.int32],
+                   target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3]):
+    """x_hat + beta dt w (v - v_prev): the last step's acceleration carried on, in all three axes, weighted by how
+    well it agrees with the one before, w = clamp(a_n . a_n-1 / max(|a_n|^2, |a_n-1|^2), 0, 1); then stores a_n."""
     i = wp.tid()
-    midpoint[i] = target[i]
+    a = velocity[i] - previous_velocity[i]
+    p = last_acceleration[i]
+    w = wp.clamp(wp.dot(a, p) / wp.max(wp.max(wp.dot(a, a), wp.dot(p, p)), 1.0e-30), 0.0, 1.0)
+    last_acceleration[i] = a
+    extrapolated[i] = target[i]
     if groups[i] >= 0:
-        midpoint[i] = 0.5 * (target[i] + _extrapolated(i, inertial, velocity, previous_velocity, scale))
+        extrapolated[i] = inertial[i] + scale * w * a
 
 
 @wp.kernel(enable_backward=False)
-def _extrapolation_slope(inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3],
-                         previous_velocity: wp.array[wp.vec3], scale: float, groups: wp.array[wp.int32],
-                         target: wp.array[wp.vec3], gradient: wp.array[wp.vec3], mass: wp.array[float],
-                         margin: float, slope: wp.array[float]):
+def _extrapolation_midpoint(target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3],
+                            midpoint: wp.array[wp.vec3]):
+    i = wp.tid()
+    midpoint[i] = 0.5 * (target[i] + extrapolated[i])
+
+
+@wp.kernel(enable_backward=False)
+def _extrapolation_slope(groups: wp.array[wp.int32], target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3],
+                         gradient: wp.array[wp.vec3], mass: wp.array[float], margin: float, slope: wp.array[float]):
     """Per vertex: the gradient's component along the switch from the adaptive to the extrapolated start, plus
     `margin` m |switch|^2 (the switch must lower the energy by that much)."""
     i = wp.tid()
     slope[i] = 0.0
     if groups[i] >= 0:
-        delta = _extrapolated(i, inertial, velocity, previous_velocity, scale) - target[i]
+        delta = extrapolated[i] - target[i]
         slope[i] = wp.dot(gradient[i], delta) + margin * mass[i] * wp.dot(delta, delta)
 
 
 @wp.kernel(enable_backward=False)
-def _extrapolation_choose(inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3],
-                          previous_velocity: wp.array[wp.vec3], scale: float, groups: wp.array[wp.int32],
-                          group_slope: wp.array[float], target: wp.array[wp.vec3]):
+def _extrapolation_choose(groups: wp.array[wp.int32], group_slope: wp.array[float], extrapolated: wp.array[wp.vec3],
+                          target: wp.array[wp.vec3]):
     i = wp.tid()
     if groups[i] >= 0 and group_slope[groups[i]] < 0.0:
-        target[i] = _extrapolated(i, inertial, velocity, previous_velocity, scale)
+        target[i] = extrapolated[i]
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,8 @@ class Solver:
         for index, (start, end) in enumerate(self.group_bounds):
             self.start_groups[start:end] = index
         self.start_groups[self.pin_indices] = -1
+        # v - v_prev of the last predicted step (one solver = one trajectory, like the state kept in `Energy`)
+        self.last_acceleration = torch.zeros_like(model.rest)
 
         if not network.training:
             self.inference_network()
@@ -237,11 +242,13 @@ class Solver:
     def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None, gradient=None):
         """Inertial position x_hat (`inertial_out`) and the start of the iterations (`target_out`).
         `initialization`: inertial = x_hat; gravity = x_hat + beta g dt^2; adaptive = x_hat plus the last step's
-        vertical acceleration, clamped to [0, gravity]; extrapolated = per optimizer group, x_hat + beta dt (v - v_prev)
-        (all axes, unclamped) instead of the adaptive start if that lowers the step's incremental potential by more
-        than `EXTRAPOLATION_MARGIN`. The change of the potential is the slope at the midpoint of the two (exact for a
-        quadratic): `gradient(x, inertial)` is the energy gradient of the step at x, one evaluation. A velocity jump
-        (an impact, a kick) makes the extrapolated start worse than the adaptive one, and its energy higher."""
+        vertical acceleration, clamped to [0, gravity]; extrapolated = per optimizer group,
+        x_hat + beta dt w (v - v_prev) (all axes; w per vertex: how well the last two accelerations agree,
+        `_extrapolation`, so a velocity jump or a contact bounce is not carried on) instead of the adaptive start if
+        that lowers the step's incremental potential by more than `EXTRAPOLATION_MARGIN`. The change of the potential
+        is the slope at the midpoint of the two (exact for a quadratic): `gradient(x, inertial)` is the energy
+        gradient of the step at x, one evaluation. A velocity jump (an impact, a kick) makes the extrapolated start
+        worse than the adaptive one, and its energy higher."""
         dt = self.model.config.dt
         damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
         mode = _INIT_MODES[self.config.initialization]
@@ -282,24 +289,28 @@ class Solver:
                 target_out[self.pin_indices] = control.pin_targets
         if mode == 3:
             n, scale = len(state.positions), float(beta * dt)
-            common = [(inertial_out, wp.vec3), (state.velocity, wp.vec3), (prev_vel, wp.vec3), scale,
-                      self.start_groups]
-            midpoint = torch.empty_like(target_out)
+            extrapolated, midpoint = torch.empty_like(target_out), torch.empty_like(target_out)
             slope = torch.empty(n, dtype=torch.float32, device=target_out.device)
             group_slope = torch.empty(len(self.group_bounds), dtype=torch.float32, device=target_out.device)
             stream = warp_stream(state.positions.device)
             with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
-                self._launcher.launch(_extrapolation_midpoint, n, [*common, (target_out, wp.vec3),
+                self._launcher.launch(_extrapolation, n, [
+                    (inertial_out, wp.vec3), (state.velocity, wp.vec3), (prev_vel, wp.vec3),
+                    (self.last_acceleration, wp.vec3), scale, self.start_groups, (target_out, wp.vec3),
+                    (extrapolated, wp.vec3)])
+                self._launcher.launch(_extrapolation_midpoint, n, [(target_out, wp.vec3), (extrapolated, wp.vec3),
                                                                    (midpoint, wp.vec3)])
             g = gradient(midpoint, inertial_out)
             with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
                 margin = 0.5 * EXTRAPOLATION_MARGIN / self.base_energy.inertia_dt ** 2
-                self._launcher.launch(_extrapolation_slope, n, [*common, (target_out, wp.vec3), (g, wp.vec3),
-                                                                self.model.vertex_mass, margin, slope])
+                self._launcher.launch(_extrapolation_slope, n, [
+                    self.start_groups, (target_out, wp.vec3), (extrapolated, wp.vec3), (g, wp.vec3),
+                    self.model.vertex_mass, margin, slope])
             for index, (start, end) in enumerate(self.group_bounds):
                 torch.sum(slope[start:end], dim=0, keepdim=True, out=group_slope[index:index + 1])
             with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
-                self._launcher.launch(_extrapolation_choose, n, [*common, group_slope, (target_out, wp.vec3)])
+                self._launcher.launch(_extrapolation_choose, n, [self.start_groups, group_slope,
+                                                                 (extrapolated, wp.vec3), (target_out, wp.vec3)])
         return inertial_out, target_out
 
     @torch.no_grad()
