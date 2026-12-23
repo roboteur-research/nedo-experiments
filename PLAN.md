@@ -49,7 +49,12 @@ through contact. Newton PR not used.
   stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
   Open: stiff cloth in motion is as slow to converge as before (needs more than a wider range: the remaining
   budget as an input, a deeper or two-level network); the stiff swing at K = 15; K = 5; our energies in the
-  loop (tets, plasticity, DAT, stick); training data of our own; the rare CUDA crash in training.
+  loop (tets, plasticity, DAT, stick); training data of our own.
+  Training branch `train-exp` (not merged to master): recipe options, crash fix, +18 % throughput.
+  Open: inference still captures its CUDA graphs on PyTorch's pooled streams (`solver/graph.py`,
+  `deformable_body.py`, `joint_body.py`), the pattern behind the training crash (a destroyed graph frees the
+  cuBLAS workspace of a stream another live graph replays on); the crash in `eval_network.py` that was worked
+  around by turning GC off may be this.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30
