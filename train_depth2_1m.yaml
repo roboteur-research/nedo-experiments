@@ -1,7 +1,0 @@
-# train_1m.yaml with a second block on the fine graph: the equal-size alternative to the coarse level of
-# train_coarse_1m.yaml (as a fine-tune it matched the coarse level on soft cloth and at contact and lost to it on
-# stiff cloth in smooth motion, CODE.md "Two-level network"). No fused kernels at depth 2: PyTorch path only.
-base_config: train_1m.yaml
-
-network:
-  depth: 2

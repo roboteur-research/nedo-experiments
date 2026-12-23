@@ -35,42 +35,64 @@ through contact. Newton PR not used.
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; in-plane plasticity if springback of formed
   shapes is too strong (crumple opens more on the criss-cross mesh).
 - [ ] Model validity (CODE.md "Is the model physical"). Done: bending independent of resolution
-  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect. In progress: the pinned-sheet
-  solver defect, how stiff a cloth the network handles. Open: colliders are no barrier (thin ones are
-  tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
+  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect, colliders are a barrier for vertices
+  (CODE.md "Collider barrier"). In progress: the pinned-sheet
+  solver defect, how stiff a cloth the network handles. Open: the barrier's gaps (cloth edges against
+  collider edges and corners, so thin features still get between vertices and the barrier has to let go of
+  cloth they got through or overstretched: a dancer's hand still catches a skirt for 0.1–0.6 s in half the
+  `ballet` runs, as before the barrier, and cloth around a thin plate's rim is let go too, so a 1 kg plate
+  goes through the trampoline; concave single-mesh colliders at speed; open meshes. Collider primitives in
+  DAT, as `JointBody` has, or a second plane per component would close them); the barrier's cost alone on a
+  GPU and its two per-iteration kernels (one could move into DAT's first kernel); per-vertex contact penalty;
+  `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
+  Unexplained: in `sphere` each sheet crosses itself (edge through triangle of the same sheet) in ~85 of 91
+  frames, 60–80 crossings at worst; no crossings between layers, none in trampoline. Guess, unchecked:
+  neighbouring triangles that detection skips by design (`filter_rings: 2`) in tight folds.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
-  `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest).
-  Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius.
-  Open: contact re-detection is the largest cost outside the iterations (3–4 per step in fast scenes);
-  the first step after a rest is under-solved (step scale has to climb back).
+  `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest), contact detections on the
+  walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases).
+  Tried, nothing to gain: network tile size, merging small kernels, other scenes' query radius, a wider
+  detection margin.
+  Open: ~1 detection per step remains while bodies move fast (removing it needs a per-step detection radius on
+  the GPU or incremental candidate updates; the margin sweep suggests little is left);
+  the first step after a rest is under-solved (step scale has to climb back; a plain reset does not fix it).
 - [ ] A better network (CODE.md "Network evaluation"). Done: pipeline reproduces the released network at 1M
-  steps; budgets 5–60 help on the soft-cloth bank and at long budgets; a stiffer material range fixes the
-  stiff-membrane energy gain at K ≥ 30. In training: 1M-step runs of `budgets` and `both`.
+  steps (three seeds: level with it at K = 5–15 without franka, better at K ≥ 30). Recipe changes (budgets,
+  stiffer material ranges incl. mid/wide) gave no win on soft cloth and are closed. Default checkpoint stays
+  the released 2026-12-08: no network of ours beats it at K ≤ 15.
   What limits convergence is measured (CODE.md "What limits convergence"): conditioning, not the step scale;
   the network is level with the best one-level first-order method. So, in this order:
-  - Start guess extrapolated with the last acceleration in all axes, with a guard for velocity jumps
-    (engine-side, 2–5× lower residual on smooth steps at tri_ke ≤ 100 in an 11-step loop; untested over long
-    rollouts and with a network trained for it).
-  - A two-level network (coarse grid ~4 h or finer, acting every iteration), aimed at tri_ke 30–300: the exact
-    coarse-solve oracle gives K = 8 the residual of plain K = 15–30 there. Score it on position error against
-    a converged step (`bench/residual_anatomy.py`), not on the residual alone.
+  - [x] Extrapolated start guess (energy test + acceleration-consistency weight): opt-in
+    `solver.initialization: extrapolated` (CODE.md): K ≈ 6–10 reaches today's K = 15 error on smooth steps, bank
+    −31 / −24 / −16 % at K = 5 / 8 / 15. Not the default: it gains energy where the solve barely moves a mode
+    (the released can slides off the ground; cup, crumple settle slower). Open: a start that keeps the velocity
+    of such modes (or a network trained with this start), then default; co-sim solvers. The stalled modes are
+    rigid/sheet-scale, what a two-level network is meant to converge: retest with it. Candidate use before
+    that: per scene, on cloth-only scenes without free-sliding bodies (sphere, drapes, trampoline) at K 8–10.
+  - Two-level network: built (`network.coarse`, CODE.md "Two-level network", `out/model/two-level.md`) and
+    judged with 60k-step fine-tunes of the 1M network. A coarse level 4 edges apart recovers about half of the
+    exact coarse solve's gain on stiff cloth in smooth motion (tri_ke 100–300: error 2.3–3.2× lower at equal K,
+    K = 8 ≈ plain K 14–15), 1.2–1.8× on the soft bank without franka; worse on the first step after rest and
+    on the 5-layer drape; franka's two hard states fail in all two-level networks (and in 2 of 5 plain
+    fine-tunes). A second fine block (depth 2) instead: level on soft cloth, better at contact and franka,
+    half the gain or less on stiff cloth. Next: from-scratch runs `train_coarse_1m.yaml` against the 1M seeds
+    and `train_1m_depth2.yaml` (stiff range: `train_coarse_stiff_1m.yaml`); score with
+    `residual_anatomy.py anatomy --stiffness 10,30,100,300` and the bank `--without trampoline`.
+    Then, only for a winner: fused kernels (the coarse nodes can ride in the four launches as a group with its
+    own weights), cloth + tets, the first-step loss, retest the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
     network on stiff cloth, or more levels). No oracle short of Newton got it under K = 15.
-  - A step-scale reset when the gradient jumps after rest (2–4× on that one step).
-  - Dropped: step-size control in motion, the remaining budget as an input (no measured headroom). A deeper
-    network: not tested, nothing argues for it.
+  - Dropped: a step-scale reset after rest (mixed: 1.2–3× better on 3 kick cases, 1.4× worse on swing-100),
+    step-size control in motion, the remaining budget as an input (no measured headroom). On the coarse
+    level: a per-vertex gate on its correction, pooled |feature| inputs, a contact mask, acting on the first
+    iterations only.
   Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
   our energies in the loop (tets, plasticity, DAT, stick); training data of our own.
-  Training branch `train-exp` merged into master (recipe options, crash fix, +18 % throughput); the
-  in-flight runs below still execute from its checkout `.cache/wt-trainexp`.
-  In flight (2026-12-22), all detached from any session:
-  - here: `outputs/train-1m-seed2` (GPU 0), `outputs/train-2m` (GPU 1), started by `.cache/run_training.sh`;
-  - node a6000: `/workspace/nedo/outputs/train-both-{mid,wide}-1m` under `supervise.sh`.
-  When they finish: score each like the others (full suite, K 45/60, stiff sweep, swing) on the bank at code
-  f71d00b into `out/eval/v2/`; repeat the 1M network's tri_ke 10 drape (one run did not rest); decide the
-  default checkpoint; then make `.venv-sa` the `.venv` on both machines (runs still use the old one), remove
-  `/workspace/cache` on the node, and retire the `.cache/wt-trainexp` worktree.
+  2M steps is no better than 1M (`out/eval/score2m-report.md`: within seed spread at K = 5–15, worse at
+  K = 30, where its swing gains energy). Longer training is closed too.
+  Housekeeping once no job uses the old env: make `.venv-sa` the `.venv` here (node a6000 is done) and retire
+  `.cache/wt-trainexp`.
 - [x] Second-order integrator: opt-in `physics.integrator: bdf2` (plain solver, eager + graph). Removes the swing,
   spin and bounce damping of implicit Euler (CODE.md).
   Open before it can be a default: the pinned stiff-membrane energy gain (needs a retrained network), K ≥ 30

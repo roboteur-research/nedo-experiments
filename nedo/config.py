@@ -114,7 +114,7 @@ class SolverConfig:
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting"):
             raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
-        if self.initialization not in ("inertial", "adaptive", "gravity"):
+        if self.initialization not in ("inertial", "adaptive", "gravity", "extrapolated"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))

@@ -40,8 +40,7 @@ from nedo.state import Control, History  # noqa: E402
 import eval_network as ev  # noqa: E402  (snapshot / restore of a simulation)
 
 DEV = torch.device("cuda")
-MAIN = Path("/home/xl0/work/projects/nedo")  # the main checkout: weights live there, not in a worktree
-WEIGHTS = MAIN / "outputs/train-1m/weights_1000000.pt"
+WEIGHTS = ROOT / "outputs/train-1m/weights_1000000.pt"  # in a worktree pass --weights (outputs/ is not tracked)
 OUT = ROOT / "out/model/residual-anatomy"
 SCENES = {
     "drape": ("sphere", ["scene.layers=1", "scene.settle_seconds=10"]),

@@ -243,8 +243,8 @@ class _DeformableBodyGraph:
     def _init_state(self, owner: "DeformableBody", state, control):
         dev, nv, n_surf = owner.device, owner.nv, owner.n_surf
         n_tot = nv + n_surf
-        self.x_prev, self.x_curr, self.x_next, self.x_prop, self.x_pred, self.grad = [
-            torch.empty((n_tot, 3), dtype=torch.float32, device=dev) for _ in range(6)
+        self.x_prev, self.x_curr, self.x_next, self.x_prop, self.x_pred, self.grad, self.walk_reference = [
+            torch.empty((n_tot, 3), dtype=torch.float32, device=dev) for _ in range(7)
         ]
         self.cloth_prev, self.cloth_curr, self.cloth_pred, self.cloth_grad = (
             self.x_prev[:nv], self.x_curr[:nv], self.x_pred[:nv], self.grad[:nv]
@@ -459,7 +459,7 @@ class _DeformableBodyGraph:
         owner._launch_body_rest_shape(self.body_next_target_wp, self.body_dm_wp, self.body_area_wp)
         owner.joint.dat.project(self.snapshot, self.x_pred, self.x_prev, pair_counts=self.pair_counts,
                                 positions_out=self.x_curr, refresh_out=self.refresh_flag)
-        wp.capture_if(self.refresh_flag_wp, self.refresh)
+        wp.capture_if(self.refresh_flag_wp, self._walk_refresh)
         extra = max(owner.config.init_substeps - 1, 0)
         if extra > 0:
             wp.launch(_predictor_init, 1,
@@ -472,7 +472,7 @@ class _DeformableBodyGraph:
         self.owner.joint.dat.project(self.snapshot, self.x_pred, self.x_curr, pair_counts=self.pair_counts,
                                      positions_out=self.x_next, refresh_out=self.refresh_flag)
         self.x_curr.copy_(self.x_next)
-        wp.capture_if(self.refresh_flag_wp, self.refresh)
+        wp.capture_if(self.refresh_flag_wp, self._walk_refresh)
         wp.launch(_predictor_advance, 1,
                   inputs=[self.refresh_flag_wp, self.pred_remaining_wp, self.status_wp, self.pred_cond_wp])
 
@@ -490,7 +490,7 @@ class _DeformableBodyGraph:
             float(cfg.dt), float(cfg.gravity),
             base_energy._empty_planes, base_energy._empty_planes, base_energy._empty_planes,
             float(cfg.body_contact_radius), 0.0, float(mat.friction), float(cfg.friction_eps * cfg.dt),
-            base_energy._empty_planes, self.cloth_grad_wp, self.drift_stats_wp,
+            base_energy._empty_planes, base_energy._no_loads, self.cloth_grad_wp, self.drift_stats_wp,
         ])
         elastic_count = max(len(solver.model.faces), len(solver.model.bending_indices))
         if elastic_count:
@@ -548,8 +548,14 @@ class _DeformableBodyGraph:
         if self.query is not None:
             wp.capture_if(self.refresh_flag_wp, self.refresh)
 
-    def refresh(self):
-        self.query.positions.copy_(self.x_curr)
+    def _walk_refresh(self):
+        self.owner.joint.dat.walk_reference(self.x_curr, self.x_pred, out=self.walk_reference)
+        self.refresh(self.walk_reference)
+
+    def refresh(self, reference=None):
+        """Detect contacts at `reference` (default: the current positions), which becomes the snapshot's reference."""
+        reference = self.x_curr if reference is None else reference
+        self.query.positions.copy_(reference)
         self.query.calculate()
         wp.launch(_check_capacity, 1, inputs=[
             wp.from_torch(self.query.summary), len(self.pairs.vertex_ids), len(self.pairs.edge_a),
@@ -557,10 +563,10 @@ class _DeformableBodyGraph:
             self.query.vt.limit is None, self.query.ee.limit is None,
             self.safe_wp, self.status_wp, self.condition_wp,
         ])
-        wp.capture_if(self.safe_wp, self.pack_snapshot)
+        wp.capture_if(self.safe_wp, lambda: self.pack_snapshot(reference))
 
-    def pack_snapshot(self):
-        self.snapshot.reference.copy_(self.x_curr)
+    def pack_snapshot(self, reference):
+        self.snapshot.reference.copy_(reference)
         if self.query.counting is not None:
             self.query.counting.copy_pairs_into(self.pairs, self.status_wp, None, self.bucket_ends_wp)
             return
@@ -632,8 +638,11 @@ class DeformableBody:
             raise ValueError("DeformableBody requires a non-empty body surface mesh")
         if solver.bdf2:
             raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not DeformableBody")
+        if solver.config.initialization == "extrapolated":
+            raise NotImplementedError("solver.initialization=extrapolated needs the plain solver, not DeformableBody")
         wp.init()
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
+        solver.barrier, solver.base_energy.barrier_load = False, None  # the body takes part in DAT: the barrier here
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
         self.device, self.nv, self.nb = body.device, len(solver.model.rest), len(body)
         self.positions = body.clone()
@@ -822,7 +831,7 @@ class DeformableBody:
         state.candidate = state.positions.clone()
         for _ in range(self.config.init_substeps):
             c_prev, b_prev = state.candidate, self.body_surf
-            state.candidate, self.body_surf = self.joint.project(c_prev, b_prev, cloth_tgt, body_tgt)
+            state.candidate, self.body_surf = self.joint.project(c_prev, b_prev, cloth_tgt, body_tgt, walk=True)
             if not self.joint.last_body_moved and (cloth_tgt - state.candidate).abs().max() < 1e-6:
                 break
             if (cloth_tgt - state.candidate).abs().max() < 1e-6 and (body_tgt - self.body_surf).abs().max() < 1e-6:

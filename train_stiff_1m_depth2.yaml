@@ -1,0 +1,6 @@
+# train_stiff_1m.yaml with two graph blocks: information travels two vertices per iteration instead of one
+# (CODE.md "What limits convergence": reach is what limits cloth around tri_ke 100).
+base_config: train_stiff_1m.yaml
+
+network:
+  depth: 2

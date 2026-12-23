@@ -165,6 +165,10 @@ class Energy:
         # All are only ever written in place: a captured step graph holds their pointers.
         self.body_slip = None
         self.body_slip_wp = self._empty_planes
+        # Collider barrier (`Solver.release_held`): (N, collider components) [N], what the barrier carries of each
+        # contact beyond the penalty, as of the last iteration. Friction and `body_wrench` count it. None = none.
+        self.barrier_load = None
+        self._no_loads = from_torch(model.rest.new_empty((0, 0)))
         self._no_stick = self._stick_table(0)
         self.stick = self._no_stick
 
@@ -265,7 +269,7 @@ class Energy:
     def body_wrench(self, positions, velocity, planes, body_stiffness=None):
         """Contact + friction reaction on each collider component for the step that ended at `positions` with
         `velocity`, given the body-contact `planes` that step used. Returns (components, 2, 3): force [N] and
-        torque about the world origin [N m]."""
+        torque about the world origin [N m]. Includes `barrier_load`, which is the step's last iteration's."""
         config, material = self.model.config, self.model.material
         wrench = positions.new_zeros((planes.collision_points.shape[1], 2, 3))
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
@@ -274,7 +278,8 @@ class Energy:
                 (planes.collision_points, wp.vec3), (planes.collision_displacement, wp.vec3),
                 (planes.collision_normals, wp.vec3), config.body_contact_radius,
                 config.body_contact_stiffness if body_stiffness is None else body_stiffness,
-                material.friction, config.friction_eps * config.dt, self.body_slip_wp, (wrench, wp.vec3)])
+                material.friction, config.friction_eps * config.dt, self.body_slip_wp,
+                self._no_loads if self.barrier_load is None else self.barrier_load, (wrench, wp.vec3)])
         return wrench
 
     def _body_arrays(self, contact):
@@ -385,6 +390,7 @@ class Energy:
                     x, inertia, previous, mass, self.inertia_dt, config.gravity,
                     *body, config.body_contact_radius, body_k, material.friction, epsilon,
                     self.body_slip_wp if body_contact is not None else self._empty_planes,
+                    self._no_loads if self.barrier_load is None or body_contact is None else self.barrier_load,
                     grad_arg, self._drift_stats_wp,
                 ],
             )

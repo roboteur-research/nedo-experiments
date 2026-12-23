@@ -491,6 +491,15 @@ def _apply_truncation(
             wp.atomic_max(refresh, 1, 1)
 
 
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _walk_reference(current: wp.array[wp.vec3], target: wp.array[wp.vec3], reach: float,
+                    reference: wp.array[wp.vec3]):
+    i = wp.tid()
+    c = current[i]
+    u = target[i] - c
+    reference[i] = c + u * wp.min(1.0, reach / wp.max(wp.length(u), 1.0e-30))
+
+
 @wp.kernel(grid_stride=False, module="unique", module_options={"fuse_fp": False, "enable_backward": False})
 def _init_projection(reference: wp.array[wp.vec3], proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
                      displacement: wp.array[wp.vec3], vert_boxes: wp.array[wp.vec4i],
@@ -542,6 +551,19 @@ class DAT:
     @property
     def radius(self):
         return self.gamma * self.query_radius * 0.5
+
+    @torch.no_grad()
+    def walk_reference(self, current: torch.Tensor, target: torch.Tensor, out: torch.Tensor | None = None):
+        """Where to detect contacts on a walk from `current` (inside the ball) towards `target`: every vertex moved
+        towards its target by at most 0.9 radius. `current` stays inside the new ball, and the target is as close to
+        its centre as that allows (at it, if within reach), so one detection covers up to 1.9 radii of the walk
+        instead of one and leaves the iterations room around the target. Any reference is sound: a pair not listed
+        is >= query_radius apart there, and every vertex stays within the radius of it."""
+        out = torch.empty_like(current) if out is None else out
+        with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(_walk_reference, len(current), [
+                (current, wp.vec3), (target, wp.vec3), 0.9 * self.radius, (out, wp.vec3)])
+        return out
 
     @torch.no_grad()
     def project(self, snapshot: ContactSnapshot, proposed: torch.Tensor, current: torch.Tensor,

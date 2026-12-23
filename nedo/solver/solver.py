@@ -5,6 +5,7 @@ import torch
 import warp as wp
 
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
+from ..collision.body import BARRIER_GAP, BARRIER_YIELD, hold_outside_planes, mark_let_go, release_held
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
@@ -12,8 +13,11 @@ from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
 
-_INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
+_INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2, "extrapolated": 3}
 BDF2_BETA = 4.0 / 9.0  # BDF2 step: x - x_hat = BDF2_BETA dt^2 M^-1 f(x)
+# initialization=extrapolated takes the extrapolated start if it lowers the step's energy by more than this times
+# |switch|^2_M / (2 h^2); an extrapolation that lands exactly on the solution lowers it by at least 1 times that.
+EXTRAPOLATION_MARGIN = 0.5
 
 
 @wp.kernel(enable_backward=False)
@@ -50,6 +54,49 @@ def _predict_step(
     else:
         dy = wp.clamp((previous_velocity[i][1] - v[1]) * dt * beta, 0.0, gravity_step)
         target[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
+
+
+@wp.kernel(enable_backward=False)
+def _extrapolation(inertial: wp.array[wp.vec3], velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
+                   last_acceleration: wp.array[wp.vec3], scale: float, groups: wp.array[wp.int32],
+                   target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3]):
+    """x_hat + beta dt w (v - v_prev): the last step's acceleration carried on, in all three axes, weighted by how
+    well it agrees with the one before, w = clamp(a_n . a_n-1 / max(|a_n|^2, |a_n-1|^2), 0, 1); then stores a_n."""
+    i = wp.tid()
+    a = velocity[i] - previous_velocity[i]
+    p = last_acceleration[i]
+    w = wp.clamp(wp.dot(a, p) / wp.max(wp.max(wp.dot(a, a), wp.dot(p, p)), 1.0e-30), 0.0, 1.0)
+    last_acceleration[i] = a
+    extrapolated[i] = target[i]
+    if groups[i] >= 0:
+        extrapolated[i] = inertial[i] + scale * w * a
+
+
+@wp.kernel(enable_backward=False)
+def _extrapolation_midpoint(target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3],
+                            midpoint: wp.array[wp.vec3]):
+    i = wp.tid()
+    midpoint[i] = 0.5 * (target[i] + extrapolated[i])
+
+
+@wp.kernel(enable_backward=False)
+def _extrapolation_slope(groups: wp.array[wp.int32], target: wp.array[wp.vec3], extrapolated: wp.array[wp.vec3],
+                         gradient: wp.array[wp.vec3], mass: wp.array[float], margin: float, slope: wp.array[float]):
+    """Per vertex: the gradient's component along the switch from the adaptive to the extrapolated start, plus
+    `margin` m |switch|^2 (the switch must lower the energy by that much)."""
+    i = wp.tid()
+    slope[i] = 0.0
+    if groups[i] >= 0:
+        delta = extrapolated[i] - target[i]
+        slope[i] = wp.dot(gradient[i], delta) + margin * mass[i] * wp.dot(delta, delta)
+
+
+@wp.kernel(enable_backward=False)
+def _extrapolation_choose(groups: wp.array[wp.int32], group_slope: wp.array[float], extrapolated: wp.array[wp.vec3],
+                          target: wp.array[wp.vec3]):
+    i = wp.tid()
+    if groups[i] >= 0 and group_slope[groups[i]] < 0.0:
+        target[i] = extrapolated[i]
 
 
 @dataclass(frozen=True)
@@ -94,6 +141,15 @@ class Solver:
             self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
         if model.config.friction_stick and not network.training:
             base_energy.enable_stick(len(self.body_query.components) if self.body_query is not None else 0)
+        # Colliders are a barrier (`hold_outside`, `release_held`): not while training, and not under JointBody /
+        # DeformableBody, whose colliders take part in DAT.
+        self.barrier = self.body_query is not None and not network.training
+        self._pinned_u8 = model.pinned.view(torch.uint8)
+        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
+        self._cloth_u8 = torch.zeros_like(self._pinned_u8)
+        self._cloth_u8[model.faces[:base_energy.cloth_faces].flatten()] = 1
+        if self.barrier:
+            base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
@@ -120,6 +176,13 @@ class Solver:
                 for start, end in self.group_bounds:
                     inside = (edges[0] >= start) & (edges[0] < end)
                     self.group_graphs.append(MeshGraph.build(edges[:, inside] - start, end - start))
+        # Per vertex: its optimizer group, -1 if pinned (the extrapolated start guess is chosen per group).
+        self.start_groups = torch.empty(len(model.rest), dtype=torch.int32, device=model.rest.device)
+        for index, (start, end) in enumerate(self.group_bounds):
+            self.start_groups[start:end] = index
+        self.start_groups[self.pin_indices] = -1
+        # v - v_prev of the last predicted step (one solver = one trajectory, like the state kept in `Energy`)
+        self.last_acceleration = torch.zeros_like(model.rest)
 
         if not network.training:
             self.inference_network()
@@ -150,6 +213,42 @@ class Solver:
         result = positions.clone()
         result[self.pin_indices] = control.pin_targets
         return result
+
+    def mark_exempt(self, positions, planes):
+        """Collider barrier: the vertices it leaves alone during the step that starts at `positions` with the
+        body-contact `planes`: pins, and the ends of cloth edges that a collider has got through or that are
+        stretched beyond `BARRIER_YIELD` (`mark_let_go`)."""
+        if not self.barrier:
+            return
+        self._exempt.copy_(self._pinned_u8)
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(mark_let_go, len(self.model.edges), [
+                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, self._cloth_u8,
+                BARRIER_YIELD, (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                self._exempt])
+
+    def hold_outside(self, positions, planes):
+        """Collider barrier, in place: `positions` (a start guess or a proposal of the network) are kept in front
+        of the step's body-contact `planes`. Before DAT, which then only shortens the move."""
+        if not self.barrier:
+            return
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(hold_outside_planes, len(positions), [
+                (positions, wp.vec3), self._exempt,
+                (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                float(BARRIER_GAP * self.model.config.body_contact_radius)])
+
+    def release_held(self, gradient, positions, planes):
+        """Collider barrier, in place: `gradient` (at `positions`) without the load the barrier carries, which goes
+        to `Energy.barrier_load`. "Held" = within 1 % of the barrier's gap, for rounding."""
+        if not self.barrier:
+            return
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(release_held, len(positions), [
+                (positions, wp.vec3), self._exempt,
+                (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                float(1.01 * BARRIER_GAP * self.model.config.body_contact_radius),
+                (gradient, wp.vec3), self.base_energy.barrier_load])
 
     def _truncate(self, state, proposed):
         if self.dat is None:
@@ -186,17 +285,29 @@ class Solver:
         """A force f moves this step's solution by beta dt^2 M^-1 f from x_hat (Euler 1, BDF2 4/9 x drag)."""
         return BDF2_BETA * self.bdf2_drag() if self.is_bdf2_step(state) else 1.0
 
-    def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None):
+    def predict(self, state: State, control: Control, *, inertial_out=None, target_out=None, gradient=None):
+        """Inertial position x_hat (`inertial_out`) and the start of the iterations (`target_out`).
+        `initialization`: inertial = x_hat; gravity = x_hat + beta g dt^2; adaptive = x_hat plus the last step's
+        vertical acceleration, clamped to [0, gravity]; extrapolated = per optimizer group,
+        x_hat + beta dt w (v - v_prev) (all axes; w per vertex: how well the last two accelerations agree,
+        `_extrapolation`, so a velocity jump or a contact bounce is not carried on) instead of the adaptive start if
+        that lowers the step's incremental potential by more than `EXTRAPOLATION_MARGIN`. The change of the potential
+        is the slope at the midpoint of the two (exact for a quadratic): `gradient(x, inertial)` is the energy
+        gradient of the step at x, one evaluation. A velocity jump (an impact, a kick) makes the extrapolated start
+        worse than the adaptive one, and its energy higher."""
         dt = self.model.config.dt
         damping = math.exp(-self.model.config.damping_rate * dt) if self.model.config.damping_rate else 1.0
         mode = _INIT_MODES[self.config.initialization]
         bdf2 = self.is_bdf2_step(state)
         beta = self.step_beta(state)
         gravity_step = self.model.config.gravity * (dt * dt) if not bdf2 else self.model.config.gravity * beta * dt * dt
+        if mode == 3 and gradient is None:
+            raise NotImplementedError("initialization=extrapolated needs the step's gradient (plain Solver only)")
         if inertial_out is None:
             inertial_out = torch.empty_like(state.positions)
         if target_out is None:
-            target_out = inertial_out if (mode == 0 or gravity_step == 0.0) else torch.empty_like(state.positions)
+            aliased = mode == 0 or (mode != 3 and gravity_step == 0.0)
+            target_out = inertial_out if aliased else torch.empty_like(state.positions)
         prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
         with wp.ScopedStream(warp_stream(state.positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(
@@ -222,6 +333,30 @@ class Solver:
             inertial_out[self.pin_indices] = control.pin_targets
             if target_out is not inertial_out:
                 target_out[self.pin_indices] = control.pin_targets
+        if mode == 3:
+            n, scale = len(state.positions), float(beta * dt)
+            extrapolated, midpoint = torch.empty_like(target_out), torch.empty_like(target_out)
+            slope = torch.empty(n, dtype=torch.float32, device=target_out.device)
+            group_slope = torch.empty(len(self.group_bounds), dtype=torch.float32, device=target_out.device)
+            stream = warp_stream(state.positions.device)
+            with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
+                self._launcher.launch(_extrapolation, n, [
+                    (inertial_out, wp.vec3), (state.velocity, wp.vec3), (prev_vel, wp.vec3),
+                    (self.last_acceleration, wp.vec3), scale, self.start_groups, (target_out, wp.vec3),
+                    (extrapolated, wp.vec3)])
+                self._launcher.launch(_extrapolation_midpoint, n, [(target_out, wp.vec3), (extrapolated, wp.vec3),
+                                                                   (midpoint, wp.vec3)])
+            g = gradient(midpoint, inertial_out)
+            with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
+                margin = 0.5 * EXTRAPOLATION_MARGIN / self.base_energy.inertia_dt ** 2
+                self._launcher.launch(_extrapolation_slope, n, [
+                    self.start_groups, (target_out, wp.vec3), (extrapolated, wp.vec3), (g, wp.vec3),
+                    self.model.vertex_mass, margin, slope])
+            for index, (start, end) in enumerate(self.group_bounds):
+                torch.sum(slope[start:end], dim=0, keepdim=True, out=group_slope[index:index + 1])
+            with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
+                self._launcher.launch(_extrapolation_choose, n, [self.start_groups, group_slope,
+                                                                 (extrapolated, wp.vec3), (target_out, wp.vec3)])
         return inertial_out, target_out
 
     @torch.no_grad()
@@ -231,14 +366,29 @@ class Solver:
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
         if self.body_query is not None:
-            state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
+            state.body_contact = self.body_query.query(
+                state.positions, control.body_next, control.body_current, swept=self.barrier)
         else:
             state.body_contact = None
         if state.previous_velocity is None:
             state.previous_velocity = state.velocity.clone()
         dt = self.model.config.dt
         self.base_energy.inertia_dt = dt * math.sqrt(self.step_beta(state)) if self.is_bdf2_step(state) else dt
-        state.inertial, target = self.predict(state, control)
+        if self.dat is not None and (not self.config.reuse_contacts or state.collision_snapshot is None):
+            state.collision_snapshot = self.detect(state.positions)
+        # Without DAT the cloth contacts are detected at the start guess, so its choice does not see them.
+        snapshot = state.collision_snapshot if self.dat is not None else None
+
+        def gradient(x, inertial):
+            return self.energy.gradient(x, inertial, state.positions, state.body_contact,
+                                        cloth_pairs=None if snapshot is None else snapshot.contacts,
+                                        reference=None if snapshot is None else snapshot.reference)
+
+        state.inertial, target = self.predict(state, control, gradient=gradient)
+        if self.barrier and target is state.inertial:
+            target = target.clone()  # the start guess is held outside, the inertial position is not
+        self.mark_exempt(state.positions, state.body_contact)
+        self.hold_outside(target, state.body_contact)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
                 state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
@@ -246,17 +396,16 @@ class Solver:
                 state.collision_snapshot = self.detect(target)
             state.candidate = target.detach()
         else:
-            if not self.config.reuse_contacts or state.collision_snapshot is None:
-                state.collision_snapshot = self.detect(state.positions)
             # Walk to the start guess through DAT, re-detecting on the way: one projection stops at the DAT ball
             # around the snapshot's reference, short of the guess (also when the guess is the inertial position).
+            # Each detection is made ahead, towards the guess (`DAT.walk_reference`).
             state.candidate = state.positions.detach()
             for _ in range(8):
                 projection = self.dat.project(state.collision_snapshot, target, state.candidate)
                 state.candidate = projection.positions.detach()
                 if not projection.needs_refresh[0]:
                     break
-                state.collision_snapshot = self.detect(state.candidate)
+                state.collision_snapshot = self.detect(self.dat.walk_reference(state.candidate, target))
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
@@ -273,6 +422,7 @@ class Solver:
             body_stiffness=body_stiffness,
             reference=state.collision_snapshot.reference,
         )
+        self.release_held(gradient, candidate, state.body_contact)
         return {
             "gradient": gradient[None],
             "history": state.history,
@@ -283,7 +433,9 @@ class Solver:
     def evaluate_update(self, state, control, update, history, *, body_stiffness=None,
                         cloth_stiffness=None, compute_energy=True) -> StepResult:
         current = state.candidate.detach()
-        proposal = self._truncate(state, self.constrain(current + update[0], control))
+        proposal = self.constrain(current + update[0], control)
+        self.hold_outside(proposal, state.body_contact)
+        proposal = self._truncate(state, proposal)
         energy = None
         terms = {}
         if compute_energy:

@@ -1,4 +1,4 @@
-# train_coarse_1m.yaml on the stiff material range: train_stiff_1m.yaml (its control) with the coarse level.
+# train_stiff_1m.yaml (its control) with the coarse level: the two-level arm next to train_stiff_1m_depth2.yaml.
 base_config: train_stiff_1m.yaml
 
 network:
