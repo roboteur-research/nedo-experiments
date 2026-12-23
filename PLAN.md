@@ -39,6 +39,9 @@ through contact. Newton PR not used.
   solver defect, how stiff a cloth the network handles. Open: colliders are no barrier (thin ones are
   tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
+  Unexplained: in `sphere` each sheet crosses itself (edge through triangle of the same sheet) in ~85 of 91
+  frames, 60–80 crossings at worst; no crossings between layers, none in trampoline. Guess, unchecked:
+  neighbouring triangles that detection skips by design (`filter_rings: 2`) in tight folds.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
   `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest), contact detections on the
   walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases).
