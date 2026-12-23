@@ -1,0 +1,10 @@
+# train_coarse_stiff_1m.yaml with the stiffness range cut at tri_ke 100: the stiff range costs a plain network
+# 1.1-1.9x on soft cloth (out/eval/arch-report.md, Table C); how much of the two-level gain on stiff cloth is kept.
+base_config: train_coarse_stiff_1m.yaml
+
+train:
+  material_ranges:
+    density: [0.05, 1.0]
+    tri_ke: [5.0, 100.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]

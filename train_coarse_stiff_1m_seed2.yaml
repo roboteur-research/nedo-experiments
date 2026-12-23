@@ -1,0 +1,4 @@
+# train_coarse_stiff_1m.yaml with another seed: is the two-level result (step score and behaviour checks) the
+# architecture or the draw?
+base_config: train_coarse_stiff_1m.yaml
+seed: 318

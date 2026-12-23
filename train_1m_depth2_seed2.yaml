@@ -1,0 +1,4 @@
+# train_1m_depth2.yaml with another seed: the first one stalls on smooth soft motion (step scale at its floor);
+# is that depth 2 or the draw?
+base_config: train_1m_depth2.yaml
+seed: 318

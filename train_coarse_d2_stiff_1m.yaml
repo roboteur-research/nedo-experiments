@@ -1,0 +1,6 @@
+# train_coarse_stiff_1m.yaml with two graph blocks on the fine level: coarse level and depth 2 together.
+base_config: train_coarse_stiff_1m.yaml
+
+network:
+  depth: 2
+  coarse: 4
