@@ -10,7 +10,7 @@ from ..collision.joint import BodyDAT
 from ..energy import StitchEnergy, cross_contact, scalar_terms
 from ..energy.contact import _pack_and_drift, _reset_cross_stats
 from ..state import ContactPairs, ContactSnapshot, History, State
-from ..warp_utils import from_torch, stream_from_torch
+from ..warp_utils import from_torch, owned_stream, stream_from_torch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -615,7 +615,7 @@ class JointIterationGraph:
         ])
 
     def _capture(self, state, control):
-        stream = torch.cuda.Stream(device=self.device)
+        stream = owned_stream(self, self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
         warp_stream = stream_from_torch(stream)
         self._cap_stream = warp_stream

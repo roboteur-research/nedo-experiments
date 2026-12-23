@@ -1,4 +1,5 @@
 from functools import lru_cache
+import weakref
 
 import torch
 import warp as wp
@@ -27,6 +28,20 @@ def exclusive_stream(device) -> torch.cuda.Stream:
 
 
 _EXCLUSIVE_STREAMS = []
+
+
+def owned_stream(owner, device) -> torch.cuda.Stream:
+    """An exclusive stream that no other live `owner` holds, taken back once `owner` is gone. For graphs whose
+    owners come and go independently and may use cuBLAS (the step graphs with a non-fused network): a family
+    stream would lose its workspace with any member. The weakref callback runs before `owner`'s attributes (its
+    graphs) are destroyed, in the same deallocation, so no capture starts on the stream in between."""
+    free = _FREE_STREAMS.setdefault(str(device), [])
+    stream = free.pop() if free else exclusive_stream(device)
+    weakref.finalize(owner, free.append, stream)
+    return stream
+
+
+_FREE_STREAMS = {}  # str(device) -> exclusive streams of owners that are gone
 
 
 def warp_stream(device):

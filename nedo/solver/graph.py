@@ -19,7 +19,7 @@ from ..energy import StitchEnergy
 from ..energy.kernels import plastic_flow
 from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
-from ..warp_utils import from_torch, stream_from_torch
+from ..warp_utils import from_torch, owned_stream, stream_from_torch
 
 # Status buffer layout shared between Python and captured Warp kernels.
 ITER_INDEX = wp.constant(0)
@@ -329,7 +329,7 @@ class IterationGraph:
     def _capture_graph(self, state, control):
         device = state.positions.device
         self.load(state, control)
-        stream = torch.cuda.Stream(device=device)
+        stream = owned_stream(self, device)
         stream.wait_stream(torch.cuda.current_stream(device))
         warp_stream = stream_from_torch(stream)
         with torch.cuda.stream(stream), wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False):

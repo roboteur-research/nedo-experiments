@@ -27,7 +27,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds) — plain-python tests (no pytest
+  train_bounds, graph_streams) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
@@ -54,7 +54,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -73,6 +73,14 @@ Inference runs as one CUDA graph per step (`nedo/solver/graph.py`), GPU-resident
 anything that must happen every step has to be a kernel captured in that graph — host-side per-step code does not
 run in the resident path. Step logic exists three times: eager (`Solver.step`), graph (`IterationGraph`), and the
 co-sim solvers (`DeformableBody`, `JointBody`).
+Each step graph object captures on a stream that no other live one holds (`warp_utils.owned_stream`: exclusive
+streams, recycled once the owner is gone), not on a shared family stream: destroying a graph frees the cuBLAS
+workspace of its capture stream (see training, above), the step graphs come and go independently (viewer rebuilds,
+recapture on contact overflow, eval scenes), and with a non-fused network they use cuBLAS. On PyTorch's pool
+streams the 32nd rebuild freed a live graph's workspace (Xid 31; `tests/test_graph_streams.py`). The fused
+network uses no cuBLAS, so the shipped checkpoints were not exposed. Contact-query graphs share one stream.
+Runs are not bitwise reproducible: two identical runs differ after the first step (sphere 1 µm, trampoline 9,
+rigid-trampoline 18) and drift apart by cm within 300 steps.
 
 Time integrator (`physics.integrator`, default `euler`): implicit Euler minimises |x − x̂|²_M / (2 dt²) + U(x),
 x̂ = x + dt v. `bdf2` (ours, plain solver only; `DeformableBody`, `JointBody` and training raise) minimises the same
@@ -442,7 +450,11 @@ Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + sl
   0.5–12 % (franka's windows and the drape's first-contact step vary 3–14×); geomean of per-step medians 1–4 %.
 - Scene YAMLs are frozen into the bank (`configs/`) and every build is fingerprinted (mesh, resolved
   parameters) against it; the code is not frozen, so compare checkpoints scored with the same commit.
-- Automatic GC is off in that process: a CUDA graph freed by a GC during a later capture crashed it.
+- Automatic GC is off in that process: a collection that frees a dropped simulation while another graph is being
+  captured crashes it (`CUDAGraph::reset` during a global-mode capture: "operation not permitted when stream is
+  capturing", capture invalidated). Not the capture-stream bug: reproduced on any streams by forcing a
+  `gc.collect()` inside a capture (step or contact-query graph, objects held in a cycle). `--quick` with GC on
+  did not hit it (default and low thresholds). The viewer runs with GC on; a rebuild could hit it (not seen).
 
 Baseline on the current bank (code f71d00b, `out/eval/v2/`), geomean residual [vertex weights] at
 K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. Noise between identical runs:

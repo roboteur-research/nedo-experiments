@@ -24,7 +24,7 @@ from ..energy.physical import _stretching_coefficients
 from ..nn.fused import FusedOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, History
-from ..warp_utils import from_torch, stream_from_torch, warp_stream
+from ..warp_utils import from_torch, owned_stream, stream_from_torch, warp_stream
 from .solver import _INIT_MODES, _predict_step
 
 wp.set_module_options({"enable_backward": False})
@@ -335,7 +335,7 @@ class _DeformableBodyGraph:
     def _capture_graph(self, owner: "DeformableBody", state, control):
         dev = owner.device
         self.load(owner, state, control)
-        stream = torch.cuda.Stream(device=dev)
+        stream = owned_stream(self, dev)
         stream.wait_stream(torch.cuda.current_stream(dev))
         wstream = stream_from_torch(stream)
         with torch.cuda.stream(stream), wp.ScopedStream(wstream, sync_enter=False, sync_exit=False):
