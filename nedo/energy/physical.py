@@ -169,6 +169,8 @@ class Energy:
         # contact beyond the penalty, as of the last iteration. Friction and `body_wrench` count it. None = none.
         self.barrier_load = None
         self._no_loads = from_torch(model.rest.new_empty((0, 0)))
+        # Training: Kelvin-Voigt damping in the trajectory gradient (`build_trajectory`), as `gradient` always has it.
+        self.trajectory_damping = False
         self._no_stick = self._stick_table(0)
         self.stick = self._no_stick
 
@@ -324,6 +326,10 @@ class Energy:
         traj.body_friction = material.friction
         traj.cloth_friction = material.friction if material.cloth_friction is None else material.cloth_friction
         traj.edge_epsilon = self.solver_config.edge_eps
+        traj.barrier_load = (self._no_loads if self.barrier_load is None or contact is None
+                             else from_torch(self.barrier_load))
+        traj.damping = material.damping / config.dt if self.trajectory_damping else 0.0
+        traj.bending_damping = material.bend_damping / config.dt if self.trajectory_damping else 0.0
         pair_count = len(traj.vertices) + len(traj.first_edges) if traj.cloth_k else 0
         traj.count = max(self.bins, pair_count)
         return traj

@@ -12,10 +12,11 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   its `Simulation` class (scene build + `advance(steps)`) is shared with the viewer. `render.py` → mp4, fixed camera
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
   `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
-  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving
-  (static friction is off there: `EnergyTrajectory.stick` is an empty table): fewer host syncs — SMPL `parents`
-  stays on the CPU (smplx indexed a list with it), small host→GPU copies are pinned + async
-  (`batch.device_tensor`). See "Training step" below.
+  `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes: fewer host syncs — SMPL
+  `parents` stays on the CPU (smplx indexed a list with it), small host→GPU copies are pinned + async
+  (`batch.device_tensor`), see "Training step" below; opt-in inference physics in the training step
+  (`train.barrier`, `stick`, `damping`, "Training on the solver we run"); the batch kernels compile with the
+  inference modules' options (upstream had `fuse_fp` off there, a rounding-level change of the default).
   CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
   graphs captured on that stream replay with (`CUDAGraph::reset`). A pool stream per optimizer capture wrapped
   onto the buckets' capture stream after 32 captures and crashed 1M-step runs (Xid 31 write fault at the
@@ -27,7 +28,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, graph_streams, collider_barrier, coarse, eval_states, crossings) — plain-python tests (no
+  train_bounds, train_physics, graph_streams, collider_barrier, coarse, eval_states, crossings) — plain-python tests (no
   pytest installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64
   reference), `test_crossings` `bench/crossings.py`.
   `tests/run.py` runs them, a process per file, and prints the time of each file and test.
@@ -74,9 +75,10 @@ $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open ht
 Timings only count alone on the GPU: `bench/step_time.py` holds our GPU lock and checks for other processes.
 `infer.py` refuses to overwrite an output dir (the bench runner deletes it first).
 `infer.py --set section.key=value` overrides scene YAML entries.
-Test suite: 11 files, ~2 min alone on the GPU (per file 4–20 s, of which ~2 s imports and ~1 s process start
-and exit; slowest tests: bending's resolution sweep 11 s, integrator's BDF2 checks 5–6 s each, train_bounds'
-40 recaptures 7 s). Cheap enough to run whole; no fast subset.
+Test suite: 15 files, ~2.5 min alone on the GPU (3.6 min on a shared one; per file 4–24 s, of which ~2 s
+imports and ~1 s process start and exit; slowest tests: bending's resolution sweep 11 s, train_physics' bucket
+path 12 s (compiles), integrator's BDF2 checks 5–6 s each, train_bounds' 40 recaptures 7 s). Cheap enough to run
+whole; no fast subset.
 
 ## How the solver works
 
@@ -169,8 +171,8 @@ from `Solver.prepare` / `network_inputs` / `evaluate_update` and `IterationGraph
   Solids are not exempt: nothing gets through them, and a box corner stretches a soft ball's surface beyond 2
   (the ball then slipped 1 mm in).
 
-Off while training, and under `JointBody` / `DeformableBody`: their colliders are DAT primitives, so joint DAT
-is the barrier there (vertex–face and edge–edge).
+Off while training unless `train.barrier` ("Training on the solver we run"), and under `JointBody` /
+`DeformableBody`: their colliders are DAT primitives, so joint DAT is the barrier there (vertex–face and edge–edge).
 
 Guaranteed: a vertex of a solid, or of cloth none of whose edges is let go (above), against the plane it
 started the step in front of. That is the collider itself where it is convex or flat, at any speed, for
@@ -439,8 +441,9 @@ by `Energy.stick_commit` (eager `finish`, `_finalize_resident`, and in the graph
     (inherits the rate formula's separation × rotation, 2 µm per step for a pair tilted 17° on the
     turntable); per-vertex rows of slots (a row overflows where meshes differ in resolution or grids are
     aligned: up to 12 face and 22 edge partners measured; the hash only when the whole table is full).
-- Off while training and in the co-sim solvers (`disable_stick`), which do not commit the state: there the
-  table is empty and every pair takes upstream's path.
+- Off in the co-sim solvers (`disable_stick`), which do not commit the state: there the table is empty and every
+  pair takes upstream's path. Off while training unless `train.stick` (committed at each frame's end by
+  `Solver.finish`, as inference does per step).
 - A sheet set down on a fully pinned sheet never rests at K = 15 with stick on (thrown about at 0.1 m/s; 8 of 8
   runs, 6 of 8 with the per-vertex anchors, 0 of 2 with stick off, 0 of 1 at K = 60). It starts at the first
   rebound, the step after the pairs stuck. Guess, not tested: friction stored as displacement is a spring whose
@@ -449,8 +452,8 @@ by `Energy.stick_commit` (eager `finish`, `_finalize_resident`, and in the graph
 
 **Damping** is Kelvin–Voigt, i.e. on strain rate, so rigid motion and free fall are untouched: a dissipation
 potential in the strain change since the start of the step, added in the gradient path only (not in `evaluate`,
-so energy values and training do not see it). `material.bend_damping` and `material.damping` (membrane) are
-relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
+so energy values do not see it; training only with `train.damping`). `material.bend_damping` and
+`material.damping` (membrane) are relaxation times in seconds; the solver sees stiffness × (1 + time/dt).
 - Base config: `bend_damping: 0.02`, `damping: 0`. Bending damping is free (no measurable cost in speed or
   accuracy). Membrane damping settles trampoline-like scenes faster but costs convergence: a sheet sliding at 40°
   reaches 91 % of the right acceleration at 15 iterations without it, 73 % with 0.003 s. Above ~0.01 s it adds
@@ -591,6 +594,77 @@ Measured alone on the GPU, alternating old/new: late regime (resumed at 500k) 16
 (188 → 193 total, 99 %): one process now does what two did. Not output-preserving, so not done: merging SMPL posing calls (batch size changes the bits),
 lagging any check by a step, pipelining the next step's selection (generator order). Resets cost ~5 ms each
 (SMPL posing ~4 ms of small ops), ~27 % of the early step, ~4 % late.
+
+## Training on the solver we run (ours; `train.barrier`, `stick`, `damping`)
+
+Training (`nedo/train/batch.py`: one iteration of 8 episodes per step, loss = the step's energy at the proposal,
+backpropagated through the move) shares the energy with inference but not what the plain solver does around the
+network. The gap, per ingredient of inference (base config) → training before → what it changes → state:
+
+| ingredient | training before | changes | in the batch path |
+|---|---|---|---|
+| collider barrier: swept planes, start guess and proposals held outside, held load out of the gradient, its friction (one iteration late), let-go edges | none | the gradient seen, the move, the start | `train.barrier`, done |
+| static friction (collider slip, cloth stick points, committed per step) | empty tables (`friction_stick` ignored) | friction in the gradient | `train.stick`, done (`Solver.finish` commits per frame) |
+| Kelvin–Voigt damping (base `bend_damping` 0.02, membrane 0) | not in the trajectory gradient although the material has it | the gradient | `train.damping`, done |
+| start guess `adaptive` | `inertial` (train.yaml) | the start | config only (`prepare_batch` had it) |
+| start guess `extrapolated` (opt-in) | raises | the start | small–medium: a gradient at a midpoint per frame, per-episode `last_acceleration`; not built (not a default) |
+| DAT truncation, ball refresh, `max_log_scale` cap; the walk to the start guess with re-detections | none (`runner.train` raises "DAT is only supported for inference") | the move, the history (last update, scale cap), the pair set, the start | not built, see below |
+| plasticity | elastic only | the gradient (return map), state per frame | config only in principle (the trajectory carries `bending_state`, `finish` commits flow); material sampling has no "some elastic, some plastic"; untested |
+| tets / soft bodies, optimizer groups | garments only | a whole energy, per-group normalisation | redesign: tet data, `TetEnergy` in the batched trajectory kernel, groups in the packed network path |
+| BDF2 (opt-in), FP16 fused network | Euler, FP32 | | not wanted / rounding only |
+
+Why upstream has `solver.dat: false`: the batch path has no DAT at all (no projection, no refresh, no walk) and
+`runner.train` refuses it; the contact ramp (stiffness 1/300 → 1 over 100k steps) stands in for it early on.
+
+How the options run (default off = upstream's training, bit for bit but for the module options below):
+- Barrier: `prepare_batch` queries the planes swept, marks let-go vertices (`Solver.mark_exempt`) and holds the
+  start guess outside before detecting at it (as `Solver.prepare`). Per iteration `batch._Barrier` runs the
+  barrier's kernels once over the batch: `release_held` on the network's input gradient (the cached gradient stays
+  whole; loads to each episode's `Energy.barrier_load`, which the trajectory kernels read for the barrier's
+  friction), `hold_outside_planes` on the proposal before the loss, and `held_backward` (collision/body.py) on the
+  loss gradient: at a vertex at a plane the normal component is dropped (the projection's Jacobian I − n n^T;
+  "at a plane" = within 1.01 gaps, as `release_held` says held). Last update = held proposal − candidate.
+- Stick: `Solver(stick=True)` allocates the tables per episode (16 slots per face, ~30 MB per garment episode);
+  `EnergyTrajectory` already read them. Damping: `Energy.trajectory_damping` puts the Kelvin–Voigt terms of
+  `elasticity_gradient` into `trajectory_gradient` / `trajectory_total_energy` (gradient only, as inference).
+- Not saved in a checkpoint: barrier loads and stick state (a resumed frame starts them empty).
+- The batch module now compiles with the inference modules' Warp options. Upstream had `fuse_fp` off there; the
+  batch body query then picked another of two equidistant collider faces (concave body regions, 1–2 % of the
+  vertices: planes 0.2 mm apart, normals off by up to 0.05) and near-parallel edge pairs got other weights,
+  which moved single vertices by up to 5e-3 of an iteration's largest move. A rounding change of the default.
+
+Equivalence (`tests/test_train_physics.py`, real training episodes, released network on the PyTorch path both
+sides): with all options and the adaptive start, the training step's move equals `Solver.iterate`'s (DAT off) for
+the same state, history and barrier loads to 2.6e-4 / 0.7e-4 of the iteration's largest move (two episodes,
+contact scale 1/300 and 1/30, both training paths, 3 frames of 10 iterations), which is what the inference solver
+differs from itself when an iteration is repeated (atomics). Frame starts (planes, held start, detection) agree
+to < 1e-6 m and the stick state each side commits gives the same moves. The barrier held up to 1050 vertices,
+1385 vertices had collider slip stored, 68–92 cloth stick points. Options off: 1.27 of the move. The bucket path's
+hand-made backward and the dynamic path's autograd give the same parameter gradients (1e-6 at the first step).
+
+Cost, all three + adaptive, in one process taking turns with the options off (blocks of 250 steps, 12 per side,
+GPU 0 shared with a scoring job, so relative only): late regime (resumed 1M pool) 0.88 of the steps/s (170 → 151),
+early (from scratch) 0.89. Of that (5-way, noisier): barrier ~0.955, stick ~0.965, damping and adaptive none
+measurable. The barrier is ~0.33 ms of host time per step (cat of planes, three launches, the loads copied back;
+a launch per episode instead was 0.6 ms). Smoke runs of the recipes (2 min from scratch): episodes end done / stretch
+97.8 / 2.2 % (baselines at the same steps 96–97.4 / 2.6–3.9 %), no dropped or non-finite, losses finite.
+
+DAT in the batch path, not built — what it takes:
+- per iteration and episode `DAT.project` (5–7 launches; ~1 ms of host per step for 8 episodes, ~+20 %, unless
+  DAT learns to take a batch of meshes with offset pair lists: a rewrite of its buffers and launches);
+- its backward: the truncated move is the proposal's scaled per vertex (`fractions` × ball budget), so the loss
+  gradient times that scale, the scale held constant;
+- the ball refresh: the flag rides on the check read; refreshed episodes re-detect (a host sync each), rebuild
+  their trajectory and drop the cached gradient; the history's scale clamped to `max_log_scale`;
+- the walk to the start guess: 1–8 detections per frame and episode in sequence, each a host sync, in
+  `prepare_batch` (today one batched, captured detection per frame, overlapped with the step by `prepare_ahead`);
+- ~16 MB of DAT buffers per episode.
+So ~150 lines and an estimated 20–40 % of the throughput; the equivalence would hold only with the walk. What it
+would change in what the network sees is the smaller part by the inference measurements: DAT passes 94–102 % of
+the update in folded drapes ("What limits convergence"), the scale cap binds only in the stiff energy gain.
+Recipes, 1M steps: `train_1m_solver.yaml` (plain; controls: the plain 1M seeds) and
+`train_coarse_stiff_1m_solver.yaml` (two-level stiff; controls: `train-coarse-stiff-1m` and its seed 2; asks
+whether its step-scale stall goes away). Not run yet.
 
 ## Network evaluation (`bench/eval_network.py`, `bench/eval_states.py`, ours)
 
@@ -1070,11 +1144,12 @@ last update / scale = last direction, 0.6–0.9 rms, not saturated) and the cont
     runs (control 11–20 mm/s); step score "all" × 1.07 / 1.08 / 1.04 / 1.01, ke10 × 1.20 / 1.24 at K = 5 / 8.
   - Where the slide stall comes from: not the landing's free fall (started in contact: the same), not float
     rounding of the stored last update (the network's own update stored instead, as training does: the same).
-    The collider barrier (inference only, training has none) makes it permanent: without it every d2 network
+    The collider barrier (training had none) makes it permanent: without it every d2 network
     stalls from the landing for 30–48 steps (fixed 36, control 48), then climbs out; with it, never. `train-1m`:
     no stall either way. So what training would need is the barrier's held states (proposals projected,
     gradient into the plane released), and even then the landing onset is d2's own: not known how to train it
-    away. Not tried: a from-scratch run with (a) + (b).
+    away. Not tried: a from-scratch run with (a) + (b). Training with the barrier now exists (`train.barrier`,
+    "Training on the solver we run"); `train_coarse_stiff_1m_solver.yaml` is the run that asks this.
 
 ## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
 

@@ -731,6 +731,25 @@ def release_held(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
         gradient[i] = gradient[i] - taken
 
 
+@wp.kernel
+def held_backward(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
+                  points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float,
+                  gradient: wp.array[wp.vec3]):
+    """Training: backpropagation through `hold_outside_planes`. Where it put a vertex (`positions`, its output) at
+    a plane (within `gap`, as `release_held` tells held vertices), moving the input along the normal does not move
+    the output: the gradient with respect to the output loses its normal component (Jacobian I - n n^T; at a
+    vertex held by two planes both, which is exact for orthogonal ones)."""
+    i = wp.tid()
+    if exempt[i] != wp.uint8(0):
+        return
+    g = gradient[i]
+    for shape in range(points.shape[1]):
+        normal = normals[i, shape]
+        if wp.dot(positions[i] - points[i, shape], normal) <= gap:
+            g = g - wp.dot(g, normal) * normal
+    gradient[i] = g
+
+
 def allocate_contact_outputs(candidate):
     points = torch.empty_like(candidate)
     motion = torch.empty_like(candidate)

@@ -109,8 +109,14 @@ through contact. Newton PR not used.
     step-size control in motion, the remaining budget as an input (no measured headroom). On the coarse
     level: a per-vertex gate on its correction, pooled |feature| inputs, a contact mask, acting on the first
     iterations only.
+  - [ ] Train on the solver we run (CODE.md "Training on the solver we run"). Built, opt-in, each equal to the
+    inference move (test): collider barrier, static friction, Kelvin–Voigt damping in the training step; with the
+    adaptive start ~0.88 of the steps/s. Next: the two 1M runs `train_1m_solver.yaml` (vs the plain seeds) and
+    `train_coarse_stiff_1m_solver.yaml` (vs its two seeds; does the slide stall go away), scored with the step
+    score, checks and stall check. Not built: DAT and the walk to the start (~150 lines, est. 20–40 % throughput;
+    do it only if these runs show the mismatch matters), plasticity (config-level, untested), tets (redesign).
   Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
-  our energies in the loop (tets, plasticity, DAT, stick); training data of our own.
+  training data of our own.
   2M steps is no better than 1M (`out/eval/score2m-report.md`: within seed spread at K = 5–15, worse at
   K = 30, where its swing gains energy). Longer training is closed too.
   Housekeeping once no job uses the old env: make `.venv-sa` the `.venv` here (node a6000 is done) and retire
@@ -131,4 +137,4 @@ through contact. Newton PR not used.
 - [ ] Time on an actual 3080; pick dt/iteration budgets per scene class. Extrapolated start per scene done
   (above: one scene); lower K with the default start not looked at per scene.
 - [ ] Tearing (cut edge on stretch threshold; topology rebuild + graph recapture).
-- [ ] Training without SMPL/HOOD data, with tets and DAT in the loop — only if zero-shot quality falls short.
+- [ ] Training without SMPL/HOOD data, with tets in the loop — only if zero-shot quality falls short.

@@ -111,7 +111,12 @@ class Solver:
     """Time-stepper optimizing the incremental potential with a learned graph optimizer."""
 
     def __init__(self, model, network, body_faces, *, config=None, prescribe_pins=False,
-                 body_query=None, detector=None, graph=None, pin_indices=None):
+                 body_query=None, detector=None, graph=None, pin_indices=None,
+                 barrier=None, stick=None, damping=False):
+        """`barrier`, `stick`: the collider barrier and static friction (with `physics.friction_stick`); None = on
+        for inference, off for a training network (`train.barrier`, `train.stick` turn them on there; the training
+        batch runs the barrier's per-iteration kernels itself, `batch._Barrier`). `damping`: Kelvin-Voigt damping
+        in the training trajectory's gradient (`Energy.trajectory_damping`; the inference gradient always has it)."""
         self.model = model
         self.network = network
         self.pin_indices = model.pinned.nonzero().flatten() if pin_indices is None else pin_indices
@@ -129,6 +134,7 @@ class Solver:
         base_energy = Energy(model, self.config)
         self.base_energy = base_energy  # owns the plastic bending state, whatever wraps it in `self.energy`
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
+        base_energy.trajectory_damping = damping
         if detector is not None:
             detector.model = model
             detector.config = self.config
@@ -139,11 +145,11 @@ class Solver:
             self.body_query = body_query
         else:
             self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
-        if model.config.friction_stick and not network.training:
+        if model.config.friction_stick and (not network.training if stick is None else stick):
             base_energy.enable_stick(len(self.body_query.components) if self.body_query is not None else 0)
-        # Colliders are a barrier (`hold_outside`, `release_held`): not while training, and not under JointBody /
-        # DeformableBody, whose colliders take part in DAT.
-        self.barrier = self.body_query is not None and not network.training
+        # Colliders are a barrier (`hold_outside`, `release_held`): not while training (unless asked), and not under
+        # JointBody / DeformableBody, whose colliders take part in DAT.
+        self.barrier = self.body_query is not None and (not network.training if barrier is None else barrier)
         self._pinned_u8 = model.pinned.view(torch.uint8)
         self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
         self._cloth_u8 = torch.zeros_like(self._pinned_u8)

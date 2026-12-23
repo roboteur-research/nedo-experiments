@@ -55,6 +55,13 @@ class TrainConfig:
     tri_ka_ratio: list[float] | None = None
     # Learning-rate multiplier for parameters a resumed checkpoint lacks (`runner.build_optimizers`).
     new_parameter_lr_scale: float = 1.0
+    # Inference physics in the training step (default off = upstream; CODE.md "Training on the solver we run"):
+    # the collider barrier (swept planes, start guess and proposals held outside, held load released from the
+    # network's gradient, its friction), static friction (with physics.friction_stick; committed per frame), and
+    # Kelvin-Voigt damping (material.damping, bend_damping) in the gradient.
+    barrier: bool = False
+    stick: bool = False
+    damping: bool = False
     max_edge_ratio: float = 4.0
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100

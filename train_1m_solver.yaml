@@ -1,0 +1,12 @@
+# train_1m.yaml trained on the solver we run (CODE.md "Training on the solver we run"): the collider barrier,
+# static friction and Kelvin-Voigt damping in the training step, and inference's start guess (adaptive). Its
+# controls are the plain 1M seeds (train_1m*.yaml).
+base_config: train_1m.yaml
+
+solver:
+  initialization: adaptive
+
+train:
+  barrier: true
+  stick: true
+  damping: true

@@ -1,0 +1,12 @@
+# train_coarse_stiff_1m.yaml (two-level network, tri_ke 5-300) trained on the solver we run (CODE.md "Training on
+# the solver we run"), as train_1m_solver.yaml. Controls: train_coarse_stiff_1m.yaml and its seed 2. The question
+# besides the scores: does its stall at the step-scale floor (40 degree slide, K = 30) go away.
+base_config: train_coarse_stiff_1m.yaml
+
+solver:
+  initialization: adaptive
+
+train:
+  barrier: true
+  stick: true
+  damping: true

@@ -1219,6 +1219,12 @@ class EnergyTrajectory:
     cloth_friction: float
     body_k: float
     cloth_k: float
+    # Training only (`trajectory_gradient`, `trajectory_total_energy`; `trajectory_energy`, i.e. `Energy.evaluate`,
+    # ignores them, as inference's energy values do): the collider barrier's loads, for their friction (empty =
+    # none), and the Kelvin-Voigt relaxation times over dt of membrane and bending (0 = none), as `Energy.gradient`.
+    barrier_load: wp.array2d[float]
+    damping: float
+    bending_damping: float
     values: wp.array2d[float]
     gradients: wp.array2d[wp.vec3]
     summed_gradient: wp.array[wp.vec3]
@@ -1242,6 +1248,31 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
 
 
 @wp.func
+def _trajectory_damping(index: int, t: EnergyTrajectory, i: int, j: int, k: int):
+    """Membrane Kelvin-Voigt gradient of face `index` (i, j, k) with respect to its edge vectors, as in
+    `elasticity_gradient`."""
+    return stretching_damping(t.x[j] - t.x[i], t.x[k] - t.x[i], t.current[j] - t.current[i],
+                              t.current[k] - t.current[i],
+                              t.dm[index, 0, 0], t.dm[index, 1, 0], t.dm[index, 0, 1], t.dm[index, 1, 1],
+                              t.area[index], t.damping * t.mu, t.damping * (t.bulk - t.mu))
+
+
+@wp.func
+def _trajectory_bending(index: int, t: EnergyTrajectory, values: bool):
+    """Hinge `index`: bending value and gradient, with the Kelvin-Voigt term in the gradient as in
+    `elasticity_gradient`."""
+    h0, h1, h2, h3 = t.hinges[index, 0], t.hinges[index, 1], t.hinges[index, 2], t.hinges[index, 3]
+    rate = float(0.0)
+    start_angle = float(0.0)
+    if t.bending_damping > 0.0:
+        ok, start_angle = dihedral_angle(t.current[h0], t.current[h1], t.current[h2], t.current[h3])
+        if ok:
+            rate = t.bending_damping
+    return damped_bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index],
+                          hinge_state(t.bending_state, index), rate, start_angle, values, True)
+
+
+@wp.func
 def trajectory_gradient(index: int, t: EnergyTrajectory):
     if index < t.x.shape[0]:
         total = t.mass[index] * (t.x[index] - t.inertial[index]) / (t.dt * t.dt)
@@ -1251,19 +1282,25 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
                 index, t.x[index], t.current[index], t.points, t.body_displacement, t.normals,
                 t.body_radius, t.body_k, t.body_friction, t.epsilon, t.body_slip)
             total += contact_grad + slip_grad
+            if t.barrier_load.shape[0] > 0:
+                total += _barrier_friction(index, t.x[index], t.current[index], t.body_displacement, t.normals,
+                                           t.body_friction, t.epsilon, t.body_slip, t.barrier_load)
         wp.atomic_add(t.summed_gradient, index, total)
     if index < t.faces.shape[0]:
         i, j, k = t.faces[index, 0], t.faces[index, 1], t.faces[index, 2]
         _, g1, g2 = stretching(t.x[j] - t.x[i], t.x[k] - t.x[i],
             t.dm[index, 0, 0], t.dm[index, 1, 0], t.dm[index, 0, 1], t.dm[index, 1, 1],
             t.area[index], t.mu, t.bulk, t.slope, False, True)
+        if t.damping > 0.0:
+            d1, d2 = _trajectory_damping(index, t, i, j, k)
+            g1 += d1
+            g2 += d2
         wp.atomic_add(t.summed_gradient, i, -g1 - g2)
         wp.atomic_add(t.summed_gradient, j, g1)
         wp.atomic_add(t.summed_gradient, k, g2)
     if index < t.hinges.shape[0]:
         h0, h1, h2, h3 = t.hinges[index, 0], t.hinges[index, 1], t.hinges[index, 2], t.hinges[index, 3]
-        _, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index],
-                                    hinge_state(t.bending_state, index), False, True)
+        _, gi, gj, gk, gl = _trajectory_bending(index, t, False)
         wp.atomic_add(t.summed_gradient, h0, gi)
         wp.atomic_add(t.summed_gradient, h1, gj)
         wp.atomic_add(t.summed_gradient, h2, gk)
@@ -1296,20 +1333,26 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
                 t.body_radius, t.body_k, t.body_friction, t.epsilon, t.body_slip)
             e_sum += energy + work
             total += contact_grad + slip_grad
+            if t.barrier_load.shape[0] > 0:  # its friction work stays out of the value, as in `Energy.evaluate`
+                total += _barrier_friction(index, t.x[index], t.current[index], t.body_displacement, t.normals,
+                                           t.body_friction, t.epsilon, t.body_slip, t.barrier_load)
         wp.atomic_add(t.summed_gradient, index, total)
     if index < t.faces.shape[0]:
         i, j, k = t.faces[index, 0], t.faces[index, 1], t.faces[index, 2]
         value, g1, g2 = stretching(t.x[j] - t.x[i], t.x[k] - t.x[i],
             t.dm[index, 0, 0], t.dm[index, 1, 0], t.dm[index, 0, 1], t.dm[index, 1, 1],
             t.area[index], t.mu, t.bulk, t.slope, True, True)
+        if t.damping > 0.0:  # gradient only: a dissipation potential, not in the value (`Energy.evaluate`)
+            d1, d2 = _trajectory_damping(index, t, i, j, k)
+            g1 += d1
+            g2 += d2
         e_sum += value
         wp.atomic_add(t.summed_gradient, i, -g1 - g2)
         wp.atomic_add(t.summed_gradient, j, g1)
         wp.atomic_add(t.summed_gradient, k, g2)
     if index < t.hinges.shape[0]:
         h0, h1, h2, h3 = t.hinges[index, 0], t.hinges[index, 1], t.hinges[index, 2], t.hinges[index, 3]
-        value, gi, gj, gk, gl = bending(t.x[h0], t.x[h1], t.x[h2], t.x[h3], t.bending_weight[index],
-                                        hinge_state(t.bending_state, index), True, True)
+        value, gi, gj, gk, gl = _trajectory_bending(index, t, True)
         e_sum += value
         wp.atomic_add(t.summed_gradient, h0, gi)
         wp.atomic_add(t.summed_gradient, h1, gj)

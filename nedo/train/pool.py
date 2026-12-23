@@ -143,9 +143,11 @@ class EpisodePool:
         detector = det_list.pop() if det_list else None
         cached_graph = self._graph_cache.get(key)
         cached_pins = self._pin_cache.get(key)
+        train = self.config.train
         solver = Solver(model, self.network, sequence.body_faces.to(self.device),
                         config=solver_config, body_query=body_query,
-                        detector=detector, graph=cached_graph, pin_indices=cached_pins)
+                        detector=detector, graph=cached_graph, pin_indices=cached_pins,
+                        barrier=train.barrier, stick=train.stick, damping=train.damping)
         if cached_graph is None:
             self._graph_cache[key] = solver.graph
         if cached_pins is None:
@@ -158,7 +160,11 @@ class EpisodePool:
         if state.candidate is None:
             self._pending.append(episode)
         else:
-            state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current)
+            # A resumed frame: its planes and the barrier's let-go vertices again (both depend only on the frame's
+            # start). Not saved: the barrier's last loads and the stick state, which start empty.
+            state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current,
+                                                         swept=solver.barrier)
+            solver.mark_exempt(state.positions, state.body_contact)
             state.collision_snapshot = solver.detect(state.inertial)
             cache_episode_trajectory(episode)
         return episode
