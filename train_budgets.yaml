@@ -1,0 +1,7 @@
+# Upstream recipe with iteration budgets from 5 to 60 (materials as upstream).
+base_config: train.yaml
+
+# Low budgets are listed twice: an episode holds its pool slot for horizon x K training steps, so with a uniform
+# draw K <= 15 would get only 20 % of the training iterations.
+train:
+  iteration_budgets: [5, 5, 8, 8, 10, 10, 15, 15, 20, 30, 45, 60]

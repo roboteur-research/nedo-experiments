@@ -13,14 +13,21 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   (`render.center`, or fitted to the whole rollout; a wide frame if the motion travels sideways).
   `train.py`/`nedo/train` = upstream cloth-only training. Data in `ext/datasets/` (`train.yaml` points there;
   `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes, all output-preserving
-  (static friction is off there: `EnergyTrajectory.stick` is an empty table): fewer host syncs, since every
-  sync costs ms on a time-shared GPU — SMPL `parents` stays on the CPU (smplx indexed a list with it, 23 syncs
-  per call), small host→GPU copies are pinned + async (`batch.device_tensor`). 32 → ~4 syncs per step;
-  3k–15k steps at 30–145 steps/s depending on GPU neighbours.
+  (static friction is off there: `EnergyTrajectory.stick` is an empty table): fewer host syncs — SMPL `parents`
+  stays on the CPU (smplx indexed a list with it), small host→GPU copies are pinned + async
+  (`batch.device_tensor`). See "Training step" below.
+  CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
+  graphs captured on that stream replay with (`CUDAGraph::reset`). A pool stream per optimizer capture wrapped
+  onto the buckets' capture stream after 32 captures and crashed 1M-step runs (Xid 31 write fault at the
+  workspace). `torch.cuda.Stream()` is never ours alone (32 pool streams, round robin), so each family of graphs
+  captures on a stream of its own, never destroyed (`warp_utils.exclusive_stream`): the batch buckets (never
+  destroyed), the optimizer graph (recaptured after each dynamic-path step), the contact-query graphs (one per
+  detector; destroyed only with their detector, which the pool keeps). `tests/test_train_bounds.py`.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
-- `tests/test_{plastic,mixed,rigid,friction,damping,bending,integrator}.py` — plain-python tests (no pytest
+- `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
+  train_bounds) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
@@ -47,7 +54,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -392,6 +399,29 @@ Parameters, not errors: the scenes' cloth is rubber-like. Y is 30–90 N/m (real
 fabric stiffens. Tets at E = 5e4–1e5 Pa are gelatin-like; linear tets lock in bending (a beam 2 cells thick
 bends 30–50 % of the right amount).
 
+## Training step: where the time goes (ours)
+
+A step = one iteration of 8 of the 12 pool episodes: pack → forward graph → energy → backward graph → one
+host read of the finiteness checks (it decides acceptance and the optimizer step) → optimizer graph → bookkeeping
+(accept, frame ends, resets, next-frame setup). GPU work ≈ 3.8 ms/step, about 2.3 of it the FP32 network
+forward/backward (GEMM-bound), ~0.35 the Muon step (hundreds of tiny kernels).
+The host thread is the other bound: everything after the check read until the next forward is serial Python while
+the GPU has little queued. Made output-preserving (checked bitwise in real runs: detection pairs, packed graph, stand-in states):
+- Contact detection in training replays a captured graph per detector (was ~30 eager launches).
+- Graph packing (node ids, offsets, padding) runs inside the forward graph; the finiteness checks of the network
+  outputs and parameter gradients inside the forward/backward graphs.
+- `EpisodePool.prepare_ahead`: before the check read, episodes finishing a frame get their next frame set up
+  (velocity, edge check, body/cloth contacts) on stand-in episodes; `accept_many` installs a stand-in only if the
+  result stands (else it is dropped; nothing but contact-query scratch was written).
+- Host reads (`batch.read_later`) wait on an event after their copy, not for the whole queue, so the stand-ins'
+  GPU work runs behind the read.
+- A resumed pool's sequences are moved to the GPU (else every `control_at` was a blocking copy).
+Measured alone on the GPU, alternating old/new: late regime (resumed at 500k) 163–165 → 194 steps/s, GPU busy
+74–77 → 92 %; early (from scratch) 128–129 → 146–147. Two processes on one GPU were GPU-bound before and after
+(188 → 193 total, 99 %): one process now does what two did. Not output-preserving, so not done: merging SMPL posing calls (batch size changes the bits),
+lagging any check by a step, pipelining the next step's selection (generator order). Resets cost ~5 ms each
+(SMPL posing ~4 ms of small ops), ~27 % of the early step, ~4 % late.
+
 ## Network evaluation (`bench/eval_network.py`, ours)
 
 A scorecard to compare checkpoints on identical conditions; `out/eval/<checkpoint>/eval.{md,json}`.
@@ -419,6 +449,13 @@ K = 5 / 8 / 10 / 15 / 30: released 2026-12-08 1.99 / 0.76 / 0.52 / 0.26 / 0.10. 
 headline up to 4 % (15 % at K = 30, one drape landing state), step medians up to 4 %. On the old bank the older
 release 2026-12-05 was 20–90 % worse than 12-08 and diverged on franka at K ≥ 15.
 
+Training recipe options (ours; defaults = upstream): `train.material_log` (names in `material_ranges` sampled
+log-uniformly, default `[edge_ke]`), `train.tri_ka_ratio: [lo, hi]` (tri_ka = tri_ke × ratio, replaces the tri_ka
+range). The run also writes `episodes.jsonl` (one line per ended episode: reason done/stretch/dropped/nonfinite,
+K, horizon, material) and logs `loss_max`, `accepted_mean`, `ends`, `max_memory_gb`. An episode costs
+horizon × K × pool/batch training steps (128 × 60 × 1.5 = 11.5k). The edge-ratio check rejects mostly at high K
+(K = 60: 8–20 % of episodes), not at high stiffness.
+
 Upstream's recipe re-run unchanged, twice (`outputs/train-repro` seed 317, `train-seed2` seed 318; 500k steps,
 ~100 min each): 2.34 / 0.93 / 0.72 / 0.31 / 0.12 and 2.38 / 0.91 / 0.62 / 0.34 / 0.12, i.e. 16–37 % worse than
 the released network at K ≤ 15 and ~20 % at 30, with the two seeds within 8 % of each other: a real gap, not
@@ -429,12 +466,13 @@ Training twice as long closes the gap: the same recipe at 1M steps with the sche
 network at K = 8–15, better at 30 (also without franka), 8 % behind at K = 5, crumple still 1.6× at K = 5.
 The drape rests at 0.005–0.009 mm/s (released 0.013–0.032). Curve at K = 15: 0.53 / 0.30 / 0.27 / 0.24 at
 250k / 500k / 750k / 1M. So the shipped 500k recipe is not what produced the release; use 1M as the baseline
-recipe. One crash in ~2M training steps (CUDA illegal memory access at step 665,600, resumed fine; cause unknown).
+recipe. One crash in ~2M training steps (illegal memory access at step 665,600): the pooled capture stream bug,
+fixed (see the top of this file).
 The pristine upstream code on the same 500k recipe (`outputs/train-upstream`) scores 2.23 / 0.87 / 0.68 / 0.33 /
 0.127, inside the spread of our two runs: our engine changes cost nothing in training (to within ~10 %).
 
-Recipe experiments (branch `train-exp`, checkout `.cache/wt-trainexp`; options `train.material_log`,
-`train.tri_ka_ratio`, per-episode log `episodes.jsonl`), 500k steps each, against the two 500k re-runs:
+Recipe experiments (`train_{budgets,stiff,both}*.yaml`; runs started from the `train-exp` checkout
+`.cache/wt-trainexp`), 500k steps each, against the two 500k re-runs:
 - `train_budgets.yaml` (budgets 5–60, low ones doubled; materials as upstream): 2.22 / 0.85 / 0.56 / 0.27 /
   0.086, i.e. 6–8 % better at K = 5–8 (inside the seed spread) and 15–27 % at 10–30; sound at K = 45 and 60
   (franka residual 0.5 / 0.07 where the released network has 6.3 / 3.3); drape rests at 0.010 mm/s. But it is

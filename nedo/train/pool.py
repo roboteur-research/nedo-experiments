@@ -6,7 +6,7 @@ import torch
 from ..model import Material, ModelBuilder
 from ..solver.solver import Solver
 from ..state import Control, History, State
-from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch
+from .batch import EpisodeCache, cache_episode_trajectory, device_tensor, prepare_batch, read_later
 from .dataset import GarmentDataset, Sequence
 
 
@@ -15,6 +15,26 @@ def horizons(config, step: int) -> list[int]:
         return config.horizons
     count = min(1 + step // config.horizon_unlock_steps, len(config.horizons))
     return config.horizons[max(0, count - config.horizon_max_active):count]
+
+
+MATERIAL_LOG_FIELDS = ("density", "tri_ke", "tri_ka", "edge_ke", "friction")
+
+
+def sample_material(config, generator) -> dict[str, float]:
+    """Material overrides for one episode from `TrainConfig.material_ranges` / `material_log` / `tri_ka_ratio`."""
+    values = {}
+    for name, (low, high) in config.material_ranges.items():
+        fraction = float(torch.rand((), generator=generator))
+        if name in config.material_log:
+            values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
+        else:
+            values[name] = low + fraction * (high - low)
+    if config.tri_ka_ratio is not None:
+        if "tri_ka" in config.material_ranges:
+            raise ValueError("tri_ka_ratio and material_ranges.tri_ka are exclusive")
+        low, high = config.tri_ka_ratio
+        values["tri_ka"] = values["tri_ke"] * (low + float(torch.rand((), generator=generator)) * (high - low))
+    return values
 
 
 def control_at(sequence: Sequence, frame: int, device) -> Control:
@@ -65,6 +85,8 @@ class EpisodePool:
         self.dataset = GarmentDataset(config.data, device=device)
         self.episodes = []
         self.resets = 0
+        self.ends = {}  # episode ends by reason, see `reset`
+        self.ended = []  # one record per ended episode; drained by the runner into episodes.jsonl
         self._builder_cache = {}
         self._graph_cache = {}
         self._pin_cache = {}
@@ -75,9 +97,12 @@ class EpisodePool:
                 self.episodes.append(self.new_episode(step))
         else:
             self.resets = saved["resets"]
+            self.ends = saved["ends"]
             self.dataset.queue = list(saved["motion_queue"])
             for record in saved["episodes"]:
-                sequence = Sequence(**record["sequence"])
+                # On the device, like a sampled sequence: else every frame's `control_at` is a blocking copy.
+                sequence = Sequence(**{name: value.to(device) if isinstance(value, torch.Tensor) else value
+                                       for name, value in record["sequence"].items()})
                 state = {name: value.to(device) if isinstance(value, torch.Tensor) else value
                          for name, value in record["state"].items()}
                 if state["history"] is not None:
@@ -89,7 +114,7 @@ class EpisodePool:
         self.prepare_pending()
 
     def prepare_pending(self):
-        prepare_batch(self._pending)
+        prepare_batch(self._pending)()
         self._pending.clear()
 
     def build_episode(self, sequence, material, cloth_contact, state=None, *, iterations=None, replacing=None):
@@ -152,13 +177,7 @@ class EpisodePool:
             self.generator, steps=horizon,
             factor=subdivisions[int(torch.randint(len(subdivisions), (), generator=self.generator))])
 
-        values = {}
-        for name, (low, high) in config.material_ranges.items():
-            fraction = float(torch.rand((), generator=self.generator))
-            if name == "edge_ke":
-                values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
-            else:
-                values[name] = low + fraction * (high - low)
+        values = sample_material(config, self.generator)
         contact = float(torch.rand((), generator=self.generator)) < config.cloth_contact_prob
         iterations = self.config.solver.iterations
         if config.iteration_budgets is not None:
@@ -167,51 +186,104 @@ class EpisodePool:
         return self.build_episode(sequence, replace(self.config.material, **values), contact,
                                   iterations=iterations, replacing=replacing)
 
-    def reset(self, index, step):
-        self.episodes[index] = self.new_episode(step, self.episodes[index])
+    def reset(self, index, step, reason):
+        """reason: done (reached the horizon), stretch (edge-ratio check), dropped (non-finite proposal),
+        nonfinite (non-finite parameter gradients)."""
+        old = self.episodes[index]
+        material = old.solver.model.material
+        self.ends[reason] = self.ends.get(reason, 0) + 1
+        self.ended.append({"step": step, "reason": reason, "garment": old.sequence.garment,
+                           "horizon": old.sequence.num_steps, "frame": old.state.frame,
+                           "iterations": old.solver.config.iterations,
+                           **{name: getattr(material, name) for name in MATERIAL_LOG_FIELDS}})
+        self.episodes[index] = self.new_episode(step, old)
         self.resets += 1
 
-    @torch.no_grad()
-    def accept_many(self, completed, step):
-        ready = []
+    def _frame_end(self, ends):
+        """ends: (index, positions at the end of the episode's frame). Returns the indices, their edge-ratio check
+        failures (on the GPU, in that order) and their end-of-frame velocities by index."""
         groups = {}
+        for index, positions in ends:
+            groups.setdefault(self.episodes[index].sequence.garment, []).append((index, positions))
+        indices, checks, velocities = [], [], {}
+        for members in groups.values():
+            rows = [index for index, _ in members]
+            model = self.episodes[rows[0]].solver.model
+            positions = torch.stack([candidate for _, candidate in members])
+            previous = torch.stack([self.episodes[i].state.positions for i in rows])
+            ratios = model.edge_ratios(positions)
+            checks.append((ratios > self.config.train.max_edge_ratio).float().mean(-1)
+                          > self.config.train.max_bad_edge_fraction)
+            indices.extend(rows)
+            timesteps = device_tensor([self.episodes[i].solver.model.config.dt for i in rows], positions)[:, None, None]
+            velocities.update(zip(rows, (positions - previous) / timesteps))
+        return indices, torch.cat(checks) if checks else None, velocities
+
+    @torch.no_grad()
+    def prepare_ahead(self, completed):
+        """Called with a step's results before its host sync. For the episodes the step brings to the end of a frame
+        (not of their sequence), queues `accept_many`'s end-of-frame work and the next frame's `prepare_batch` from
+        the proposed positions, on stand-in episodes; the host does this while the GPU still runs the step.
+        Returns a function for after the sync; its value goes to `accept_many`, which installs a stand-in if its
+        episode's result was accepted and passed the edge check. Else it is dropped: besides the stand-in it only
+        wrote the episode's contact-query scratch (detector buffers, body BVH), which every query rewrites."""
+        results = {index: result for index, result in completed
+                   if self.episodes[index].state.iteration + 1 == self.episodes[index].solver.config.iterations}
+        if not results:
+            return lambda: ({}, {}, {}, lambda: None)
+        indices, failed, velocities = self._frame_end([(i, r.positions.detach()) for i, r in results.items()])
+        failed = read_later(failed)
+        standins = {}
+        for index, result in results.items():
+            episode = self.episodes[index]
+            state = episode.state
+            frame = state.frame + 1
+            if frame == episode.sequence.num_steps:
+                continue
+            # The state `Solver.accept` + `Solver.finish` will leave, as far as prepare_batch reads it.
+            following = State(result.positions.detach(), velocities[index], previous_velocity=state.velocity.detach(),
+                              history=result.history.detach(), frame=frame)
+            standins[index] = Episode(episode.sequence, episode.solver, following,
+                                      control_at(episode.sequence, frame, self.device), episode.cloth_contact)
+        finish = prepare_batch(list(standins.values()))
+        return lambda: (dict(zip(indices, failed())), velocities, standins, finish)
+
+    @torch.no_grad()
+    def accept_many(self, completed, step, ahead=None):
+        """ahead: the value of `prepare_ahead`'s function for these same results, or None."""
+        ready = []
         for index, result in completed:
             episode = self.episodes[index]
             episode.solver.accept(episode.state, result)
             if episode.state.iteration == episode.solver.config.iterations:
                 episode._cache.clear_gradient()
                 ready.append(index)
-                groups.setdefault(episode.sequence.garment, []).append(index)
             else:
                 episode._cache.commit_gradient()
 
-        bad = {}
-        velocities = {}
-        checks = []
-        checked_indices = []
-        for indices in groups.values():
-            model = self.episodes[indices[0]].solver.model
-            positions = torch.stack([self.episodes[i].state.candidate for i in indices])
-            previous = torch.stack([self.episodes[i].state.positions for i in indices])
-            ratios = model.edge_ratios(positions)
-            failed = ((ratios > self.config.train.max_edge_ratio).float().mean(-1)
-                      > self.config.train.max_bad_edge_fraction)
-            checks.append(failed)
-            checked_indices.extend(indices)
-            timesteps = device_tensor([self.episodes[i].solver.model.config.dt for i in indices], positions)[:, None, None]
-            velocities.update(zip(indices, (positions - previous) / timesteps))
-        if checks:
-            bad.update(zip(checked_indices, torch.cat(checks).cpu().tolist()))
+        if ahead is None:
+            indices, failed, velocities = self._frame_end([(i, self.episodes[i].state.candidate) for i in ready])
+            bad = dict(zip(indices, failed.cpu().tolist())) if ready else {}
+            standins = {}
+        else:
+            bad, velocities, standins, finish = ahead
+            finish()  # the stand-ins' contact pairs (waits for their GPU work, which ran behind the step's)
 
         for index in ready:
             episode = self.episodes[index]
             state = episode.state
             if bad[index]:
-                self.reset(index, step)
+                self.reset(index, step, "stretch")
                 continue
             episode.solver.finish(state, velocity=velocities[index])
             if state.frame == episode.sequence.num_steps:
-                self.reset(index, step)
+                self.reset(index, step, "done")
+            elif index in standins:
+                standin = standins[index]
+                episode.control = standin.control
+                for name in ("body_contact", "inertial", "candidate", "collision_snapshot", "iteration"):
+                    setattr(state, name, getattr(standin.state, name))
+                episode._cache = standin._cache
             else:
                 episode.control = control_at(episode.sequence, state.frame, self.device)
                 self._pending.append(episode)
@@ -219,6 +291,7 @@ class EpisodePool:
     def checkpoint(self):
         return {
             "resets": self.resets,
+            "ends": dict(self.ends),
             "motion_queue": list(self.dataset.queue),
             "episodes": [episode.checkpoint() for episode in self.episodes],
         }

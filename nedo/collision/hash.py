@@ -1,10 +1,12 @@
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import torch
 import triton
 
 from ..config import SolverConfig
 from ..state import ContactPairs
+from ..warp_utils import exclusive_stream
 from .counting import CountingEngine
 from .hash_kernels import (
     grid_centers_extent,
@@ -16,6 +18,13 @@ from .hash_kernels import (
 )
 
 _DEFAULT_ROW_CAPACITY = {"vt": 256, "ee": 512}
+
+
+@lru_cache(maxsize=8)
+def _capture_stream(device):
+    """One stream for all contact-query graphs (they use no cuBLAS), shared with no other graph: a query graph is
+    destroyed when its detector is, which frees the cuBLAS workspaces of its capture stream."""
+    return exclusive_stream(device)
 
 
 def _build_grid(positions, primitives, radius, pair_margin):
@@ -182,7 +191,7 @@ class GridQuery:
         self.graph = None
 
         if capture:
-            stream = torch.cuda.Stream(device=device)
+            stream = _capture_stream(device)
             stream.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(stream):
                 self.calculate()

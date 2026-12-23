@@ -8,6 +8,7 @@ import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
 from ..nn.network import LearnedOptimizer
+from ..warp_utils import exclusive_stream
 from .batch import TrainingBatch
 from .pool import EpisodePool
 
@@ -103,8 +104,16 @@ class GraphedOptimizers:
             return
 
         # Capture the real step (stream capture records without executing) then replay once.
+        # Destroying a CUDAGraph frees the cuBLAS workspaces of its capture stream (CUDAGraph::reset ->
+        # clearCublasWorkspacesForStream), also those that other live graphs captured on that stream replay
+        # with. So one stream of our own, and the old graph goes before the new capture allocates its workspace.
+        # (A pool stream per capture wrapped onto TrainingBatch's capture stream every 32 captures; the
+        # buckets' backward then wrote into the freed, unmapped workspace: illegal memory access. A single pool
+        # stream is not ours either: the pool hands it out again 32 streams later, see `exclusive_stream`.)
         self._captured_grads = list(gradients)
-        self._stream = torch.cuda.Stream(device=self.device)
+        self._graph = None
+        if self._stream is None:
+            self._stream = exclusive_stream(self.device)
         self._stream.wait_stream(torch.cuda.current_stream(self.device))
         self._graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self._graph, stream=self._stream):
@@ -158,6 +167,8 @@ def train(config, output, *, resume=None, steps=None):
         "step": start,
     }
     print(json.dumps(start_event), flush=True)
+    window_loss_max, window_accepted, window_steps = None, 0, 0
+    parameters = list(network.parameters())  # module traversal is ~0.1 ms; the set of parameters never changes
 
     for step in range(start + 1, total_steps + 1):
         log_step = step == 1 or step % config.train.log_every == 0 or step == total_steps
@@ -166,25 +177,31 @@ def train(config, output, *, resume=None, steps=None):
         optim.set_lr(rate)
 
         selected = torch.randperm(len(pool.episodes), generator=generator)[:config.train.batch_size].tolist()
-        completed, losses, finite = batch.iterate_and_backward(
+        # `ahead`: the next frames of the episodes this step finishes, set up while the GPU runs the step.
+        completed, losses, finite, ahead = batch.iterate_and_backward(
             pool.episodes, selected,
             body_stiffness=config.physics.body_contact_stiffness * scale,
-            cloth_stiffness=config.physics.cloth_contact_stiffness * scale)
+            cloth_stiffness=config.physics.cloth_contact_stiffness * scale,
+            ahead=pool.prepare_ahead)
         accepted = {index for index, _ in completed}
         for index in selected:
             if index not in accepted:
-                pool.reset(index, step)
+                pool.reset(index, step, "dropped")
 
-        gradients = [p.grad for p in network.parameters() if p.grad is not None]
+        gradients = [p.grad for p in parameters if p.grad is not None]
         if completed and finite:
             # Average after backward because NormalizeBackward cancels loss scaling.
             # Rejected samples contribute zero to this mean.
             optim.step(gradients, len(selected))
-            pool.accept_many(completed, step)
+            pool.accept_many(completed, step, ahead)
         elif not finite:
             for index, _ in completed:
-                pool.reset(index, step)
+                pool.reset(index, step, "nonfinite")
         pool.prepare_pending()
+        window_accepted += len(completed) if finite else 0
+        window_steps += 1
+        if losses is not None:  # stays on the GPU until the log step
+            window_loss_max = torch.maximum(window_loss_max, losses.max()) if window_loss_max is not None else losses.max()
 
         if log_step:
             values = losses.detach().tolist() if losses is not None else []
@@ -196,11 +213,21 @@ def train(config, output, *, resume=None, steps=None):
                 "contact_scale": scale,
                 "resets": pool.resets,
                 "seconds": time.monotonic() - started,
+                # Since the previous log line: max per-episode loss, mean accepted episodes per step.
+                "loss_max": None if window_loss_max is None else window_loss_max.item(),
+                "accepted_mean": window_accepted / window_steps,
+                "ends": dict(pool.ends),
             }
+            if device.type == "cuda":
+                record["max_memory_gb"] = torch.cuda.max_memory_allocated(device) / 2**30
+            window_loss_max, window_accepted, window_steps = None, 0, 0
             line = json.dumps(record)
             print(line, flush=True)
             with (output / "train.jsonl").open("a") as handle:
                 handle.write(line + "\n")
+            with (output / "episodes.jsonl").open("a") as handle:
+                handle.writelines(json.dumps(item) + "\n" for item in pool.ended)
+            pool.ended.clear()
 
         if step % config.train.save_every == 0 or step == total_steps:
             payload = {
