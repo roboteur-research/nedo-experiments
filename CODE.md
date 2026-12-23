@@ -1272,8 +1272,20 @@ at K = 5 | 8 | 15:
 - All four depth-2 / two-level networks stall at the step-scale floor on the 40° slide (d2 at K ≥ 8, the others
   at K = 30; "Step-scale floor"): their slide failures, and part of their soft-cloth scores, are that. Read
   their comparisons with the stall check next to them. Fine-tunes do not repair it.
-- Running: two-level + depth 2 and a second two-level seed (stiff recipe), two-level on tri_ke 5–100
-  (`train_coarse_mid_1m.yaml`), a second depth-2 seed (soft).
+- Second batch (`out/eval/arch-report-2.md`, with the stall check on every network):
+  - Two-level on the stiff recipe reproduces on the step score: seeds 1 / 2 against the soft seeds ×0.68 / 0.70
+    on "all" at K = 15 (seed 2 / seed 1 ≤ 1.08, ke300 1.17). Not on the stall check: seed 1 stalls on the slide
+    (K = 5, 30) and on ke300 at every K, seed 2 passes almost everywhere. Seed 2 is the best-behaved network
+    there is (97 of 128 check cells pass; seed 1 and the released network 91).
+  - Depth 2 stalls by architecture on the soft recipe (both seeds, slide from K = 8); on the stiff recipe
+    mildly (one seed). Two-level + depth 2 has the best step score (×0.52 of the stiff control at K = 15, where
+    two-level has 0.65–0.67 and depth 2 0.61; nothing at K = 5) and inherits the stall.
+  - tri_ke 5–100 instead of 5–300 keeps the stiff gain to K = 15 and loses 17–23 % of it at K = 30; no gain on
+    soft cloth against the stiff range. Not worth a recipe of its own.
+  - Plain networks and the released one pass the stall check everywhere (seed 1: one of two runs on the slide
+    at K = 8).
+- Running: plain, depth 2 and two-level (stiff) trained on the solver we run (`train_*_solver.yaml`): the test of
+  whether training with the collider barrier cures the stall.
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
