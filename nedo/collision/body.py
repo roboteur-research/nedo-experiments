@@ -400,8 +400,13 @@ def swept_plane(point: wp.vec3, closest: wp.vec3, motion: wp.vec3, normal: wp.ve
     face_normal = wp.normalize(wp.cross(pb - pa, pc - pa))
     if wp.dot(face_normal, motion) < 0.0:
         face_normal = -face_normal
+    face_point = u * pa + v * pb + w * pc
     face_motion = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[c]) * w
-    return u * pa + v * pb + w * pc, face_motion, face_normal
+    # Another part of a collider that does not move as one (a limb in between) has not passed over the vertex
+    # unless its own motion says so.
+    if wp.dot(point + face_motion - face_point, face_normal) <= 0.0:
+        return closest, motion, normal
+    return face_point, face_motion, face_normal
 
 
 @wp.func
@@ -647,17 +652,33 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
 
 
 BARRIER_GAP = 0.1  # how close the barrier lets a vertex come to a contact plane, in contact radii
+BARRIER_YIELD = 2.0  # edge length over rest length beyond which the barrier lets the edge's vertices go
 
 
 @wp.kernel
-def hold_outside_planes(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8],
+def mark_overstretched(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
+                       limit: float, exempt: wp.array[wp.uint8]):
+    """exempt[v] = 1 for both vertices of every edge longer than `limit` rest lengths: the barrier lets them go.
+    The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices; the
+    ones left behind it are then held for good and the cloth is stretched without bound (two layers on a dancer:
+    1 run in 6). Let go, they are pulled back through by the penalty alone, as before there was a barrier."""
+    e = wp.tid()
+    a, b = int(edges[e, 0]), int(edges[e, 1])
+    if wp.length(positions[b] - positions[a]) > limit * rest_length[e]:
+        exempt[a] = wp.uint8(1)
+        exempt[b] = wp.uint8(1)
+
+
+@wp.kernel
+def hold_outside_planes(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                         points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float):
-    """The collider barrier: a free vertex closer than `gap` to one of its contact planes, or behind it, is moved
-    out to that gap along the plane's normal. Applied to what the solver proposes, before DAT: the half-space is
-    convex and DAT only shortens the move from a position that was in it, so a step ends in front of every plane
-    it used. Two sweeps over several planes: a later plane can push a vertex back behind an earlier one."""
+    """The collider barrier: a vertex (not `exempt`: pinned, or let go by `mark_overstretched`) closer than `gap`
+    to one of its contact planes, or behind it, is moved out to that gap along the plane's normal. Applied to what
+    the solver proposes, before DAT: the half-space is convex and DAT only shortens the move from a position that
+    was in it, so a step ends in front of every plane it used. Two sweeps over several planes: a later plane can
+    push a vertex back behind an earlier one."""
     i = wp.tid()
-    if pinned[i] != wp.uint8(0):
+    if exempt[i] != wp.uint8(0):
         return
     shapes = points.shape[1]
     shift = wp.vec3(0.0)
@@ -672,7 +693,7 @@ def hold_outside_planes(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8]
 
 
 @wp.kernel
-def release_held(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8],
+def release_held(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                  points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float,
                  gradient: wp.array[wp.vec3], load: wp.array2d[float]):
     """The energy gradient at `positions` as the optimizer may see it under the collider barrier: where a vertex is
@@ -685,7 +706,7 @@ def release_held(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8],
     for shape in range(points.shape[1]):
         normal = normals[i, shape]
         push = float(0.0)
-        if pinned[i] == wp.uint8(0) and wp.dot(positions[i] - points[i, shape], normal) <= gap:
+        if exempt[i] == wp.uint8(0) and wp.dot(positions[i] - points[i, shape], normal) <= gap:
             push = wp.max(wp.dot(gradient[i] - taken, normal), 0.0)
             taken += push * normal
         load[i, shape] = push

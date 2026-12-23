@@ -5,7 +5,7 @@ import torch
 import warp as wp
 
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
-from ..collision.body import BARRIER_GAP, hold_outside_planes, release_held
+from ..collision.body import BARRIER_GAP, BARRIER_YIELD, hold_outside_planes, mark_overstretched, release_held
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
@@ -99,6 +99,7 @@ class Solver:
         # DeformableBody, whose colliders take part in DAT.
         self.barrier = self.body_query is not None and not network.training
         self._pinned_u8 = model.pinned.view(torch.uint8)
+        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
         if self.barrier:
             base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
         self._empty_pairs = ContactPairs(
@@ -158,14 +159,24 @@ class Solver:
         result[self.pin_indices] = control.pin_targets
         return result
 
+    def mark_exempt(self, positions):
+        """Collider barrier: the vertices it leaves alone during the step that starts at `positions`: pins, and
+        the ends of edges stretched beyond `BARRIER_YIELD` (`mark_overstretched`)."""
+        if not self.barrier:
+            return
+        self._exempt.copy_(self._pinned_u8)
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(mark_overstretched, len(self.model.edges), [
+                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, BARRIER_YIELD, self._exempt])
+
     def hold_outside(self, positions, planes):
         """Collider barrier, in place: `positions` (a start guess or a proposal of the network) are kept in front
-        of the step's body-contact `planes`. Before DAT, which then only shortens the move. Pins are left alone."""
+        of the step's body-contact `planes`. Before DAT, which then only shortens the move."""
         if not self.barrier:
             return
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(hold_outside_planes, len(positions), [
-                (positions, wp.vec3), self._pinned_u8,
+                (positions, wp.vec3), self._exempt,
                 (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
                 float(BARRIER_GAP * self.model.config.body_contact_radius)])
 
@@ -176,7 +187,7 @@ class Solver:
             return
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(release_held, len(positions), [
-                (positions, wp.vec3), self._pinned_u8,
+                (positions, wp.vec3), self._exempt,
                 (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
                 float(1.01 * BARRIER_GAP * self.model.config.body_contact_radius),
                 (gradient, wp.vec3), self.base_energy.barrier_load])
@@ -272,6 +283,7 @@ class Solver:
         state.inertial, target = self.predict(state, control)
         if self.barrier and target is state.inertial:
             target = target.clone()  # the start guess is held outside, the inertial position is not
+        self.mark_exempt(state.positions)
         self.hold_outside(target, state.body_contact)
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:

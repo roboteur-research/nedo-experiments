@@ -526,6 +526,7 @@ class IterationGraph:
                 refit=False,
                 swept=solver.barrier,
             )
+            solver.mark_exempt(state.positions)
         if solver.dat is None:
             solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate)
             solver.hold_outside(state.candidate, self.body)
