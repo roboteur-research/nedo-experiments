@@ -280,6 +280,24 @@ class Detector:
         self.buffers = {}
         self.captured_query = None
         self.query_key = None
+        if self.config.rest_exclusion_radius > 0.0:
+            self._add_rest_exclusions(self.config.rest_exclusion_radius)
+
+    @torch.no_grad()
+    def _add_rest_exclusions(self, radius: float):
+        """Pairs within `radius` of each other in the rest shape are never detected: the rest shape is free of
+        contact forces (slivers next to their neighbours, pleats, tet surfaces)."""
+        uncapped = replace(self.config, vt_buffer_size=None, ee_buffer_size=None, rest_exclusion_radius=0.0)
+        pairs = Detector(self.model, uncapped).detect(self.model.rest, radius, capture=False)
+        nf, ne = len(self.model.faces), len(self.model.edges)
+        vt = pairs.vertex_ids.to(torch.int64) * nf + pairs.face_ids.to(torch.int64)
+        ea, eb = pairs.edge_a.to(torch.int64), pairs.edge_b.to(torch.int64)
+        ee = torch.cat((ea * ne + eb, eb * ne + ea))
+        self.model = replace(
+            self.model,
+            vertex_triangle_filter=torch.cat((self.model.vertex_triangle_filter, vt)).unique(sorted=True),
+            edge_edge_filter=torch.cat((self.model.edge_edge_filter, ee)).unique(sorted=True),
+        )
 
     def get_query(self, positions, radius, epsilon, capture) -> GridQuery:
         config = self.config
@@ -333,23 +351,6 @@ class SurfaceDetector(Detector):
         )
         super().__init__(surface_model, config)
         self.surface_ids = ids.to(torch.int32).contiguous()
-        rest_radius = self.config.rest_exclusion_radius
-        if rest_radius > 0.0:
-            self._add_rest_exclusions(rest_radius)
-
-    @torch.no_grad()
-    def _add_rest_exclusions(self, radius: float):
-        uncapped = replace(self.config, vt_buffer_size=None, ee_buffer_size=None)
-        pairs = Detector(self.model, uncapped).detect(self.model.rest, radius, capture=False)
-        nf, ne = len(self.model.faces), len(self.model.edges)
-        vt = pairs.vertex_ids.to(torch.int64) * nf + pairs.face_ids.to(torch.int64)
-        ea, eb = pairs.edge_a.to(torch.int64), pairs.edge_b.to(torch.int64)
-        ee = torch.cat((ea * ne + eb, eb * ne + ea))
-        self.model = replace(
-            self.model,
-            vertex_triangle_filter=torch.cat((self.model.vertex_triangle_filter, vt)).unique(sorted=True),
-            edge_edge_filter=torch.cat((self.model.edge_edge_filter, ee)).unique(sorted=True),
-        )
 
     @torch.no_grad()
     def detect(self, positions, radius, *, edge_eps=None, capture=True) -> ContactPairs:

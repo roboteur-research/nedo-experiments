@@ -12,6 +12,9 @@ physics:
 solver:
   iterations: 5
   query_radius: 0.007
-  filter_rings: 2
+  # contact one ring apart too (with 2 creases pass through themselves), but not for the slivers that touch their
+  # neighbours in the rest shape (CODE.md "Self-contact between near neighbours")
+  filter_rings: 1
+  rest_exclusion_radius: 0.002
 save_stride: 10
 check_stride: 60
