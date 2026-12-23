@@ -1,0 +1,3 @@
+# train_1m.yaml with a third seed (run-to-run spread at 1M steps).
+base_config: train_1m.yaml
+seed: 2718
