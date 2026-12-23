@@ -247,7 +247,7 @@ class FusedOptimizer:
 
     @staticmethod
     def supports(network) -> bool:
-        return network.width == WIDTH and network.depth == 1
+        return network.width == WIDTH and network.depth == 1 and not network.coarse
 
     def __init__(self, network, graphs, bounds):
         device = graphs[0].row_ptr.device

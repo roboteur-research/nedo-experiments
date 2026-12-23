@@ -1,0 +1,12 @@
+# train_ft.yaml on cloth up to 12x stiffer (tri_ke 5-300 log-uniform, tri_ka = 1-3 tri_ke): the control for
+# fine-tunes of network changes that only pay on stiff cloth (train_ft_coarse.yaml).
+base_config: train_ft.yaml
+
+train:
+  material_ranges:
+    density: [0.1, 1.0]
+    tri_ke: [5.0, 300.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
+  material_log: [tri_ke, edge_ke]
+  tri_ka_ratio: [1.0, 3.0]

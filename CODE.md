@@ -27,7 +27,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, graph_streams) — plain-python tests (no pytest
+  train_bounds, graph_streams, coarse) — plain-python tests (no pytest
   installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
 - `bench/`
   - `run_standalone.py` — runs configs sequentially, steps/s from `metrics.jsonl`, flags GPU contention.
@@ -55,7 +55,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 export CUDA_VISIBLE_DEVICES=3 TRITON_CACHE_DIR=$HOME/.cache/triton   # ~/.triton is read-only in the sandbox
 PY=.venv/bin/python
 $PY bench/run_standalone.py --render crumple        # or: $PY infer.py --config ... --weights checkpoints/2026-12-08.pt --output ...
-for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams; do $PY tests/test_$t.py; done
+for t in plastic mixed rigid friction damping bending integrator solver_defects train_bounds graph_streams coarse; do $PY tests/test_$t.py; done
 $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open http://<host>:8080
 ```
 
@@ -439,6 +439,7 @@ lagging any check by a step, pipelining the next step's selection (generator ord
 
 A scorecard to compare checkpoints on identical conditions; `out/eval/<checkpoint>/eval.{md,json}`.
 Full: 5 K values, ~12–15 min on a shared GPU; `--quick` (K 8 and 15, bank + slide + swing + crumple) ~100 s.
+`--without trampoline` leaves bank scenes out (a network without fused kernels cannot run optimizer groups).
 - State bank `ext/eval_bank/` (`--make-bank`, once): 30 snapshots of 6 scenes (single and 5-layer drape,
   crumple, trampoline, franka, jump) at free fall / impact / sliding / squeeze / rest, from the released
   network at K = 60. A snapshot = positions, velocity, previous velocity, frame, plus the state kept in `Energy`
@@ -523,7 +524,8 @@ tensors (inertia, gravity, membrane, bending + damping, body contact, friction w
 it agrees with the engine's gradient to the float32 floor (3e-5 … 0.013 vertex weights) and has no cloth
 self-contact, so steps with folds touching are skipped. Experiments: `states` (once), `anatomy`, `curves`,
 `reach`, `folds`, `oracles`, `loop`; `--cases` takes beginnings of names (`swing`, `cap-100-`); < 10 min each
-(`oracles` and `loop` per scene).
+(`oracles` and `loop` per scene). `--stiffness 10,30,100,300` sets the tri_ke values of states and cases,
+`--variants plain,coarse4` those of `loop`; a step without x* (a network that diverged) is skipped with a note.
 
 - κ = largest Hessian eigenvalue over M/dt²: 30–300 at tri_ke 10, 230–870 at 100, 1900–7300 at 1000. It sets the
   rate: the error shrinks by 0.60–0.75 per iteration at tri_ke 10, 0.77–0.95 at 100, 0.89–0.993 at 1000,
@@ -565,9 +567,10 @@ bench/eval_network.py --weights outputs/ft-<name>/weights_1060000.pt --quick --i
 Continues the 1M run from step 1M (its pool, optimizer state and sampler; `--steps` = absolute end step, keep the
 YAML's schedule end equal to it) for 60k steps: 9–11 min on GPU 0 shared with a training and a scoring job (90–125
 steps/s); a quick score ~2.3 min. `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's `ends`
-counter (that run's code did not save it yet). Any config may resume a checkpoint: parameters the configured
-network has and the checkpoint lacks must start at zero (same function; `runner.load_grown` refuses otherwise)
-and get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 in `train_ft.yaml`). At 1× a new
+counter (that run's code did not save it yet). Any config may resume a checkpoint: the configured network may
+have parameters the checkpoint lacks if it still starts as the checkpoint's function (a new part ends in a layer
+of zeros; `runner.load_grown` compares the two networks bit for bit on a random input and refuses otherwise).
+They get an AdamW of their own at `train.new_parameter_lr_scale` × the LR (30 in `train_ft.yaml`). At 1× a new
 input's weights stayed at rms < 1e-3 over 30k steps (Muon moves each entry ~6e-7 per step at LR 3e-6).
 A fine-tune's own checkpoint cannot be resumed with new parameters (its "new" optimizer is not mapped back).
 
@@ -585,6 +588,70 @@ What it measures (bank geomean at K = 5 / 8 / 15 / 30, median of 3 scores):
   layer; branch `worktree-agent-a414fa38a5984b02a`, not merged). Scores equal to the fine-tuned controls at
   K = 5 / 8 / 15 / 30 and the new weights stay at rms 0.003 (other inputs 0.39), as the no-headroom analysis
   above predicted.
+
+## Two-level network (`network.coarse`, ours; experiment, report `out/model/two-level.md`)
+
+`network.coarse: N` (default 0 = the network as before; old checkpoints load unchanged) adds `nn.network.CoarseLevel`:
+the optimizer once more (encoder, one mean-aggregation block, head; 113,574 → 217,545 parameters) on coarse nodes.
+- Coarse nodes (`network.clusters`, any triangle mesh, built once per mesh in `MeshGraph.build`): greedy seeds at
+  least N mesh edges apart, every vertex joined to its nearest seed; coarse edges between clusters that share a
+  mesh edge. N = 4: 15–21 vertices per node (sheets and all training garments), 8: 53–76, N beyond the mesh:
+  one node per connected part.
+- A coarse node sees the mean of its vertices' 9 input features, the gradient channels re-normalised to unit rms
+  over the coarse nodes. Its head's output goes back to the node's vertices, is smoothed by N/2 neighbor means on
+  the fine graph and added to the fine level's direction **before the tanh**. As an update of its own (added after
+  the tanh, bounded or not) it wrecks the trained step-scale controller: updates beyond the scale read as "too
+  large", the scale falls to its floor and the solver stops (soft cloth, first step after a converged one).
+- PyTorch path only: `FusedOptimizer.supports` is false, so no optimizer groups (no cloth + tet scenes) and no
+  FP16 kernels. Not built. A second fused pass on the 16× smaller graph costs as much as the fine one (48 vs
+  49–55 µs under load; the launches' depth, not their size), so done naively the network doubles (+29 µs on a
+  ~70 µs iteration); folded into the four existing launches as a group with its own weights it should be a few µs.
+- Training: the static buckets pack the coarse graphs like the fine ones (`batch._pack`; room for n_cap / 4 coarse
+  nodes, a clear error beyond). `train_ft_coarse.yaml` grows the 1M network (control: `train_ft_stiff.yaml`, both
+  on tri_ke 5–300). From scratch, not run: `train_coarse_1m.yaml` (the plain 1M recipe with the level; controls
+  are the plain 1M seeds), `train_depth2_1m.yaml` (the alternative below), and the stiff-range pair
+  `train_coarse_stiff_1m.yaml` / `train_stiff_1m.yaml`. `tests/test_coarse.py`: clusters, the bucket against
+  single meshes, growing a checkpoint.
+
+What 60k-step fine-tunes show (gain = fine-tuned control / two-level, both on the PyTorch path; closed loop of
+`residual_anatomy.py anatomy --stiffness 10,30,100,300`; three two-level networks trained apart agree to ±20 %;
+two controls differ by ≤ 12 %, once 1.4×):
+- Smooth motion (pinned swing, free drape), residual ; error against the converged step, K = 5 / 8 / 15:
+  tri_ke 100 1.9–2.5 ; 2.7–2.9 / 2.1 ; 2.4–2.6 / 2.2–3.2 ; 2.8–3.1, tri_ke 300 1.7–2.0 ; 2.3–2.8 / 1.8–2.5 ; 2.6–2.7 /
+  1.4–2.2 ; 2.7–3.2, tri_ke 30 1.2–1.8 ; 1.8–1.9 / 1.7–2.1 ; 1.5–1.7 / 1.4–1.9 ; 0.9–1.6, tri_ke 10 0.8–1.9 ; 1.0–2.0.
+  The long-wave (> 16 h) part of the error falls 3–11×. The exact 4 h coarse solve on the same cases (oracle,
+  `loop`): 3–8 ; 2.6–11. So the learned level recovers 30–70 % of the oracle's gain (in log) at tri_ke 100–300 and
+  20–60 % at 30; at tri_ke 100–300 K = 8 has the error of plain K ≈ 14–15 and the residual of K ≈ 12–13 (at 30:
+  K ≈ 10).
+- Contact (cap on the sphere): 1.0–1.4 ; 0.8–1.2 (the oracle: 0.4–1.2 ; 1.2–1.8). At rest (tri_ke ≥ 30, K ≤ 8) 2–7×.
+  The first step after rest is worse: error 0.5–0.8× at K = 5–8.
+- Soft-cloth bank without trampoline (PyTorch path, 3 scorings, spread ≤ 5 %), geomean without franka at K = 5 / 8 /
+  15 / 30: 0.94 / 0.31 / 0.092 / 0.026 against the control's 1.68 / 0.44 / 0.123 / 0.032; four two-level networks
+  0.90–0.98 / 0.30–0.35 / 0.088–0.097 / 0.025–0.028, four plain ones (1M start, controls, a soft-range fine-tune)
+  1.24–1.68 / 0.40–0.44 / 0.111–0.123 / 0.030–0.036. Crumple 2–10× better, jump 1.2–1.4×, single drape 0.9–1.3×; the
+  5-layer drape is 13–24 % worse, in every clustered two-level network. 40° slide 0.91 / 1.05–1.09 / 1.00 of exact
+  (control 0.64 / 0.83 / 0.94): 5–9 % too fast at K = 8. Swing: 0–2 steps with an energy rise at K = 8 (109–120).
+- Franka is not settled by fine-tunes. Its states "carried fast" and "stretched" (cloth dragged by contact
+  and friction; after an event the step scale runs to its bound and stays) end at residual 30–77 / 6–33 at
+  K = 15 in all eight two-level networks, against 7–10 / 1.2–1.5 for the control, the 1M start and the depth-2
+  network, but also at 37 / 12 and 84 / 8.9 in two more plain networks (a soft-range fine-tune, the control at
+  LR 3e-5). In the main two-level network the correction is the trigger (its output zeroed: 14 / 4.1). Tried on
+  it and removed: a per-vertex gate on the correction read from the fine latent, mean |feature| per node as extra
+  coarse inputs (both trained: no change), zeroing the correction within 2 edges of collider contact at
+  inference (franka 17 / 3.4, crumple 2–25× worse than the control).
+- One node per connected part: half of that at tri_ke ≥ 100 (1.2–1.7 ; 1.4–2.7), nothing below.
+  8 h nodes: level with 4 h at tri_ke ≥ 100, ~0.9 of it at 30. Coarse level on the first 3 iterations only (no
+  retraining): the residual gain stays at K ≤ 8 (1.5–2.2), half the error gain; first iteration only: no error gain.
+  240k steps instead of 60k: residual gain +3–45 %, error gain unchanged. Trained on tri_ke 5–25 only (against a
+  soft-range control): the error gain on stiff cloth stays (tri_ke 100 2.3–3.6, 300 2.0–2.9).
+- The equal-size alternative, a second block on the fine graph (`network.depth: 2`, grown with the new block as
+  the identity; one run): level with the coarse level on soft cloth (tri_ke ≤ 30: 1.1–2.4 ; 1.2–2.3), better at
+  contact (1.1–2.0 ; 1.0–2.5), no loss on the first step after rest, franka intact, slide 0.78 / 0.92 / 0.98; but
+  half the gain or less on stiff cloth in smooth motion (tri_ke 100–300: 1.3–1.8 ; 1.2–1.6) and at rest, bank
+  without franka 1.26 / 0.40 / 0.103 / 0.030 (crumple not helped), swing energy rises 248 / 181 at K = 5 / 8. So
+  the coarse graph is what reaches stiff cloth, and depth is the safer gain on soft scenes.
+- Not known: what training the levels and the controller together from scratch does (to the gain, to the
+  losses, to franka); coarse level and depth 2 together; cloth + tets; the fused cost of either.
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; all dt = 1/300, uncontended)
 

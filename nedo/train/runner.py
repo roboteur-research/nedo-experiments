@@ -7,7 +7,8 @@ import time
 import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
-from ..nn.network import LearnedOptimizer
+from ..nn.network import LearnedOptimizer, MeshGraph
+from ..state import History
 from ..warp_utils import exclusive_stream, no_gc
 from .batch import TrainingBatch
 from .pool import EpisodePool
@@ -25,17 +26,30 @@ def learning_rate(config, step: int) -> float:
     return nodes[-1]["rate"]
 
 
-def load_grown(network, saved) -> list:
-    """Load checkpoint weights `saved` into `network`, which may have parameters the checkpoint lacks (a network
-    grown by a new option, e.g. an extra input layer). Those must start at zero, so that the network is the
-    same function as the checkpoint's; they are returned."""
-    loaded = network.load_state_dict(saved, strict=False)
+def load_grown(network, checkpoint) -> list:
+    """Load a checkpoint's weights into `network`, which may have parameters the checkpoint lacks (a network grown
+    by a new option, e.g. a coarse level); they are returned. The grown network must start as the function of the
+    checkpoint's own network, bit for bit on a random input (a new part ends in a layer of zeros; all-zero inner
+    layers would never train)."""
+    loaded = network.load_state_dict(checkpoint["network"], strict=False)
     if loaded.unexpected_keys:
         raise ValueError(f"checkpoint parameters the network does not have: {loaded.unexpected_keys}")
-    new = [p for name, p in network.named_parameters() if name in loaded.missing_keys]
-    if any(bool(p.any()) for p in new):
-        raise ValueError(f"parameters new to the checkpoint must start at zero: {loaded.missing_keys}")
-    return new
+    if not loaded.missing_keys:
+        return []
+    device = next(network.parameters()).device
+    reference = LearnedOptimizer(**checkpoint["config"]["network"]).to(device)
+    reference.load_state_dict(checkpoint["network"])
+    vertices, random = 256, torch.Generator().manual_seed(0)
+    ring = torch.arange(vertices, device=device)
+    edges = torch.stack((torch.cat((ring, ring.roll(1), ring)), torch.cat((ring.roll(1), ring, ring))))
+    noise = [torch.randn(1, vertices, 3, generator=random).to(device) for _ in range(3)]
+    inputs = {"gradient": noise[0], "pinned": ring < 2, "graph": MeshGraph.build(edges, vertices, network.coarse),
+              "history": History(noise[1], 1e-4 * noise[2], noise[0].new_full((1, 1, 3), -9.0))}
+    with torch.no_grad():
+        (update, history), (expected, expected_history) = network(**inputs), reference(**inputs)
+    if not (torch.equal(update, expected) and torch.equal(history.log_scale, expected_history.log_scale)):
+        raise ValueError(f"with its new parameters the network is not the checkpoint's function: {loaded.missing_keys}")
+    return [p for name, p in network.named_parameters() if name in loaded.missing_keys]
 
 
 def contact_scale(config, step: int) -> float:
@@ -50,8 +64,10 @@ def build_optimizers(network, config, new=()):
     rate = learning_rate(config, 0)
     matrix = []
     other = []
-    output_ids = {id(p) for head in (network.direction_head, network.scale_head)
-                  for p in head[-1].parameters()}
+    heads = [network.direction_head, network.scale_head]
+    if network.coarse:
+        heads.append(network.coarse_level.direction_head)
+    output_ids = {id(p) for head in heads for p in head[-1].parameters()}
     new_ids = {id(p) for p in new}
     for parameter in network.parameters():
         if id(parameter) in new_ids:
@@ -162,7 +178,7 @@ def train(config, output, *, resume=None, steps=None):
     generator = torch.Generator().manual_seed(config.seed)
     network = LearnedOptimizer(**asdict(config.network)).to(device).train()
     checkpoint = None if resume is None else load_checkpoint(resume)
-    new = [] if checkpoint is None else load_grown(network, checkpoint["network"])
+    new = [] if checkpoint is None else load_grown(network, checkpoint)
     optimizers = build_optimizers(network, config.train, new)
 
     start = 0

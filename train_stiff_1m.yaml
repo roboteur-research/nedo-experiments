@@ -1,0 +1,12 @@
+# train_1m.yaml on the material range of train_ft_stiff.yaml (tri_ke 5-300 log-uniform, tri_ka = 1-3 tri_ke): the
+# from-scratch control of train_coarse_stiff_1m.yaml.
+base_config: train_1m.yaml
+
+train:
+  material_ranges:
+    density: [0.1, 1.0]
+    tri_ke: [5.0, 300.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
+  material_log: [tri_ke, edge_ke]
+  tri_ka_ratio: [1.0, 3.0]

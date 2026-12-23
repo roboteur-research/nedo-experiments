@@ -1,0 +1,5 @@
+# train_coarse_1m.yaml on the stiff material range: train_stiff_1m.yaml (its control) with the coarse level.
+base_config: train_stiff_1m.yaml
+
+network:
+  coarse: 4

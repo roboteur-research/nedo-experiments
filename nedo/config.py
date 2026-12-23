@@ -11,6 +11,10 @@ class NetworkConfig:
     width: int = 96
     depth: int = 1
     initial_scale: float = 1e-4
+    # > 0: a coarse level (`nn.network.CoarseLevel`) on nodes this many mesh edges apart (4: clusters of ~16-20
+    # vertices; larger than the mesh: one node per connected part). PyTorch path only (no fused kernels, so no
+    # optimizer groups).
+    coarse: int = 0
 
 
 @dataclass(frozen=True)

@@ -249,10 +249,12 @@ def run_window(sim, rows):
     return rows, bool(reason), reason
 
 
-def eval_bank(weights, K, eager=False):
+def eval_bank(weights, K, eager=False, without=()):
     manifest = json.loads((BANK_DIR / "manifest.json").read_text())
     out = {}
     for name in manifest["scenes"]:
+        if name in without:
+            continue
         bank = torch.load(BANK_DIR / f"{name}.pt", weights_only=True)
         sim, _ = build(bank["config"], bank["overrides"], weights, K, eager)  # one per scene, reused for its states
         recorded = residual_recorder(sim)
@@ -439,6 +441,8 @@ def main():
                    f"bank + {QUICK['checks']} + {QUICK['scenes']}")
     p.add_argument("--parts", default="bank,checks,scenes")
     p.add_argument("--eager", action="store_true", help="bank on the eager solver path (solver.cuda_graph=false)")
+    p.add_argument("--without", default="", help="bank scenes to leave out, e.g. trampoline: its optimizer groups "
+                   "need the fused network, which a network with a coarse level does not have")
     p.add_argument("--make-bank", action="store_true")
     a = p.parse_args()
     weights = a.weights.resolve()
@@ -464,7 +468,7 @@ def main():
         r = result["by_K"][str(K)] = {}
         t0 = time.monotonic()
         if "bank" in parts:
-            r["bank"] = eval_bank(weights, K, a.eager)
+            r["bank"] = eval_bank(weights, K, a.eager, a.without.split(","))
         if "checks" in parts:
             r["checks"] = {}
             for c in checks:

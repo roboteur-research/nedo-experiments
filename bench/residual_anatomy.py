@@ -493,10 +493,10 @@ def solve_step(sim, snap, K, iterations=None, log=None):
         floor = check_mirror(sim, state, mirror)
         xs = iterate(sim, state, control, iterations or K, log=log)
         check_mirror(sim, state, mirror)
-    except SelfContact as found:
+        star = mirror.newton(xs[-1])
+    except (SelfContact, RuntimeError) as found:  # RuntimeError: no x*, a network that left the step far from it
         print(f"K={K}: step skipped, {found}", flush=True)
         return None
-    star = mirror.newton(xs[-1])
     return base, control, mirror, xs, star, floor
 
 
@@ -847,12 +847,13 @@ def run_loop(args):
     that what it gains feeds the next step's start as in a rollout (`oracles` changes one step only, after a
     burn-in with the plain network). Per variant: the residual of every step, and the last step's error."""
     variants = {"plain": (None, False), "coarse4": (4, False), "extrapolated": (None, True), "both": (4, True)}
+    variants = {label: variants[label] for label in args.variants}
     rows = []
     for name, sim, snap, modes in each_case(args):
         if name.endswith(("rest", "kick")):
             continue
         free = ~sim.model.pinned[:, None]
-        for K in (8, 15):
+        for K in (5, 8, 15):
             row = {"case": name, "K": K}
             for label, (factor, extrapolate) in variants.items():
                 ev.restore(sim, snap)
@@ -873,10 +874,10 @@ def run_loop(args):
                         residuals.append(mirror.residual(xs[-1]))
                         sim.solver.finish(state)
                         sim.body = sim._scheduled_body = control.body_next
-                except SelfContact as found:
+                    star = mirror.newton(xs[-1])
+                except (SelfContact, RuntimeError) as found:  # RuntimeError: no x* for the last step
                     print(f"{name} K={K} {label}: skipped at step {len(residuals) + 1}, {found}", flush=True)
                     continue
-                star = mirror.newton(xs[-1])
                 error = lambda x: float(error_um(mirror, modes, x, star).square().sum().sqrt())
                 row[label] = {"res": residuals, "err_start_um": error(xs[0]), "err_um": error(xs[-1])}
             rows.append(row)
@@ -887,13 +888,19 @@ def run_loop(args):
 
 
 def main():
+    global STIFFNESS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop"])
     p.add_argument("--weights", type=Path, default=WEIGHTS)
     p.add_argument("--cases", type=lambda s: tuple(s.split(",")),
                    help="case names or their beginnings, e.g. swing,cap-100- (cap-100 also selects cap-1000-...)")
     p.add_argument("--tag", default="")
+    p.add_argument("--variants", type=lambda s: s.split(","), default=["plain", "coarse4", "extrapolated", "both"],
+                   help="of `loop`")
+    p.add_argument("--stiffness", type=lambda s: tuple(int(ke) for ke in s.split(",")), default=STIFFNESS,
+                   help="tri_ke values of the states and cases")
     args = p.parse_args()
+    STIFFNESS = args.stiffness
     gc.disable()  # see eval_network.cleanup
     torch.set_grad_enabled(False)
     started = time.monotonic()

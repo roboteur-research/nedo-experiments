@@ -107,7 +107,7 @@ class Solver:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-            self.graph = MeshGraph.build(edges, len(model.rest))
+            self.graph = MeshGraph.build(edges, len(model.rest), network.coarse)
             if model.groups is not None:
                 ids, counts = torch.unique_consecutive(model.groups, return_counts=True)
                 if len(ids.unique()) != len(ids):

@@ -1,0 +1,5 @@
+# train_ft_stiff.yaml with the network's coarse level (nodes 4 mesh edges apart), grown from the 1M network.
+base_config: train_ft_stiff.yaml
+
+network:
+  coarse: 4

@@ -55,18 +55,66 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
+def clusters(edges: torch.Tensor, vertices: int, spacing: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Coarse nodes of a mesh graph, for any mesh: seeds at least `spacing` edges apart (greedy, in vertex order),
+    every vertex joined to its nearest seed (so a connected part always has a node of its own, and has exactly one
+    if `spacing` exceeds its diameter). Returns the coarse node of every vertex and the directed edges between
+    coarse nodes whose vertices share an edge (with loops, as `edges` has them)."""
+    adjacency = [[] for _ in range(vertices)]
+    for source, destination in edges.T.tolist():
+        adjacency[destination].append(source)
+    seeds, taken, reached = [], [False] * vertices, [-1] * vertices
+    for vertex in range(vertices):
+        if taken[vertex]:
+            continue
+        seeds.append(vertex)
+        frontier, reached[vertex] = [vertex], vertex
+        for _ in range(spacing):  # everything closer than `spacing` edges can no longer be a seed
+            following = []
+            for v in frontier:
+                taken[v] = True
+                for w in adjacency[v]:
+                    if reached[w] != vertex:
+                        reached[w] = vertex
+                        following.append(w)
+            frontier = following
+            if not frontier:
+                break
+    owner = [-1] * vertices
+    for node, seed in enumerate(seeds):
+        owner[seed] = node
+    frontier = seeds
+    while frontier:
+        following = []
+        for v in frontier:
+            for w in adjacency[v]:
+                if owner[w] < 0:
+                    owner[w] = owner[v]
+                    following.append(w)
+        frontier = following
+    owner = torch.tensor(owner, device=edges.device)
+    return owner, torch.unique(owner[edges], dim=1)
+
+
 @dataclass(frozen=True)
 class MeshGraph:
     neighbors: torch.Tensor
     row_ptr: torch.Tensor
+    # For a network with a coarse level (`LearnedOptimizer.coarse`): every vertex's coarse node, and their graph.
+    cluster: torch.Tensor | None = None
+    coarse: "MeshGraph | None" = None
 
     @classmethod
-    def build(cls, edges: torch.Tensor, vertices: int) -> "MeshGraph":
+    def build(cls, edges: torch.Tensor, vertices: int, coarse: int = 0) -> "MeshGraph":
+        """`coarse` > 0: with the coarse nodes of `clusters` at that spacing."""
         sources, destinations = edges
         neighbors = sources[destinations.argsort(stable=True)]
         counts = torch.bincount(destinations, minlength=vertices)
         row_ptr = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-        return cls(neighbors, row_ptr)
+        if not coarse:
+            return cls(neighbors, row_ptr)
+        cluster, coarse_edges = clusters(edges, vertices, coarse)
+        return cls(neighbors, row_ptr, cluster, cls.build(coarse_edges, int(cluster.max()) + 1))
 
     def neighbor_mean(self, values):
         mean = torch.nn.functional.embedding_bag(
@@ -118,14 +166,54 @@ class MeanGraphBlock(nn.Module):
         return x + self.mlp(self.norm2(x))
 
 
+class CoarseLevel(nn.Module):
+    """The optimizer once more, on the coarse nodes of a `MeshGraph`: a coarse node sees the mean of its vertices'
+    features (the gradients in units of their rms over the coarse nodes), neighbors are the adjacent coarse nodes.
+    Its output goes back to the node's vertices, is smoothed over the mesh (`smooth` neighbor means: a field that
+    jumps between clusters costs membrane energy) and is added to the fine level's direction before the tanh:
+    the update stays within the step scale, which is what the scale controller steers by (a correction on top
+    of the bounded direction made it collapse the scale). The output layer starts at zero: no correction."""
+
+    def __init__(self, width: int, depth: int, smooth: int):
+        super().__init__()
+        self.smooth = smooth
+        self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
+        self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
+        self.output_norm = nn.LayerNorm(width)
+        self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 3))
+        nn.init.zeros_(self.direction_head[-1].weight)
+        nn.init.zeros_(self.direction_head[-1].bias)
+
+    def forward(self, features, graph: MeshGraph, lengths, node_ids):
+        """features (N, 9) of the vertices of several meshes back to back: `lengths` vertices each, mesh
+        `node_ids` of every vertex. Returns the vertices' correction (N, 3)."""
+        cluster, nodes = graph.cluster, len(graph.coarse.row_ptr) - 1
+        count = features.new_zeros(nodes).index_add(0, cluster, features.new_ones(len(cluster)))
+        pooled = features.new_zeros(nodes, 9).index_add(0, cluster, features) / count.clamp_min(1)[:, None]
+        tiny = torch.finfo(features.dtype).tiny
+        square = torch.segment_reduce(pooled[cluster, :3].square().sum(-1), "sum", lengths=lengths, unsafe=True)
+        rms = (square / (3 * lengths).clamp_min(1)).clamp_min(tiny).sqrt()
+        rms = rms[node_ids.new_zeros(nodes).scatter(0, cluster, node_ids), None]  # of each coarse node's mesh
+        hidden = self.input_encoder(torch.cat((soft_clip(pooled[:, :6] / rms), pooled[:, 6:]), dim=-1))
+        for block in self.blocks:
+            hidden = block(hidden, graph.coarse)
+        correction = self.direction_head(self.output_norm(hidden))[cluster]
+        for _ in range(self.smooth):
+            correction = graph.neighbor_mean(correction)
+        return correction
+
+
 class LearnedOptimizer(nn.Module):
     """Graph neural optimizer predicting per-vertex updates and adaptive log step scales."""
 
-    def __init__(self, width: int = 96, depth: int = 1, initial_scale: float = 1e-4):
+    def __init__(self, width: int = 96, depth: int = 1, initial_scale: float = 1e-4, coarse: int = 0):
         super().__init__()
         self.width = width
         self.depth = depth
         self.initial_scale = initial_scale
+        self.coarse = coarse
+        if coarse:
+            self.coarse_level = CoarseLevel(width, depth, min(coarse // 2, 4))
         self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)
@@ -142,7 +230,9 @@ class LearnedOptimizer(nn.Module):
     ) -> tuple[torch.Tensor, History]:
         batch, vertices, _ = gradient.shape
         features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
-        hidden, direction = self.encode(features.flatten(0, 1), graph)
+        hidden, direction = self.encode(  # one mesh
+            features.flatten(0, 1), graph, pinned.new_full((1,), vertices, dtype=torch.long),
+            pinned.new_zeros(vertices, dtype=torch.long))
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
@@ -151,7 +241,7 @@ class LearnedOptimizer(nn.Module):
         return update, History(raw_gradient, update, log_scale)
 
     def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids):
-        hidden, direction = self.encode(features, graph)
+        hidden, direction = self.encode(features, graph, lengths, node_ids)
         direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
         pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
         pooled = pooled / lengths.clamp_min(1)[:, None]
@@ -159,13 +249,17 @@ class LearnedOptimizer(nn.Module):
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         return log_scale.exp().squeeze(1)[node_ids] * direction, log_scale
 
-    def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
-        dtype = self.input_encoder[0].weight.dtype
-        hidden = self.input_encoder(features.to(dtype))
+    def encode(self, features, graph: MeshGraph, lengths, node_ids) -> tuple[torch.Tensor, torch.Tensor]:
+        """`lengths`, `node_ids`: the meshes the vertices belong to, as in `CoarseLevel.forward`."""
+        features = features.to(self.input_encoder[0].weight.dtype)
+        hidden = self.input_encoder(features)
         for block in self.blocks:
             hidden = block(hidden, graph)
         normalized = self.output_norm(hidden)
-        return normalized, torch.tanh(self.direction_head(normalized))
+        direction = self.direction_head(normalized)
+        if self.coarse:
+            direction = direction + self.coarse_level(features, graph, lengths, node_ids)
+        return normalized, torch.tanh(direction)
 
     def initial_history(self, positions):
         return History.zeros(positions, self.initial_scale)

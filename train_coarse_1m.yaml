@@ -1,0 +1,8 @@
+# The two-level network from scratch: train_1m.yaml (upstream recipe, 1M steps) with the coarse level (nodes 4 mesh
+# edges apart), so that both levels and the step-scale controller train together. Controls: the plain 1M seeds
+# (outputs/train-1m, -seed2, -seed3). A coarse level trained on this soft range alone keeps its gain on stiff
+# cloth (CODE.md "Two-level network"); the stiff-range pair is train_coarse_stiff_1m.yaml / train_stiff_1m.yaml.
+base_config: train_1m.yaml
+
+network:
+  coarse: 4
