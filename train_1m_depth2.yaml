@@ -1,0 +1,5 @@
+# train_1m.yaml (upstream recipe, soft cloth) with two graph blocks. Compare with the three depth-1 seeds.
+base_config: train_1m.yaml
+
+network:
+  depth: 2

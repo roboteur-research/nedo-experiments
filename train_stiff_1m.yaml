@@ -1,0 +1,8 @@
+# train_stiff.yaml for 1M steps, schedule stretched: the depth-1 control for train_stiff_1m_depth2.yaml.
+base_config: train_stiff.yaml
+
+train:
+  steps: 1000000
+  lr_schedule:
+    - {step: 0, rate: 1.0e-4, interpolation: linear}
+    - {step: 1000000, rate: 1.0e-7, interpolation: cosine}
