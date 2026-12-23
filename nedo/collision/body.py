@@ -374,6 +374,37 @@ def contact_point(point: wp.vec3, current: wp.array[wp.vec3], next: wp.array[wp.
 
 
 @wp.func
+def swept_plane(point: wp.vec3, closest: wp.vec3, motion: wp.vec3, normal: wp.vec3,
+                current: wp.array[wp.vec3], next: wp.array[wp.vec3], faces: wp.array2d[wp.int32], mesh: wp.uint64):
+    """The contact plane of a vertex at `point` at the start of a step, corrected for the collider's own motion.
+
+    (`closest`, `motion`, `normal`) is the plane of the nearest surface at the collider's end pose (`mesh`, `next`).
+    That is the wrong side of a thin collider that moved more than half its thickness into the vertex, or right
+    over it. Carried back by the collider's motion the plane then lies in front of the vertex at the start of the
+    step, which a vertex that was outside rules out. In that case the plane is the first face the vertex meets on
+    its way relative to the collider, from `point + motion` (where it was, seen from the end pose) to `point`,
+    facing where it came from. Left alone if it started inside the collider: there is no side to keep."""
+    travel = wp.length(motion)
+    if travel == 0.0 or wp.dot(point - closest + motion, normal) >= 0.0:
+        return closest, motion, normal
+    start = point + motion
+    if _query_inside_parity(mesh, start) < 0.0:
+        return closest, motion, normal
+    hit = wp.mesh_query_ray(mesh, start, -motion / travel, travel)
+    if not hit.result:
+        return closest, motion, normal
+    a, b, c = faces[hit.face, 0], faces[hit.face, 1], faces[hit.face, 2]
+    pa, pb, pc = next[a], next[b], next[c]
+    u, v = hit.u, hit.v
+    w = 1.0 - u - v
+    face_normal = wp.normalize(wp.cross(pb - pa, pc - pa))
+    if wp.dot(face_normal, motion) < 0.0:
+        face_normal = -face_normal
+    face_motion = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[c]) * w
+    return u * pa + v * pb + w * pc, face_motion, face_normal
+
+
+@wp.func
 def _tighten_radius(point: wp.vec3, next: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
                     prev_face: wp.int32, max_dist: float):
     if prev_face >= 0 and prev_face < faces.shape[0]:
@@ -409,7 +440,10 @@ def _cached_plane_query(
     points: wp.array[wp.vec3],
     motion: wp.array[wp.vec3],
     normals: wp.array[wp.vec3],
+    swept: int,
 ):
+    """`swept` != 0: `pt` is the vertex at the start of the step that takes the collider from `current` to `next`,
+    and the plane is put on the side the vertex is on (`swept_plane`)."""
     up = wp.vec3(0.0, 1.0, 0.0)
     pf = prev_faces[idx]
     if _outside_bounds(pt, bounds_lo, bounds_hi, comp, cull_radius):
@@ -480,20 +514,24 @@ def _cached_plane_query(
         return
 
     prev_faces[idx] = wp.int32(face)
-    points[idx] = closest
-    motion[idx] = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[d]) * w
+    moved = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[d]) * w
+    normal = wp.normalize(wp.cross(pb - pa, pc - pa))
     if length > 1.0e-7:
         if sign_valid:
             sign = cached_sign
         else:
             sign = _query_inside_parity(mesh, pt)
-        normals[idx] = sign * (rel / length)
+        normal = sign * (rel / length)
         cache_pos[idx] = pt
         cache_bacc[idx] = bacc
         cache_val[idx] = sign * length
     else:
-        normals[idx] = wp.normalize(wp.cross(pb - pa, pc - pa))
         cache_val[idx] = 0.0
+    if swept != 0:
+        closest, moved, normal = swept_plane(pt, closest, moved, normal, current, next, faces, mesh)
+    points[idx] = closest
+    motion[idx] = moved
+    normals[idx] = normal
 
 
 @wp.kernel
@@ -504,13 +542,13 @@ def _closest_planes_cached(
     body_accum: wp.array[float], comp_closed: wp.array[wp.int32],
     prev_faces: wp.array[wp.int32], cache_pos: wp.array[wp.vec3],
     cache_bacc: wp.array[float], cache_val: wp.array[float],
-    points: wp.array[wp.vec3], motion: wp.array[wp.vec3], normals: wp.array[wp.vec3],
+    points: wp.array[wp.vec3], motion: wp.array[wp.vec3], normals: wp.array[wp.vec3], swept: int,
 ):
     i = wp.tid()
     _cached_plane_query(
         i, candidate[i], current, next, faces, mesh, 0, max_dist, probe_margin,
         bounds_lo, bounds_hi, cull_radius, body_accum, comp_closed,
-        prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals,
+        prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals, swept,
     )
 
 
@@ -522,7 +560,7 @@ def _component_contacts_cached(
     body_accum: wp.array[float], comp_closed: wp.array[wp.int32],
     prev_faces: wp.array[wp.int32], cache_pos: wp.array[wp.vec3],
     cache_bacc: wp.array[float], cache_val: wp.array[float],
-    points: wp.array[wp.vec3], motion: wp.array[wp.vec3], normals: wp.array[wp.vec3],
+    points: wp.array[wp.vec3], motion: wp.array[wp.vec3], normals: wp.array[wp.vec3], swept: int,
 ):
     i, c = wp.tid()
     idx = i * n_comp + c
@@ -530,7 +568,7 @@ def _component_contacts_cached(
     _cached_plane_query(
         idx, candidate[i], current, next, shape.faces, shape.mesh, c, max_dist, probe_margin,
         bounds_lo, bounds_hi, cull_radius, body_accum, comp_closed,
-        prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals,
+        prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals, swept,
     )
 
 
@@ -562,11 +600,13 @@ def _closest_planes(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], ne
 
 @wp.kernel
 def _closest(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], next: wp.array[wp.vec3],
-             faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float,
+             faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float, swept: int,
              points: wp.array[wp.vec3], motion: wp.array[wp.vec3], ids: wp.array[wp.int64],
              bary: wp.array[wp.vec3], normals: wp.array[wp.vec3], clearance: wp.array[float]):
     i = wp.tid()
     p, d, face, weights, n, gap = contact_point(candidate[i], current, next, faces, mesh, max_dist)
+    if swept != 0 and face >= wp.int64(0):
+        p, d, n = swept_plane(candidate[i], p, d, n, current, next, faces, mesh)
     points[i] = p
     motion[i] = d
     ids[i] = face
@@ -581,7 +621,7 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
                         bounds_lo: wp.array2d[float], bounds_hi: wp.array2d[float], cull_radius: float,
                         prev_faces: wp.array3d[wp.int32],
                         points: wp.array3d[wp.vec3], motion: wp.array3d[wp.vec3],
-                        normals: wp.array3d[wp.vec3]):
+                        normals: wp.array3d[wp.vec3], swept: int):
     row, i, component = wp.tid()
     pt = candidate[row, i]
     if _outside_bounds(pt, bounds_lo, bounds_hi, component, cull_radius):
@@ -597,11 +637,60 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
         search_r = _tighten_radius(pt, next[row], shape.faces, prev_faces[row, i, component], max_dist)
     p, d, face, _weights, n, _gap = contact_point(pt, current[row], next[row],
                                                   shape.faces, shape.mesh, search_r)
+    if swept != 0 and face >= wp.int64(0):
+        p, d, n = swept_plane(pt, p, d, n, current[row], next[row], shape.faces, shape.mesh)
     if has_cache:
         prev_faces[row, i, component] = wp.int32(face)
     points[row, i, component] = p
     motion[row, i, component] = d
     normals[row, i, component] = n
+
+
+BARRIER_GAP = 0.1  # how close the barrier lets a vertex come to a contact plane, in contact radii
+
+
+@wp.kernel
+def hold_outside_planes(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8],
+                        points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float):
+    """The collider barrier: a free vertex closer than `gap` to one of its contact planes, or behind it, is moved
+    out to that gap along the plane's normal. Applied to what the solver proposes, before DAT: the half-space is
+    convex and DAT only shortens the move from a position that was in it, so a step ends in front of every plane
+    it used. Two sweeps over several planes: a later plane can push a vertex back behind an earlier one."""
+    i = wp.tid()
+    if pinned[i] != wp.uint8(0):
+        return
+    shapes = points.shape[1]
+    shift = wp.vec3(0.0)
+    for _sweep in range(wp.min(shapes, 2)):
+        for shape in range(shapes):
+            normal = normals[i, shape]
+            depth = gap - wp.dot(positions[i] + shift - points[i, shape], normal)
+            if depth > 0.0:
+                shift += depth * normal
+    if shift[0] != 0.0 or shift[1] != 0.0 or shift[2] != 0.0:
+        positions[i] = positions[i] + shift
+
+
+@wp.kernel
+def release_held(positions: wp.array[wp.vec3], pinned: wp.array[wp.uint8],
+                 points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float,
+                 gradient: wp.array[wp.vec3], load: wp.array2d[float]):
+    """The energy gradient at `positions` as the optimizer may see it under the collider barrier: where a vertex is
+    held at a plane (within `gap` of it), the part of the gradient that pushes it into the plane is taken out, as
+    the plane takes that load. What is left is zero at the constrained minimum; with it left in, the loads the
+    barrier carries would dominate the network's gradient normalisation and it would stop solving the rest.
+    load[i, shape] [N] = what was taken out: the barrier's reaction on vertex i along the normal."""
+    i = wp.tid()
+    taken = wp.vec3(0.0)
+    for shape in range(points.shape[1]):
+        normal = normals[i, shape]
+        push = float(0.0)
+        if pinned[i] == wp.uint8(0) and wp.dot(positions[i] - points[i, shape], normal) <= gap:
+            push = wp.max(wp.dot(gradient[i] - taken, normal), 0.0)
+            taken += push * normal
+        load[i, shape] = push
+    if taken[0] != 0.0 or taken[1] != 0.0 or taken[2] != 0.0:
+        gradient[i] = gradient[i] - taken
 
 
 def allocate_contact_outputs(candidate):
@@ -624,7 +713,7 @@ def allocate_contact_outputs(candidate):
 
 
 def query_components(candidate, body_next, body_current, shapes, shape_count, max_dist=1.0e8, *,
-                     outputs=None, prev_faces=None, bounds=None, cull_radius=0.0, launcher=None):
+                     outputs=None, prev_faces=None, bounds=None, cull_radius=0.0, launcher=None, swept=False):
     if outputs is None:
         outputs = [candidate.new_empty((*candidate.shape[:2], shape_count, 3)) for _ in range(3)]
     if prev_faces is None:
@@ -654,6 +743,7 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
             from_torch(outputs[0], dtype=wp.vec3),
             from_torch(outputs[1], dtype=wp.vec3),
             from_torch(outputs[2], dtype=wp.vec3),
+            int(swept),
         ]
         wp.launch(_component_contacts, dim, inputs=args, device=dev)
     else:
@@ -671,6 +761,7 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
             (outputs[0], wp.vec3),
             (outputs[1], wp.vec3),
             (outputs[2], wp.vec3),
+            int(swept),
         ]
         launcher.launch(_component_contacts, dim, inputs=args, device=dev)
     return outputs
@@ -873,7 +964,9 @@ class BodyContactQuery:
         )
 
     @torch.no_grad()
-    def query(self, candidate, body_next, body_current=None, *, max_dist=1.0e8):
+    def query(self, candidate, body_next, body_current=None, *, max_dist=1.0e8, swept=False):
+        """`swept`: `candidate` are the positions at the start of the step that moves the collider from
+        `body_current` to `body_next`; planes are then put on the side each vertex is on (`swept_plane`)."""
         if body_current is None:
             body_current = body_next
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
@@ -881,17 +974,21 @@ class BodyContactQuery:
             tensors, outputs = allocate_contact_outputs(candidate)
             wp.launch(_closest, len(candidate), inputs=[
                 from_torch(candidate, dtype=wp.vec3), from_torch(body_current, dtype=wp.vec3),
-                from_torch(body_next, dtype=wp.vec3), from_torch(self.faces), wp.uint64(mesh), float(max_dist)],
+                from_torch(body_next, dtype=wp.vec3), from_torch(self.faces), wp.uint64(mesh), float(max_dist),
+                int(swept)],
                 outputs=outputs, device=wp.device_from_torch(candidate.device))
             if len(self.components) == 1:
                 return BodyContact.single(*tensors)
             collisions = query_components(candidate[None], body_next[None], body_current[None],
-                                          self.shape_array, len(self.components), max_dist)
+                                          self.shape_array, len(self.components), max_dist, swept=swept)
         return BodyContact(*tensors, *(tensor[0] for tensor in collisions))
 
     @torch.no_grad()
     def query_into(self, candidate, body_next, body_current, target, *,
-                   max_dist=1.0e8, cull_radius=0.0, prev_faces=None, refit=True):
+                   max_dist=1.0e8, cull_radius=0.0, prev_faces=None, refit=True, swept=False):
+        """`swept` as in `query`; with the cached query only (`prev_faces` given)."""
+        if swept and prev_faces is None:
+            raise NotImplementedError("swept planes need the cached query (prev_faces)")
         if cull_radius == 0.0 and max_dist < 1.0e7:
             cull_radius = max_dist
         dev = device_from_torch(candidate.device)
@@ -925,6 +1022,7 @@ class BodyContactQuery:
                         (target.collision_points.squeeze(1), wp.vec3),
                         (target.collision_displacement.squeeze(1), wp.vec3),
                         (target.collision_normals.squeeze(1), wp.vec3),
+                        int(swept),
                     ], device=dev)
                 else:
                     self.launcher.launch(_component_contacts_cached, (len(candidate), n_comp), inputs=[
@@ -947,6 +1045,7 @@ class BodyContactQuery:
                         (target.collision_points.reshape(-1, 3), wp.vec3),
                         (target.collision_displacement.reshape(-1, 3), wp.vec3),
                         (target.collision_normals.reshape(-1, 3), wp.vec3),
+                        int(swept),
                     ], device=dev)
             elif n_comp == 1:
                 self.launcher.launch(_closest_planes, len(candidate), inputs=[

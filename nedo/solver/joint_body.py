@@ -702,6 +702,7 @@ class JointBody:
         if solver.bdf2:
             raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not JointBody")
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
+        solver.barrier, solver.barrier_load = False, None  # the body takes part in DAT: that is the barrier here
         self.solver = solver
         self.config = config
         self.positions = body.clone()

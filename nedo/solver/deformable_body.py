@@ -634,6 +634,7 @@ class DeformableBody:
             raise NotImplementedError("physics.integrator=bdf2 needs the plain solver, not DeformableBody")
         wp.init()
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
+        solver.barrier, solver.barrier_load = False, None  # the body takes part in DAT: that is the barrier here
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
         self.device, self.nv, self.nb = body.device, len(solver.model.rest), len(body)
         self.positions = body.clone()
