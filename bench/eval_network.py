@@ -2,6 +2,7 @@
 
     eval_network.py --make-bank                       # once: ext/eval_bank/, released checkpoint at K = 60
     eval_network.py --weights CKPT [--iterations 5,8,10,15,30] [--out DIR] [--quick] [--parts bank,checks,scenes]
+                    [--set solver.initialization=extrapolated ...]   # a solver/physics option on top of the bank
 
 Writes DIR/eval.json (everything, incl. per-state numbers) and DIR/eval.md (one table: rows = metrics, columns = K).
 Run with the repo .venv, CUDA_VISIBLE_DEVICES and TRITON_CACHE_DIR set (see CODE.md).

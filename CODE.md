@@ -569,6 +569,53 @@ self-contact, so steps with folds touching are skipped. Experiments: `states` (o
 - Not covered: cloth self-contact beyond the engine residual (stiff folds at rest plateau at ~1.1 vertex weights
   for any K), tets, plasticity, stiff bending, anything learned.
 
+## Extrapolated start guess (`solver.initialization: extrapolated`, ours, opt-in)
+
+Start guesses (`Solver.predict`): `inertial` x̂ (what training uses), `adaptive` (default) x̂ plus the last step's
+vertical acceleration clamped to [0, g dt²], `extrapolated`: per optimizer group, B = x̂ + β dt (v − v_prev) in all
+axes instead of the adaptive A, if E(B) − E(A) < −0.5 · ½|B − A|²_M / h² (`EXTRAPOLATION_MARGIN`; an
+extrapolation that lands on the solution passes at 1). E(B) − E(A) = g(midpoint)·(B − A), exact for a quadratic,
+one gradient evaluation (the step's own contacts: body planes, the cloth snapshot; none without DAT). The DAT
+walk then goes to the chosen start. Eager `Solver.prepare` and the captured `IterationGraph.prepare`;
+`DeformableBody`, `JointBody` and training raise.
+- Why that guard: on velocity jumps (an impact, a kick) the extrapolation is 2–4× farther from x* than A, and its
+  energy is then higher. Measured on 96 single steps (`bench/residual_anatomy.py` cases × 4 steps): the energy
+  sign picks the closer start in all but rest steps at the float32 floor; per-vertex guards (magnitude clamps,
+  relative to |v|, per-vertex force gates, skipping vertices in contact) all lose part of the gain or the kick.
+- Cost: one gradient + 3 small kernels + one reduction per group: +16 µs per step crumple, +37 sphere, +36
+  trampoline (3 groups); each captured alone, min of 300 replays.
+- Closed loop (analysis cases, 11 steps from the saved states, 1M network, mean of the last 5 steps; kick = the
+  first step after rest): error vs x* [µm] adaptive → extrapolated at K = 8 / 15: drape-10 impact 4.6 → 0.97 /
+  0.48 → 0.062; drape-100 120 → 50 / 47 → 12; cap-10 impact 9.4 → 1.7 / 0.78 → 0.16; cap-100 impact 106 → 91 /
+  33 → 24; cap-10 slide 3.5 → 1.7 / 0.25 → 0.23; cap-100 slide 28 → 11 / 8.5 → 2.9; swing-10 fall 38 → 7.2 /
+  10.7 → 1.5; swing-100 fall 260 → 80 / 122 → 30; tri_ke 1000 1.2–3.5× lower error at K = 15. Kicks: level
+  (±20 %; swing-100-kick 10–35 % worse at K = 8–15, swing-1000-kick at K = 15 1.3×); rest: level.
+  K that matches today's K = 15 error: drape-10 ≈ 10, drape-100 ≈ 8, cap-10 impact ≈ 10, cap-100 impact ≈ 13,
+  cap-10 slide ≈ 15, cap-100 slide ≈ 9–10, swing-10 ≈ 7, swing-100 ≈ 7; kicks 15.
+- Bank (graph path; geomean without franka, 3 runs vs 7): 1M network 2.10 / 0.729 / 0.218 → 1.98 / 0.626 /
+  0.184 at K = 5 / 8 / 15 (spread ≤ 3 %); franka 2.30 / 0.85 / 0.37 → 1.91 / 0.79 / 0.36; no blow-ups. Released
+  network (2 runs each): 1.96 / 0.744 / 0.228 → 1.76 / 0.657 / 0.213. Losses inside: trampoline impact at K ≤ 8
+  (+30 %), crumple squeezed (+40–60 % at K = 8–15); rest states +15–30 % at the float32 floor.
+- Checks (1M, K = 5 / 8 / 15, 2 runs): 40° slide 0.59 / 0.79 / 0.93 → 0.89–0.91 / 1.000 / 0.999; swing energy
+  rises 185–203 / 56–70 / 0 → 16–20 / 0 / 0, return height 0.70 / 0.74 / 0.79 → 0.79 / 0.79 / 0.79 (= converged);
+  hold, free fall, drape rest speed unchanged (drape rest 0.0056–0.0075 mm/s at K = 8, 0.0050–0.0055 at 15, also
+  over 4–8 runs each; one K = 5 run of 8 did not rest, 1.3 mm/s, adaptive 0 of 9).
+- Why not the default: it does not let `crumple` come to rest at K = 15. After the release the crushed ball keeps
+  moving at 1–20 mm/s at 10 s (5 runs; adaptive 0.09–0.19, adaptive K = 60 0.4). With `friction_stick` off it
+  rests (0.18), and at K = 30 it rests (0.1). The energy test picks the extrapolation on ~80 % of those steps
+  (energy drop 1–9× the margin): the stick springs (stiffness ∝ load) are left unconverged at K = 15, and an
+  unconverged step started ahead along an oscillation does not damp it. A threshold on |v| or on the
+  extrapolation's size helped in some runs, not reliably. Whole scenes (sphere, trampoline, crumple, jelly,
+  rigid-trampoline, 3 runs each) complete with max stretch in the same range; trampoline balls bounce more at
+  the end (v_rms over the last 20 %: 185–221 mm/s vs 87–187); collider depth events in sphere and
+  rigid-trampoline in both modes with no clear difference (sporadic, 0.1–6 mm, either mode).
+- Not tested: BDF2 with it (the formula takes β), mixed scenes beyond the bank, `view.py` grab.
+
+Step-scale reset after rest (tried, dropped): raising the network's log step scale to log(initial_scale) = −9.2
+on the first step after rest (kick cases, adaptive start), after its first iteration (what a gradient-jump test in
+`_accept` could do): kick-step error cap-10 2.2× / 1.3× lower at K = 8 / 15, cap-100 3× / 1.5×, swing-10 1.2× /
+1.4×, but swing-100 1.3× / 1.4× higher, and the next steps mixed. Before the first iteration (an oracle): similar.
+
 ## Fine-tuning ("rung 2": judge a network change in ~10 minutes)
 
 ```
