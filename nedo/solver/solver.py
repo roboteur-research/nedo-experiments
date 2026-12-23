@@ -250,13 +250,14 @@ class Solver:
                 state.collision_snapshot = self.detect(state.positions)
             # Walk to the start guess through DAT, re-detecting on the way: one projection stops at the DAT ball
             # around the snapshot's reference, short of the guess (also when the guess is the inertial position).
+            # Each detection is made ahead, towards the guess (`DAT.walk_reference`).
             state.candidate = state.positions.detach()
             for _ in range(8):
                 projection = self.dat.project(state.collision_snapshot, target, state.candidate)
                 state.candidate = projection.positions.detach()
                 if not projection.needs_refresh[0]:
                     break
-                state.collision_snapshot = self.detect(state.candidate)
+                state.collision_snapshot = self.detect(self.dat.walk_reference(state.candidate, target))
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
