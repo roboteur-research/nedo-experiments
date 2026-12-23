@@ -1,0 +1,8 @@
+# Upstream recipe for 2M steps, schedule stretched (the score was still improving at 1M).
+base_config: train.yaml
+
+train:
+  steps: 2000000
+  lr_schedule:
+    - {step: 0, rate: 1.0e-4, interpolation: linear}
+    - {step: 2000000, rate: 1.0e-7, interpolation: cosine}
