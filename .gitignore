@@ -3,6 +3,7 @@ out/
 outputs/
 .cache/
 .python/
+.claude/
 __pycache__/
 *.py[cod]
 *.egg-info/
