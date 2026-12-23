@@ -35,9 +35,15 @@ through contact. Newton PR not used.
 - [ ] Plasticity follow-ups, as needed: wire into `DeformableBody`; in-plane plasticity if springback of formed
   shapes is too strong (crumple opens more on the criss-cross mesh).
 - [ ] Model validity (CODE.md "Is the model physical"). Done: bending independent of resolution
-  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect. In progress: the pinned-sheet
-  solver defect, how stiff a cloth the network handles. Open: colliders are no barrier (thin ones are
-  tunnelled); per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; realistic
+  (`bend_stiffness`), opt-in BDF2 (below), zero-gravity solver defect, colliders are a barrier for vertices
+  (CODE.md "Collider barrier"). In progress: the pinned-sheet
+  solver defect, how stiff a cloth the network handles. Open: the barrier's gaps (cloth edges against
+  collider edges and corners, so thin features still get between vertices and the barrier has to let
+  overstretched cloth go; concave single-mesh colliders at speed; open meshes. Collider primitives in DAT, as
+  `JointBody` has, or a second plane per component would close them); the barrier's cost alone on a GPU and
+  its two per-iteration kernels (one could move into DAT's first kernel); the MuJoCo coupling is not strictly
+  dissipative where the barrier carries the contact; per-vertex contact penalty;
+  `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
   `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest).
