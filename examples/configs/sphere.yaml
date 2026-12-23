@@ -8,6 +8,9 @@ material:
 solver:
   iterations: 15
   query_radius: 0.006
+  # contact between triangles one ring apart too: with 2 their tight folds pass through each other (22 mm cells,
+  # nearest at rest 15.6 mm, so nothing is in contact at rest); tests/test_crossings.py
+  filter_rings: 1
 save_stride: 10
 check_stride: 60
 scene:

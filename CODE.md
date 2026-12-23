@@ -27,8 +27,9 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, graph_streams, collider_barrier, coarse, eval_states) — plain-python tests (no pytest
-  installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64 reference).
+  train_bounds, graph_streams, collider_barrier, coarse, eval_states, crossings) — plain-python tests (no
+  pytest installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64
+  reference), `test_crossings` `bench/crossings.py`.
   `tests/run.py` runs them, a process per file, and prints the time of each file and test.
 - `bench/`
   - `run_standalone.py` — runs configs sequentially (whole rollouts, outputs, renders), flags GPU contention.
@@ -39,6 +40,9 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
     also the largest edge stretch at the end and, flagged ANOMALY, any seconds at > 3× the run's median step
     time. Every scene runs to its end (jelly to 2.8 of 4 s). See "Measurements".
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
+  - `crossings.py ROLLOUT_DIR...` — does anything pass through anything: edges through triangles of the
+    deformable mesh per saved frame (float64 signed volumes), between components or within one by rings
+    apart, depth. ~10 s for sphere's 181 frames on 16 cores. See "Self-contact between near neighbours".
   - `eval_network.py` — scores a checkpoint or an engine change and compares scorings; `eval_states.py` — its
     saved states with their converged steps, and the one-step score (see "Network evaluation").
   - `residual_anatomy.py` — one step taken apart against its converged solution (see "What limits convergence").
@@ -216,6 +220,43 @@ Cost: two more kernels per iteration (2.5–3.3 µs each whatever the size) and 
 at K = 15 (the kernels alone, best of 60 replays). Whole scenes alone on the GPU, against the code before it
 (`bench/step_time.py`, "Measurements"): sphere +3.1 %, crumple +7.4 %, trampoline +2.6 %, rigid-trampoline
 +3.2 % (intervals ±0.7–2 %); breakdancing (path unchanged) none at ±2.8 %.
+
+## Self-contact between near neighbours (`solver.filter_rings`, `rest_exclusion_radius`)
+
+Cloth–cloth contact and DAT see only the pairs detection lists. `filter_rings: 2` (base config, training)
+leaves out pairs one ring apart (a vertex and a triangle at a neighbour of it, edges whose ends are neighbours),
+`1` only pairs sharing a vertex. Left out, a pair has no penalty and no DAT, so it can pass through: DAT's
+guarantee holds for the listed pairs only. `bench/crossings.py` counts edges through triangles in a rollout.
+- `sphere` on rings 2 (legacy bending, 22 mm cells): crossings in 95 % of the frames, 50–110 at worst, all
+  one ring apart (none further, none between layers), up to 16 mm deep (median 4): the two sides of a crease
+  one cell wide, folded 130–175°, mostly within 2 rows of a sheet's border, on the ground and over the
+  sphere. From the landing (0.33 s), new ones while the sphere turns, 29 of 186 still there at the end. Not
+  the solve (K = 60: the same), not the collider barrier (off: the same), not the stack (one sheet: fewer,
+  12–36 at worst); 10× the bending stiffness or rings 1 remove all of them (3 runs each).
+- Rings 1 puts pairs that touch in the rest shape into contact for good: the ballet garment has 37 vertex–
+  triangle pairs one ring apart closer than the contact radius (slivers); pushed apart, the skirt there is
+  60 mm off within 0.1 s. `rest_exclusion_radius` (any detector; was tets only) leaves out the pairs closer
+  than it in the rest shape. Grid scenes need none (one ring apart is ≥ h/√2: sphere 15.6 mm, crumple 3.5).
+- `sphere: filter_rings 1`: 0 crossings (17 runs of 6–10 s). Step time, rest after the turn (0.016–0.018 vs
+  0.016–0.025 mm/s, 4 runs each) and the 5-layer drape's rest at 8 s (9 of 10 at 0.013–0.015 mm/s, one at
+  0.11; rings 2: 9 at 0.013–0.016, one at 0.23) unchanged.
+- `ballet: filter_rings 1, rest_exclusion_radius 0.002` (= contact radius): crossings in 75–84 % of the
+  frames, 100–130 at worst (2 mm median depth) → none in 12 of 17 runs, 1–2 frames in 4, 15 frames with ≤ 3
+  at once in one (those at a sliver, i.e. excluded pairs; the others not looked at). The skirt's first
+  0.2 s as close to rings 2 as two rings-2 runs are to each other; stretch peaks in the same spread; 2–3 %
+  slower (6.67–7.13 s vs 6.41–6.79 for the 13 s scene; pairs one ring apart within the 7 mm query radius).
+  The hand's catch at ~5.6 s held the skirt to the end in 1 of 17 runs (622 edges beyond 2; 0 of 9 on
+  rings 2 here, 0 of 24 before): chance or not, not known.
+- Not fixed, rings 2: the co-simulated scenes (`breakdancing`, `basketball`, `kick`, own detector in
+  `collision/joint.py`) cross one ring apart in nearly every frame. Not looked into: `rumba` (stitched
+  panels, rings 1) and `kick` count crossings between components and, in rumba, 2–6 rings apart (seams?).
+  None: `two-layers`, `jump`, `franka` (already rings 1), `trampoline`, `jelly`, `crumple`, `cup`, `can`,
+  `rigid-trampoline`.
+- `bench/eval_network.py` does not see either change (its scenes are frozen with rings 2): on this code its
+  step rows are 0.85–1.06 of the released network's baseline ("all" 0.98–1.00), none beyond noise (1 run).
+- Base config and training stay on rings 2: cells near the contact radius (`can`: one ring apart 1.5 mm) need
+  the rest exclusion too, and the eval state set is frozen on 2. Creases this tight are also a bending-model
+  question (legacy bending at 22 mm cells lets a hinge fold flat).
 
 ## Cloth + tets in one scene (ours)
 

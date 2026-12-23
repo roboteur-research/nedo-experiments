@@ -45,9 +45,11 @@ through contact. Newton PR not used.
   GPU and its two per-iteration kernels (one could move into DAT's first kernel); per-vertex contact penalty;
   `lame_shift: false` scenes; float32 absolute positions; realistic
   (10–1000× stiffer) fabric needs a network trained for it; unstructured meshes for isotropic bending.
-  Unexplained: in `sphere` each sheet crosses itself (edge through triangle of the same sheet) in ~85 of 91
-  frames, 60–80 crossings at worst; no crossings between layers, none in trampoline. Guess, unchecked:
-  neighbouring triangles that detection skips by design (`filter_rings: 2`) in tight folds.
+  Self-crossings (CODE.md "Self-contact between near neighbours"): `filter_rings: 2` left creases one ring
+  apart out of contact and DAT; `sphere` and `ballet` now on 1 (ballet with `rest_exclusion_radius`). Open:
+  the base config and training stay on 2 (cells near the contact radius need the rest exclusion; the eval set
+  is frozen on 2); the co-simulated scenes (breakdancing, basketball, kick) cross the same way, and rumba /
+  kick also between components (not looked into); the 1-in-17 ballet run whose skirt stayed on the hand.
 - [x] Exact speedups (CODE.md "Where the time goes"): groups share the network launches (mixed scenes 1.5×),
   `sphere` query radius (1.2–1.4×), opt-in early exit `solver.tolerance` (2× at rest), contact detections on the
   walk to the start guess made ahead (35–40 % fewer; 2–6 % per step on moving scenes, 6–13 % in fast phases;
