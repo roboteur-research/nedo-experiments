@@ -19,7 +19,10 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
   graphs captured on that stream replay with (`CUDAGraph::reset`). A pool stream per optimizer capture wrapped
   onto the buckets' capture stream after 32 captures and crashed 1M-step runs (Xid 31 write fault at the
-  workspace); the optimizer graph keeps one stream of its own. `tests/test_train_bounds.py`.
+  workspace). `torch.cuda.Stream()` is never ours alone (32 pool streams, round robin), so each family of graphs
+  captures on a stream of its own, never destroyed (`warp_utils.exclusive_stream`): the batch buckets (never
+  destroyed), the optimizer graph (recaptured after each dynamic-path step), the contact-query graphs (one per
+  detector; destroyed only with their detector, which the pool keeps). `tests/test_train_bounds.py`.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).

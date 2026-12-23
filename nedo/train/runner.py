@@ -8,6 +8,7 @@ import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
 from ..nn.network import LearnedOptimizer
+from ..warp_utils import exclusive_stream
 from .batch import TrainingBatch
 from .pool import EpisodePool
 
@@ -107,11 +108,12 @@ class GraphedOptimizers:
         # clearCublasWorkspacesForStream), also those that other live graphs captured on that stream replay
         # with. So one stream of our own, and the old graph goes before the new capture allocates its workspace.
         # (A pool stream per capture wrapped onto TrainingBatch's capture stream every 32 captures; the
-        # buckets' backward then wrote into the freed, unmapped workspace: illegal memory access.)
+        # buckets' backward then wrote into the freed, unmapped workspace: illegal memory access. A single pool
+        # stream is not ours either: the pool hands it out again 32 streams later, see `exclusive_stream`.)
         self._captured_grads = list(gradients)
         self._graph = None
         if self._stream is None:
-            self._stream = torch.cuda.Stream(device=self.device)
+            self._stream = exclusive_stream(self.device)
         self._stream.wait_stream(torch.cuda.current_stream(self.device))
         self._graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self._graph, stream=self._stream):

@@ -12,7 +12,7 @@ from ..energy.physical import EnergyTerms, set_trajectory_state
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..solver.solver import StepResult
 from ..state import BodyContact, ContactSnapshot, History
-from ..warp_utils import from_torch, warp_stream
+from ..warp_utils import exclusive_stream, from_torch, warp_stream
 
 
 wp.set_module_options({"enable_backward": False, "fuse_fp": False})
@@ -581,7 +581,7 @@ class TrainingBatch:
         if bucket is not None or len(self._buckets) >= _MAX_STATIC_BUCKETS:
             return bucket
         if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream(device=device)
+            self._capture_stream = exclusive_stream(device)  # all buckets' graphs; never destroyed
         if self._compiled_combined is None:
             network = self.network
 

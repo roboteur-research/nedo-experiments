@@ -1,4 +1,5 @@
-"""Training CUDA graphs: recapturing the optimizer graph must not free memory the batch graphs replay with.
+"""Training CUDA graphs: recapturing the optimizer graph, or destroying contact-query graphs, must not free memory
+the batch graphs replay with; each family of graphs is captured on a stream of its own.
 
 Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_train_bounds.py  (also pytest-compatible)
 """
@@ -14,6 +15,10 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from examples.scenes import _sheet
+from nedo.collision.hash import Detector, _capture_stream
+from nedo.config import PhysicsConfig, SolverConfig
+from nedo.model import Material, ModelBuilder
 from nedo.nn.network import LearnedOptimizer
 from nedo.train import load_train_config
 from nedo.train.batch import TrainingBatch
@@ -54,6 +59,50 @@ def test_optimizer_recaptures_keep_bucket_workspace():
         optim.step([p.grad for p in network.parameters()], 2)
     torch.cuda.synchronize()
     assert held <= _workspaces(stream), "optimizer recaptures freed the cuBLAS workspace of the bucket graphs"
+    torch.cuda.empty_cache()
+    bucket.fwd_graph.replay()
+    bucket.bwd_graph.replay()
+    torch.cuda.synchronize()
+
+
+
+def test_graph_streams_are_their_own():
+    """Bucket, optimizer and contact-query graphs each have a capture stream that the pool never hands out again
+    (`torch.cuda.Stream()` cycles through 32 streams)."""
+    config = load_train_config(ROOT / "train.yaml")
+    network = LearnedOptimizer(**asdict(config.network)).to(DEV).train()
+    optim = GraphedOptimizers(build_optimizers(network, config.train), network, DEV, batch_size=2)
+    batch = TrainingBatch(network)
+    batch._get_bucket(2, 30000, 200000, DEV)
+    grads = batch._ensure_static_grads()
+    for _ in range(3):
+        optim.step(grads, 2)
+    streams = {batch._capture_stream.cuda_stream, optim._stream.cuda_stream, _capture_stream(DEV).cuda_stream}
+    assert len(streams) == 3
+    pool = {torch.cuda.Stream(device=DEV).cuda_stream for _ in range(64)}
+    assert not streams & pool
+
+
+def test_query_graph_destruction_keeps_bucket_workspace():
+    """Contact-query graphs are destroyed with their detector (or when a detector re-captures). With a pool stream
+    per capture, the 32nd landed on the buckets' capture stream and its destruction freed their cuBLAS workspace."""
+    config = load_train_config(ROOT / "train.yaml")
+    network = LearnedOptimizer(**asdict(config.network)).to(DEV).train()
+    batch = TrainingBatch(network)
+    bucket = batch._get_bucket(2, 30000, 200000, DEV)
+    held = _workspaces(batch._capture_stream)
+    assert held, "bucket graphs captured without a cuBLAS workspace: the check below would test nothing"
+    vertices, faces = _sheet(20, 0.5, 0.0)
+    rest = torch.as_tensor(vertices, dtype=torch.float32, device=DEV)
+    model = ModelBuilder(rest, torch.as_tensor(faces, device=DEV)).build(Material(), PhysicsConfig())
+    solver = SolverConfig(vt_buffer_size=256, ee_buffer_size=512)
+    for _ in range(40):
+        detector = Detector(model, solver)
+        detector.detect(rest, 0.02, capture=True)
+        assert detector.captured_query.graph is not None
+        del detector
+    torch.cuda.synchronize()
+    assert held <= _workspaces(batch._capture_stream), "destroyed query graphs freed the buckets' cuBLAS workspace"
     torch.cuda.empty_cache()
     bucket.fwd_graph.replay()
     bucket.bwd_graph.replay()

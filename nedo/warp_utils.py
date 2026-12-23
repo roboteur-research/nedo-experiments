@@ -14,6 +14,21 @@ def device_from_torch(device):
     return wp.device_from_torch(device)
 
 
+def exclusive_stream(device) -> torch.cuda.Stream:
+    """A CUDA stream nobody else gets, for capturing a family of CUDA graphs. `torch.cuda.Stream()` hands out the
+    same 32 pool streams round robin, and destroying a graph frees the cuBLAS workspaces of its capture stream,
+    including those other live graphs captured on that stream replay with (`CUDAGraph::reset`).
+    The stream is never destroyed (as PyTorch's pool streams): the caching allocator and the cuBLAS workspace map
+    keep entries for it, and destroying it under them crashed `empty_cache`."""
+    wp.init()
+    owner = wp.Stream(wp.get_device(str(device)))  # cudaStreamCreate'd
+    _EXCLUSIVE_STREAMS.append(owner)
+    return torch.cuda.ExternalStream(owner.cuda_stream, device=device)
+
+
+_EXCLUSIVE_STREAMS = []
+
+
 def warp_stream(device):
     if device.type != "cuda":
         return None
