@@ -130,8 +130,8 @@ def test_rigid_plate_is_caught_by_a_sheet():
         heights.append(float(plate[1]))
     assert min(heights) > 0.1, min(heights)
     peaks = [heights[i] for i in range(1, len(heights) - 1) if heights[i - 1] <= heights[i] > heights[i + 1]]
-    # Thrown back to about where it was dropped from: first rebound 0.442-0.451 m in 6 runs (the sheet is a
-    # nearly lossless spring for it; not strictly below 0.45, see CODE.md).
+    # Thrown back to about where it was dropped from: first rebound 0.444-0.450 m in 6 runs (the sheet is a
+    # nearly lossless spring for it).
     assert peaks and 0.42 < max(peaks) < 0.46, peaks
 
 
@@ -171,30 +171,42 @@ def test_barrier_load_has_friction():
     assert float((sim.state.positions @ normal).min()) > 0.0
 
 
-def test_barrier_lets_go_of_overstretched_edges():
-    """The ends of a cloth edge stretched beyond twice its rest length are exempt for the step, like pins; so
-    cloth that a thin collider feature got through is not held on both sides of it for good. Not solids."""
+def test_barrier_lets_go_of_cloth_a_collider_got_through():
+    """The ends of a cloth edge that has a collider part between them, or that is stretched beyond twice its rest
+    length, are exempt for the step, like pins: cloth is not held on both sides of what got through it. Not
+    solids."""
+    def exempt(sim, positions):
+        planes = sim.solver.body_query.query(positions, sim.body, sim.body)
+        sim.solver.mark_exempt(positions, planes)
+        return sim.solver._exempt
+
     rest, tets = _cuboid_tets(2, 2, 2, 0.05)
     sim = _tet_sim(rest + [0.0, 0.01, 0.0], tets, _plate(0.5, 3.0), 15)
     positions = sim.state.positions.clone()
     positions[sim.model.edges[0, 1]] += 5.0 * (positions[sim.model.edges[0, 1]] - positions[sim.model.edges[0, 0]])
-    sim.solver.mark_exempt(positions)
-    assert not sim.solver._exempt.any()
+    assert not exempt(sim, positions).any()
 
     vertices, faces = _plate(0.005)
-    sim = _sheet_sim(15, height=0.03, collider=(faces, lambda _t: vertices))
-    solver, positions = sim.solver, sim.state.positions.clone()
-    solver.mark_exempt(positions)
-    assert not solver._exempt.any()
-    edge = sim.model.edges[100]
+    sim = _sheet_sim(15, height=0.004, collider=(faces, lambda _t: vertices))
+    edges, start = sim.model.edges, sim.state.positions
+    assert not exempt(sim, start).any()
+
+    def ends(mask):
+        expected = torch.zeros_like(sim.solver._exempt)
+        expected[edges[mask].flatten()] = 1
+        return expected
+
+    positions = start.clone()
+    edge = edges[100]
     positions[edge[1]] += 2.5 * (positions[edge[1]] - positions[edge[0]])  # 3.5 rest lengths
-    solver.mark_exempt(positions)
-    assert bool(solver._exempt[edge].all())
-    # the other ends of the moved vertex's edges that are now beyond the limit, and nothing else
-    stretched = sim.model.edge_ratios(positions) > 2.0
-    expected = torch.zeros_like(solver._exempt)
-    expected[sim.model.edges[stretched].flatten()] = 1
-    assert torch.equal(solver._exempt, expected)
+    assert torch.equal(exempt(sim, positions), ends(sim.model.edge_ratios(positions) > 2.0))
+    assert bool(sim.solver._exempt[edge].all())
+
+    positions = start.clone()
+    vertex = edges[100, 0]
+    positions[vertex, 1] = -0.009  # 4 mm under the 5 mm plate: its edges pass through it, at 1.4-1.7 rest lengths
+    assert float(sim.model.edge_ratios(positions).max()) < 2.0
+    assert torch.equal(exempt(sim, positions), ends((edges == vertex).any(1)))
 
 
 def test_swept_planes_face_where_the_vertex_was():

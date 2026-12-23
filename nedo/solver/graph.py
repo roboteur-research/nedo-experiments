@@ -532,7 +532,7 @@ class IterationGraph:
                 refit=False,
                 swept=solver.barrier,
             )
-            solver.mark_exempt(state.positions)
+            solver.mark_exempt(state.positions, self.body)
         if solver.dat is None:
             # (as `Solver.prepare`: the cloth contacts are detected at the start guess, its choice does not see them)
             solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate,

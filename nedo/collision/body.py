@@ -656,19 +656,32 @@ BARRIER_YIELD = 2.0  # edge length over rest length beyond which the barrier let
 
 
 @wp.kernel
-def mark_overstretched(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
-                       cloth: wp.array[wp.uint8], limit: float, exempt: wp.array[wp.uint8]):
-    """exempt[v] = 1 for both vertices of every cloth edge longer than `limit` rest lengths: the barrier lets them
-    go. The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices; the
-    ones left behind it are then held, and the cloth is stretched (two layers on a dancer: more than 10 times in
-    1 run of 6, without end in 1 of ~35). Let go, the penalty alone lets them back through, as it always did.
+def mark_let_go(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
+                cloth: wp.array[wp.uint8], limit: float,
+                points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], exempt: wp.array[wp.uint8]):
+    """exempt[v] = 1 for both vertices of every cloth edge that a collider has got through, or that is longer than
+    `limit` rest lengths: the barrier lets them go.
+    The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices (fingers
+    through a skirt). Held on both sides of it the cloth stays caught and is stretched (ballet: 1 run in 16 ended
+    with 680 edges beyond 2 rest lengths; two layers on a dancer: one edge 125 times). Let go, the penalty alone
+    lets them back through, as it always did.
+    "Got through": the two ends have contact planes of one collider component that face away from each other
+    (normals more than 120 degrees apart: not the two faces at a box's edge, where cloth lies around a corner),
+    and each end is behind the other's plane, so that part of the collider lies between them.
     `cloth[v]` != 0: v is a vertex of the cloth. Solids are not let go: nothing gets through them, and a corner
-    hitting a soft ball stretches its surface that much."""
+    hitting a soft ball stretches its surface beyond the limit."""
     e = wp.tid()
     a, b = int(edges[e, 0]), int(edges[e, 1])
     if cloth[a] == wp.uint8(0) or cloth[b] == wp.uint8(0):
         return
-    if wp.length(positions[b] - positions[a]) > limit * rest_length[e]:
+    xa, xb = positions[a], positions[b]
+    go = int(wp.length(xb - xa) > limit * rest_length[e])
+    for shape in range(points.shape[1]):
+        na, nb = normals[a, shape], normals[b, shape]
+        if (wp.dot(na, nb) < -0.5 and wp.dot(xb - points[a, shape], na) < 0.0
+                and wp.dot(xa - points[b, shape], nb) < 0.0):
+            go = 1
+    if go != 0:
         exempt[a] = wp.uint8(1)
         exempt[b] = wp.uint8(1)
 
@@ -676,7 +689,7 @@ def mark_overstretched(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64]
 @wp.kernel
 def hold_outside_planes(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                         points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float):
-    """The collider barrier: a vertex (not `exempt`: pinned, or let go by `mark_overstretched`) closer than `gap`
+    """The collider barrier: a vertex (not `exempt`: pinned, or let go by `mark_let_go`) closer than `gap`
     to one of its contact planes, or behind it, is moved out to that gap along the plane's normal. Applied to what
     the solver proposes, before DAT: the half-space is convex and DAT only shortens the move from a position that
     was in it, so a step ends in front of every plane it used. Two sweeps over several planes: a later plane can
