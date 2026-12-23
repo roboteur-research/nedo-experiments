@@ -92,9 +92,12 @@ through contact. Newton PR not used.
     half the gain or less on stiff cloth. From scratch at 1M steps (CODE.md, `out/eval/arch-report.md`) the
     fine-tune's verdict holds: either change is worth 1–3 iterations at K = 15 on the geomeans (error ×0.6–0.9),
     two-level ~5 on smooth stiff motion; neither makes K = 8 as good as K = 15. Two-level on the stiff recipe
-    is the best-behaved network so far. Depth 2 (soft) stalls with its step scale at the floor: being
-    investigated as an engine defect. Running: two-level + depth 2, a second two-level seed, two-level on
+    is the best-behaved network so far. Running: two-level + depth 2, a second two-level seed, two-level on
     tri_ke 5–100, a second depth-2 seed.
+    All four depth-2 / two-level 1M networks stall at the step-scale floor on sliding soft cloth (CODE.md
+    "Step-scale floor"): their soft-cloth scores and the K = 30 slide failures are that, not the architecture.
+    No engine guard (the floor is also healthy networks' rest); fix it in training (straight-through floor,
+    episodes started at the floor) and add a stall check to the eval before comparing architectures.
     Then, only for a winner: fused kernels (the coarse nodes can ride in the four launches as a group with its
     own weights), cloth + tets, the first-step loss, retest the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
