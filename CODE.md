@@ -1218,7 +1218,25 @@ the optimizer once more (encoder, one mean-aggregation block, head; 113,574 → 
   network), where its fine level alone (coarse head zeroed) differs by 7.1e-3 and plain networks by 2–6e-3; the
   coarse level's own part of the update agrees to 3.6e-3 of its size (rms 2e-3; one smoothing mean too few
   would be 5e-2 of the update, a coarse output 3 % off 6e-3). `tests/test_coarse.py`: groups, independence,
-  captured cloth + tet scene.
+  captured cloth + tet scene. `trampoline` with the stiff two-level network runs (stretch ≤ 1.27, no ball
+  vertex through the sheet, clearance ≥ 1.33 mm).
+  Cost per network call, each launch captured alone, min of 300 replays, on GPU 1 shared with trainings (alone
+  not measured yet): plain / two-level µs, sphere 37 / 43, crumple 31 / 39, trampoline 36 / 48 (update launch
+  +2 / +4 / +9, finish +2–3, encode +0–1). The rejected layouts: the coarse block and head as a launch of their
+  own +16–17 µs; at 2 warps (scenes < 12K vertices) +14–34.
+- Step score on the fused path (`train-coarse-stiff-1m-solver`, 2 runs; scorings in the worktree of c1b4b9d,
+  `out/eval/fused2/`): against its PyTorch-path scores (`--without trampoline`) "all" 1.00 / 1.00 / 0.997 / 1.02
+  at K = 5 / 8 / 15 / 30, ke100 / ke300 0.97–1.02, ke10 1.11 at K = 30 only (float floor), franka 1.33 at K = 5
+  (2 chaotic cases): the same network. Cloth + tet (trampoline, now scored) against plain `train-1m`: ×0.71 /
+  0.66 / 0.54 / 0.46. All groups against `train-1m`: "all" ×0.875 / 0.84 / 0.68 / 0.55.
+- Equal accuracy (K = 10 and 12 scored for both, log error interpolated): the plain `train-1m` error at K = 15 is
+  reached by the two-level network at K = 12.6 ("all"), 14.8 (ke10: no gain), 11.2 (ke100), 11.7 (ke300).
+  Per iteration it costs +6 / +8 / +12 µs (sphere / crumple / trampoline, above) on plain iterations of
+  ~107 / 80 / 97 µs, i.e. +5–12 %. Estimated from those (not measured), at the plain K = 15's error the
+  two-level step costs 0.91–0.95× ("all"), 0.84–0.86× (ke100), 0.87–0.89× (ke300) and 1.03–1.10× (ke10, slower);
+  in the plain K = 15's time it runs K ≈ 13.3–14.2 and leaves 0.77–0.89× the error ("all"; ke100 0.55–0.66,
+  ke300 0.75–0.83, ke10 1.13–1.33).
+  Step times alone on GPU 1 (`step_time.py --set solver.iterations=K --b-set weights=…`): not measured yet.
 - Training: the static buckets pack the coarse graphs like the fine ones (`batch._pack`; room for n_cap / 4 coarse
   nodes, a clear error beyond). `train_ft_coarse.yaml` grows the 1M network (control: `train_ft_stiff.yaml`, both
   on tri_ke 5–300). From scratch, not run: `train_coarse_1m.yaml` (the plain 1M recipe with the level; controls
@@ -1264,7 +1282,7 @@ the walk-ahead detection):
   half the gain or less on stiff cloth in smooth motion (tri_ke 100–300: 1.3–1.8 ; 1.2–1.6) and at rest, bank
   without franka 1.26 / 0.40 / 0.103 / 0.030 (crumple not helped), swing energy rises 248 / 181 at K = 5 / 8. So
   the coarse graph is what reaches stiff cloth, and depth is the safer gain on soft scenes.
-- Not known: coarse level and depth 2 together; cloth + tets; the fused cost of either.
+- Not known: coarse level and depth 2 together; depth 2 has no fused kernels.
 
 From scratch, 1M steps, scored with the step score and checks (`out/eval/arch-report.md`; without trampoline,
 PyTorch path for all; the path itself moves "all" by 0.97–1.03). Error left as a ratio, all / ke10 / ke100 / ke300

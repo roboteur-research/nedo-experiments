@@ -101,9 +101,11 @@ through contact. Newton PR not used.
     network's can at K = 5), also at 10× LR and with slide episodes in training. The collider barrier (inference
     only) makes the stall permanent. Open: a from-scratch d2 run with the fix (commit 8e139eb) to see whether
     the stall forms at all; the barrier in training.
-    Fused kernels built (the coarse level rides in the four launches; cloth + tet scenes run; CODE.md "Two-level
-    network"). Open: its step time against the plain network at equal accuracy (`step_time.py --b-set
-    weights=...`, needs GPU 1 alone), then the verdict; the first-step loss; retest the extrapolated start with it.
+    Fused kernels built (the coarse level rides in the four launches, +5–12 % per iteration; cloth + tet scenes
+    run; CODE.md "Two-level network"). At the plain K = 15 error the stiff two-level network needs K ≈ 12.6
+    ("all"), 11.2–11.7 (ke100, ke300), 14.8 (ke10); estimated 0.84–0.95× the step time, slower on soft cloth.
+    Open: measure that (`step_time.py --b-set weights=...`, GPU 1 alone) and decide; the first-step loss; retest
+    the extrapolated start with it.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
     network on stiff cloth, or more levels). No oracle short of Newton got it under K = 15.
   - Dropped: a step-scale reset after rest (mixed: 1.2–3× better on 3 kick cases, 1.4× worse on swing-100),
