@@ -445,11 +445,12 @@ without it nothing changes (same code path; re-scored within noise). Reports and
   Same rows; comparable to the v3 scoring only row by row as "the same question on the other physics".
 - Scored on rings 1 (step, 2 runs; released, `train-1m`, `train-coarse-1m-solver`, `train-coarse-stiff-1m-solver`,
   `-dat`, `-dat-r1`) against the same six on v3, same engine 238fe82: ratios to `train-1m` move ≤ 0.03 on all /
-  ke100 / ke300 and every headline ranking holds; **v3 remains a fine proxy for ranking**. Moves beyond that:
-  ke10 at K = 30 (float floor), plastic rest (two-level ×0.86–0.89 → 0.63–0.71 of `train-1m` at K = 15–30: the
-  crushed ball on rings 1), soft stacks.
+  ke100 / ke300 (`-dat-r1` ke300 at K = 15: 0.90 → 0.97); the rankings in all / ke* hold but for near-ties
+  (≤ 0.07 apart, ke10 and ke300 at K = 15): **v3 remains a fine proxy for ranking**. Moves beyond that: ke10 at
+  K = 30 (float floor), plastic rest (two-level ×0.86–0.89 → 0.63–0.71 of `train-1m` at K = 15–30: the crushed
+  ball on rings 1), soft stacks.
 - Trained on rings 1 (`-dat-r1`) against its rings-2 twin (`-dat`), "all" at K = 5 / 8 / 15 / 30: v3 1.01 / 1.06 /
-  1.24 / 1.34, rings 1 1.00 / 1.07 / 1.21 / 1.34; ke100 / ke300 ×1.2–1.7 from K = 15 in both, ke10 level, stiff
+  1.26 / 1.34, rings 1 1.00 / 1.07 / 1.21 / 1.34; ke100 / ke300 ×1.2–1.7 from K = 15 in both, ke10 level, stiff
   rest ×0.77–0.89 in both. The deficit is the network's, not the mismatch.
 
 **Behaviour checks** (`checks`), closed loop on the graph path. Band = around the converged engine (K = 60),
