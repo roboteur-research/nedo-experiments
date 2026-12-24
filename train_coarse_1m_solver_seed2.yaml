@@ -1,0 +1,3 @@
+# train_coarse_1m_solver.yaml (two-level, soft recipe, trained on the solver we run) with another seed.
+base_config: train_coarse_1m_solver.yaml
+seed: 318

@@ -1,0 +1,7 @@
+# train_coarse_1m_solver.yaml (two-level, soft recipe, trained on the solver we run) with DAT in training too.
+# The soft-recipe two-level network is the better one on soft cloth, which is what the example scenes use
+# (ke10 x0.82 of plain at K = 15 where the stiff-recipe candidate has x0.93; best can check; stacks level).
+base_config: train_coarse_1m_solver.yaml
+
+train:
+  dat: true

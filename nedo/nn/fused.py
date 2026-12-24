@@ -25,6 +25,7 @@ import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 from ..state import History
+from .network import RAISE_GATE, RAISE_LIVE
 
 WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
@@ -82,8 +83,9 @@ def _tile(TILES, pid, N, SIZE: tl.constexpr, ONE_GROUP: tl.constexpr):
 
 
 @triton.jit
-def fused_reduce(G, PIN, RAW, STAT, POOL, TILES, N, GROUPS, CSUM, CSUM_SIZE, PARTS: tl.constexpr,
-                 ROWS: tl.constexpr, ONE_GROUP: tl.constexpr, COARSE: tl.constexpr, ZERO: tl.constexpr):
+def fused_reduce(G, PIN, RAW, LG, LU, STAT, POOL, TILES, N, GROUPS, CSUM, CSUM_SIZE, PARTS: tl.constexpr,
+                 ROWS: tl.constexpr, ONE_GROUP: tl.constexpr, COARSE: tl.constexpr, ZERO: tl.constexpr,
+                 SECANT: tl.constexpr):
     pid = tl.program_id(0)
     start, end, group, size, first = _tile(TILES, pid, N, ROWS, ONE_GROUP)
     rows = start + tl.arange(0, ROWS)
@@ -99,6 +101,11 @@ def fused_reduce(G, PIN, RAW, STAT, POOL, TILES, N, GROUPS, CSUM, CSUM_SIZE, PAR
     tl.store(STAT + pid, peak)
     tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
     tl.store(STAT + 2 * PARTS + pid, tl.sum(free.to(tl.float32), 0))
+    if SECANT:  # along the last move: the energy's slope before it, and how much the move changed that slope
+        last = tl.load(LG + at, mask, 0.0)
+        move = tl.where(free[:, None], tl.load(LU + at, mask, 0.0), 0.0)
+        tl.store(STAT + 3 * PARTS + pid, tl.sum(tl.sum(last * move, 1), 0))
+        tl.store(STAT + 4 * PARTS + pid, tl.sum(tl.sum((raw - last) * move, 1), 0))
     if pid < GROUPS:  # there are at least as many parts as groups
         tl.store(POOL + pid * 128 + tl.arange(0, 128), tl.zeros((128,), tl.int64))
     if COARSE:  # the coarse nodes' feature sums, ZERO entries per program
@@ -321,10 +328,12 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
 
 @triton.jit
 def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, PEAK, TILES, N, PROLONG_NODE,
-                 PROLONG_WEIGHT, PROLONG_DEGREE, CDIRECTION, SENTINEL, PADDED, ROWS: tl.constexpr,
-                 ONE_GROUP: tl.constexpr, PROLONG: tl.constexpr):
+                 PROLONG_WEIGHT, PROLONG_DEGREE, CDIRECTION, SENTINEL, PADDED, STAT, PART_GROUP, ROWS: tl.constexpr,
+                 ONE_GROUP: tl.constexpr, PROLONG: tl.constexpr, PARTS: tl.constexpr, RAISE: tl.constexpr,
+                 GATE: tl.constexpr, LIVE: tl.constexpr):
     """With PROLONG, DIRECTION is the fine head's output before the tanh, and the coarse one's (CDIRECTION)
-    is added through the prolongation table first."""
+    is added through the prolongation table first. With RAISE > 0 the controller's raise of the step scale is
+    replaced by the secant's (`network.secant_raise`), from the sums fused_reduce left in STAT."""
     pid = tl.program_id(0)
     start, end, group, size, first = _tile(TILES, pid, N, ROWS, ONE_GROUP)
     k = tl.arange(0, 128)
@@ -333,7 +342,21 @@ def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, PEAK, TI
     col = tl.arange(0, 4)
     z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
     previous = tl.load(LS + 3 * group + col, col < 3, 0.0)
-    log_scale = tl.maximum(previous + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
+    controller = 2.0 * libdevice.tanh(z * 0.5) - 1.0
+    log_scale = previous + controller
+    if RAISE > 0:
+        part = tl.arange(0, PARTS)
+        mine = tl.load(PART_GROUP + part) == group
+        slope = tl.sum(tl.load(STAT + 3 * PARTS + part, mine, 0.0), 0)
+        change = tl.sum(tl.load(STAT + 4 * PARTS + part, mine, 0.0), 0)
+        measured = (slope < 0) & (change > 0)
+        secant = tl.minimum(tl.log(tl.where(measured, -slope / change, 1.0)), RAISE)
+        asks = tl.min(tl.where(col < 3, controller, 1.0e30), 0) >= GATE
+        raised = asks & (secant > controller) & (col < 3)
+        lowest = tl.min(tl.where(raised & (previous >= LIVE), previous, 1.0e30), 0)
+        base = tl.where((previous < LIVE) & (lowest < 1.0e29), lowest, previous)
+        log_scale = tl.where(raised, base + secant, log_scale)
+    log_scale = tl.maximum(log_scale, MIN_LOG_SCALE)
     if first != 0:
         tl.store(LS_NEW + 3 * group + col, log_scale, col < 3)
     rows = start + tl.arange(0, ROWS)
@@ -443,8 +466,10 @@ class FusedOptimizer:
     def supports(network) -> bool:
         return network.width == WIDTH and network.depth == 1
 
-    def __init__(self, network, graphs, bounds):
+    def __init__(self, network, graphs, bounds, scale_raise=0.0):
+        """`scale_raise`: `solver.scale_raise` (see `network.secant_raise`); 0 = the network as trained."""
         device = graphs[0].row_ptr.device
+        self.scale_raise = float(scale_raise)
         if not self.supports(network):
             raise ValueError("fused inference requires width=96 and depth=1")
         vertices = bounds[-1][1]
@@ -476,9 +501,10 @@ class FusedOptimizer:
         self.part_group[:len(self.parts)] = self.parts[:, 2]
         self.chunks = _tiles(bounds, 512, device)
         # Left by a call for the solver's convergence check: per part of `parts`, the gradient's largest component
-        # (first third of `stat`) and its squares summed in units of that (second third); and `update_peak`, the
-        # largest update component per chunk of `chunks`.
-        self.stat = torch.zeros(3 * self.parts_padded, device=device)
+        # (`stat`'s first `parts_padded` entries) and its squares summed in units of that (the next); and
+        # `update_peak`, the largest update component per chunk of `chunks`. Then in `stat`: free vertices, and
+        # the two sums of the secant along the last move (`fused_reduce`).
+        self.stat = torch.zeros(5 * self.parts_padded, device=device)
         self.update_peak = torch.zeros(len(self.chunks), device=device)
         self.h0 = torch.zeros(padded, WIDTH, dtype=torch.float16, device=device)
         # Extra zero row at index `padded` acts as a sentinel for padded neighbor slots.
@@ -537,9 +563,9 @@ class FusedOptimizer:
         n, one, coarse = self.vertices, self.groups == 1, self.coarse
         ct = len(self.ctiles) if coarse else 0
         fused_reduce[(len(self.parts),)](
-            gradient, pinned_u8, raw, self.stat, self.pool, self.parts, n, self.groups, self.csum,
-            self.csum.numel() if coarse else 0, self.parts_padded, self.stat_rows, one, coarse, self.zero,
-            num_warps=4)
+            gradient, pinned_u8, raw, history.last_gradient, history.last_update, self.stat, self.pool, self.parts, n,
+            self.groups, self.csum, self.csum.numel() if coarse else 0, self.parts_padded, self.stat_rows, one, coarse,
+            self.zero, self.scale_raise > 0, num_warps=4)
         fused_encode[(len(self.blocks),)](
             raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat, self.part_group,
             self.blocks, *self.encode_weights, self.h0, self.v, n, self.cluster, self.csum,
@@ -554,5 +580,6 @@ class FusedOptimizer:
         fused_finish[(len(self.chunks),)](
             self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
             update, log_scale, self.update_peak, self.chunks, n, self.prolong_node, self.prolong_weight,
-            self.prolong_degree, self.cdirection, self.cpadded, self.padded, 512, one, coarse, num_warps=4)
+            self.prolong_degree, self.cdirection, self.cpadded, self.padded, self.stat, self.part_group, 512, one,
+            coarse, self.parts_padded, self.scale_raise, RAISE_GATE, RAISE_LIVE, num_warps=4)
         return update, History(raw, update, log_scale)

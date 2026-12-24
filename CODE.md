@@ -23,7 +23,7 @@ Reports named `out/...` are not in git: they live in the main checkout (`/home/x
 - `view.py` — interactive viewer. `examples/scenes.py`, `examples/configs/*.yaml` — 22 scenes; ours: `cup`,
   `crumple`, `can` (plasticity), `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo), `swing-stiff`
   (tri_ke 100 sheet swinging from two corners; for the candidate network, "Stiffer fabric in scenes").
-- `tests/test_*.py` — 15 plain-python files (no pytest installed; pytest-compatible); `tests/run.py` runs them, a
+- `tests/test_*.py` — 16 plain-python files (no pytest installed; pytest-compatible); `tests/run.py` runs them, a
   process per file, timed. `test_integrator` / `test_crossings` import `bench/model_dynamics.py` / `bench/crossings.py`.
 - `bench/` — `step_time.py` (timing, "Measurements"); `eval_network.py`, `eval_states.py` (score, "Network
   evaluation"); `residual_anatomy.py` ("What limits convergence"); `crossings.py ROLLOUT_DIR... [--body N]` (edges
@@ -58,7 +58,8 @@ Per step: start guess → walk to it through DAT with re-detections → K fixed 
 barrier hold → DAT truncation} → `v = (x_new − x)/dt`. No line search, no Hessian. The net sees only gradients and
 its own last update, so new energies work zero-shot. Contact = cubic penalty + smoothed Coulomb friction (with a
 static regime, "Coming to rest"); against colliders also a barrier. DAT = penetration-free truncation of each move
-to a ball (0.425 `query_radius`) around the last detection.
+to a ball (0.425 `query_radius`) around the last detection. The network sets its own step scale; where it asks for
+all it can raise in an iteration, the raise is what a secant along the last move measures ("Step scale after rest").
 
 **Step logic lives in three places**: eager (`Solver.step` / `prepare` / `iterate`), the captured graph
 (`IterationGraph`: one CUDA graph per step, GPU-resident across steps; anything per step must be a captured kernel,
@@ -503,12 +504,78 @@ raise. Not tested: BDF2, viewer grab.
 - Tried, dropped: per-vertex guards (clamps, force gates, contact skips); a step-scale reset on the first step after
   rest (1.2–3× better on 3 kick cases, 1.3–1.4× worse on swing-100).
 
+## Step scale after rest: the secant raise (`solver.scale_raise`, ours, opt-in; evaluated at 6)
+
+The controller raises the log step scale by at most +1 per iteration (answer in (−3, +1), per group and axis). The
+first step after rest (`kick` cases; released, `train-1m`, two-level; per iteration against an exact line search
+and x*; scratch scripts, not in git):
+- At rest the scale sits at −14…−15 (the gradient's float noise as a length, dt² rms(g/m)), however long the rest
+  (1–1000 steps: ±0.3); the kicked step needs −9.5…−10.5. The controller answers +1.00 on every axis for 3–5
+  iterations: that many of the step's 8–15 move the cloth < 10 % of what is missing. The gap is the same for a bump
+  at the centre, at a corner or a uniform kick, and per axis (±0.5): the climb rate is the limit, not one scale
+  per body. Direction meanwhile: cosine to x* − x 0.62–0.70 (tri_ke 10), 0.42–0.56 (100); 0.85–0.95 once at scale.
+- An axis nothing pulled on sinks below float resolution and stays e-folds behind (two-level, hanging sheet: x from
+  −20 to −12 in 30 iterations; its 10 µm at K = 30 against the plain network's 0.08 is that).
+- dt² rms(g/m) does not predict the scale: scale minus it is −6…−1.5 in ordinary moving steps, −5…−8 on kicks.
+
+`nn.network.secant_raise` (fused kernels and PyTorch path, so every solver; training untouched): each call has the
+last move u and the gradient before and after it, so the energy's slope along u at both ends; for a quadratic the
+minimum is at slope / (slope − slope after) times the move. When the controller answers ≥ 0.9 (`RAISE_GATE`) on
+every axis and the log of that factor (≤ `scale_raise`) is more, the raise is that log; an axis below −16
+(`RAISE_LIVE`, float32 spacing of positions) then starts from the lowest axis above it. No flag for a step's first
+iteration: across steps the new gradient is far larger (factor ≪ 1) or, at rest, noise as within a step. On the
+kicked step the second iteration raises by 3.4–4.9 and the line search then asks −0.5…+0.1: one iteration lost,
+not 3–5. `tests/test_scale_raise.py`: the kicked step (error ×0.2–0.45 at K = 15), both paths equal, 100 rest steps
+without a raise.
+- Rest is left alone by the controller's vote (no +1 on noise) and because a move at the floor changes no gradient:
+  no raise in the rest cases looked at (sheet on the sphere, hanging sheet; three networks) nor in the test's 100
+  steps, rest rows of the step score unchanged; `test_bending`, `test_integrator` pass with it on.
+- Step score, raise 6 against 0 on the same engine (2 runs each; scorings in the main checkout's
+  `.cache/scratch/kick/eval*/`, scratch), error ratio at K = 5 / 8 / 15 / 30:
+
+  | row | released | `train-1m` | two-level |
+  |---|---|---|---|
+  | ke10 kick | 0.33 / 0.37 / 0.28 / 0.58 | 0.38 / 0.59 / 0.52 / 0.74 | 0.30 / 0.40 / 0.12 / 0.054 |
+  | ke100 kick | 0.75 / 0.62 / 0.67 / 0.81 | 0.76 / 0.68 / 0.82 / 0.81 | 0.84 / 0.57 / 0.55 / 0.26 |
+  | ke300 kick | 0.85 / 0.75 / 0.77 / 0.91 | 0.89 / 0.81 / 0.92 / 0.98 | 0.89 / 0.68 / 0.75 / 0.86 |
+  | all | 0.90 / 0.89 / 0.85 / 0.93 | 0.90 / 0.93 / 0.90 / 0.94 | 0.91 / 0.89 / 0.79 / 0.73 |
+
+  "all" beyond noise at every K, the kick rows at K ≤ 8 and most at 15; rest, free, plastic, cloth+tet, garment and
+  franka rows within it. Worse beyond noise, single cases at low K where a raise that overshoots is not repaired
+  within the step: released ke10 smooth ×1.07 at K = 8 (40° slide ×1.6); `train-1m` ke10 stacked ×1.07 at K = 5
+  (the 5-sheet impact ×1.6; released ×1.5, two-level ×0.74); two-level ke10 closing ×1.26 at K = 5 (first touch
+  ×2.0), ke100 smooth ×1.06 (its 40° slide ×1.2–1.6 at every K). The soft slide case moves ×1.3–2.5 between
+  equivalent engines; the others do not.
+- Checks, 0 → 6 (one run per side and K = 8 / 15 / 30, three networks): no check goes from pass to fail but two
+  single runs; stall 0 everywhere; drape rest 0.005–0.027 → 0.005–0.026 mm/s; slide +0.013…−0.007, swing return
+  ±0.006, trampoline −0.06…+0.03, the stiff swing fails as before. The two: two-level cup at K = 8 0.04 → 76 mm/s
+  (5 more runs each: 0.04–0.05 either way, one 0.23 with the raise) and released crumple at K = 15 0.29 → 2.7
+  (5 more runs: 0.4–2.5 without, 0.5–2.0 with). The two-level can at K = 15 ran away without the raise
+  (810 mm/s) and not with it (3.9): one run, its known chaos.
+  Co-sim scenes run with it (`basketball`, `kick` to the end, largest stretch 2.25 → 2.17 and 3.60 → 3.63).
+- **Why opt-in**: at K ≥ 15 nothing is worse beyond noise and the kicks gain most; at K = 5–8 the cases above are.
+  Per scene: `solver.scale_raise: 6` in its YAML.
+- Dropped on the way (plain network, kick error µm at K = 8 / 15 / 30): the scale bounded below by
+  log(dt² rms(g/m)) − 2 at a step's start (hang-100 133 / 87 / 42 → 293 / 222 / 105: the stiff pinned sheet, as with
+  the old reset; cap-10 no gain); a blind +2 / +3 / +5 when the controller saturates (helps the kick the number
+  matches, ordinary steps pay up to 6×: the amount has to be measured); raising single axes that ask (the factor
+  is of the whole move: the contact-normal axis of a sliding sheet overshoots) or by per-axis secants (cross-talk
+  from the larger axes; with a low gate it acts at rest); pulling raised axes to within 1 e-fold of each other
+  (the 40° slide at K = 5 gets 4.5× worse: its contact-normal axis is legitimately 2–4 e-folds lower).
+- Not tried: the scale estimate as a network input (the controller already saturates; its bound, not its
+  information, is the limit) or a per-vertex scale (nothing to gain on the climb; after a corner bump the line
+  search asks 3× more for 6 iterations while the pooled controller lowers the scale: that is what it would buy).
+- Not checked: tri_ke 1000; colliders starting to move, released pins; BDF2 and depth-2 (PyTorch path) networks
+  beyond the tests; checks with repeats (but cup, crumple above); step time (two sums in `fused_reduce`, one
+  reduction in `fused_finish`: expected < 1 µs per iteration, not measured).
+
 ## Step-scale floor: networks that stall there (open; no engine guard, and the training fixes tried do not repair it)
 
 The log step scale (per group and axis, carried across steps) is clamped at `MIN_LOG_SCALE` = −20 (2 nm). At the
 floor a move no longer changes the float32 gradient, so the inputs are a fixed point and the controller decides: a
-stalling network answers "smaller" forever and the sheet slides on unsolved. (After a rest the scale sits near
-e^−16 and needs ~8 iterations to climb back: it grows at most e per iteration.)
+stalling network answers "smaller" forever and the sheet slides on unsolved. (The other direction, the climb back
+after rest at +1 per iteration, is what `solver.scale_raise` shortens, above; it acts only on the controller's own
++1, so a network that answers "smaller" stalls as before.)
 - Who: depth 2 stalls by architecture (soft recipe both seeds from K = 8; also trained with the barrier), two-level
   + depth 2 too; two-level trained without the barrier on the draw (stiff seed 1 yes, seed 2 almost never).
   **Two-level stiff trained with the barrier: 0 in both seeds, 2 runs each** (recipes for seeds 3–4 exist). Plain
@@ -562,7 +629,8 @@ Results (1M steps from scratch; `out/eval/arch-report.md`, `arch-report-2.md`, `
   K = 5 / 8 / 15 / 30; ke100 ×0.46–0.48 at 15; ke10 ×0.85–0.97 to 15, ×1.55 at 30 (float floor). Trained without
   the barrier (`train-coarse-stiff-1m`): ×0.90 / 0.88 / 0.74 / 0.55. Depth 2 gains on soft scenes and contact;
   two-level + depth 2 has the best step score but stalls.
-- Weak spots: first step after rest on soft cloth (ke10 kick ×0.94–1.5 at K = 15, ×10–11 at 30), soft stacks
+- Weak spots: first step after rest on soft cloth (ke10 kick ×0.94–1.5 at K = 15, ×10–11 at 30: an axis left at
+  the step-scale floor; gone with `solver.scale_raise`, "Step scale after rest"), soft stacks
   ×1.4–1.7 at 15, franka ×0.74–1.68 (2 chaotic cases).
 - Candidate checks (2 seeds × 2 runs): slide passes from K = 15 (seed 2 5 % too fast at 8), swing ≤ 1 rise at 8,
   0 from 15; cup (one run at K = 5 aside), crumple, drape pass; no stall. Fails the stiff swing (but seed 2 at 30)
@@ -675,9 +743,11 @@ newton-neural PR (reference only): matched 5-layer sphere 4.8–7.1 ms/step vs 2
 - Stiff pinned cloth gains energy (step scale climbs to its DAT bound): the stiff swing fails for every network to
   K = 60; worse under BDF2. tri_ke 1000 is out of reach at K ≤ 15 for any oracle short of Newton.
 - Step-scale stall at the floor for depth-2 networks (also trained with the barrier).
-- First step after rest is under-solved (the scale must climb back); two-level is worse there.
+- First step after rest is under-solved by default (the scale climbs back at +1 per iteration; two-level worse);
+  `solver.scale_raise` fixes it but is opt-in: single landing / sliding cases get worse at K ≤ 8.
 - Barrier gaps: cloth stretched beyond 2× is let go (ballet: transient cuts by the hands remain); edge / corner
-  pairs are held but not proven; concave single meshes, open meshes; nothing of it in the co-sim solvers.
+  pairs are held but not proven, and stretch cloth in `franka`'s grasp; the plate without friction gains energy;
+  concave single meshes, open meshes; nothing of it in the co-sim solvers.
 - `kick` (on rings 2) crosses one ring apart through its seams; on 1 seam edges stay stretched. `rest_exclusion_radius`
   opens holes wherever a rest shape has parts close together.
 - Rest: turntable creep, deep stacks at K = 15, a sheet on a fully pinned sheet, balls rolling on the trampoline /

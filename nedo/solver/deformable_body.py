@@ -1,5 +1,6 @@
 """Coupled cloth + deformable body solver with shared NeDO weights, joint DAT, and CUDA Graph."""
 from dataclasses import dataclass, replace
+from functools import partial
 import math
 from weakref import proxy
 
@@ -685,8 +686,8 @@ class DeformableBody:
                                           solver.network.coarse)
         self.body_pinned = torch.zeros(self.n_surf, dtype=torch.bool, device=self.device)
         self.body_net = (
-            FusedOptimizer(solver.network, [self.body_graph], [(0, self.n_surf)])
-            if FusedOptimizer.supports(solver.network) else solver.network
+            FusedOptimizer(solver.network, [self.body_graph], [(0, self.n_surf)], solver.config.scale_raise)
+            if FusedOptimizer.supports(solver.network) else partial(solver.network, scale_raise=solver.config.scale_raise)
         )
         self.body_history: History | None = None
 

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import partial
 import math
 
 import torch
@@ -303,11 +304,12 @@ class Solver:
         if not FusedOptimizer.supports(self.network):
             if self.group_graphs is not None:
                 raise NotImplementedError("optimizer groups need the fused network (width 96, depth 1)")
-            return self.network
+            return partial(self.network, scale_raise=self.config.scale_raise)
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
         if self._fused_cache is None or self._fused_cache[0] != version:
             graphs = [self.graph] if self.group_graphs is None else self.group_graphs
-            self._fused_cache = (version, FusedOptimizer(self.network, graphs, self.group_bounds))
+            self._fused_cache = (version, FusedOptimizer(self.network, graphs, self.group_bounds,
+                                                         self.config.scale_raise))
             self.iteration_graph = None
         return self._fused_cache[1]
 

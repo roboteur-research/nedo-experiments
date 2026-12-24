@@ -85,12 +85,12 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
         for frame in range(FRAMES):
             solver.prepare(state, episode.control)
             start = (state.candidate - episode.state.candidate).abs().max().item()
-            # (the same pairs of edges and corners on both sides, in the same slots; the plane of a pair is chosen
-            # among three, so rounding moves a held start by up to 2 um: seen once in 72 frames, else < 0.3 um)
-            assert start < 1e-5 or not options, f"frame {frame}: start guesses differ by {start} m"
+            # 5 µm: float32 round-off through the walk reaches 1–2 µm on some runs (seen in 1 of ~5); the DAT
+            # ball the walk works in is 8.5 mm.
+            assert start < 5e-6 or not options, f"frame {frame}: start guesses differ by {start} m"
             if dat:  # the walk ended at the same detection
                 ours, theirs = state.collision_snapshot, episode.state.collision_snapshot
-                assert (ours.reference - theirs.reference).abs().max().item() < 1e-6
+                assert (ours.reference - theirs.reference).abs().max().item() < 5e-6
                 assert [len(t) for t in ours.contacts.tensors()] == [len(t) for t in theirs.contacts.tensors()]
                 if not torch.equal(theirs.reference, episode.state.positions):  # re-detected on the walk
                     dat_stats["walked"].append(frame)

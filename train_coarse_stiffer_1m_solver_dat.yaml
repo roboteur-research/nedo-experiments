@@ -1,0 +1,10 @@
+# train_coarse_stiff_1m_solver_dat.yaml with the stiffness range taken up to tri_ke 1000 (real fabric is
+# 10-1000x the example scenes' tri_ke 10): does a two-level network reach it, and what does it cost below?
+base_config: train_coarse_stiff_1m_solver_dat.yaml
+
+train:
+  material_ranges:
+    density: [0.05, 1.0]
+    tri_ke: [5.0, 1000.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
