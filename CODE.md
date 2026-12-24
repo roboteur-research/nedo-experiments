@@ -548,6 +548,33 @@ with one ingredient made ideal. Experiments `states`, `anatomy`, `curves`, `reac
   reproduces the exact gain, also in contact. On the two-level candidate it adds only ×1.3–2.5 (residual): plain
   K = 15's error at K ≈ 12–14 in contact, 6–10 on free cloth; with ~8 ms per rebuild (sphere) and ~0.2 ms per
   step it does not pay: not built.
+- `rollout` (report `out/model/three-level.md`): the stiff swing of `stiff_scenes.py` run whole, an exact
+  correction before every iteration of the two-level candidate (Hessian and basis per step). **At tri_ke
+  1000–3000 the swing's missing accuracy is the sheet's rigid motion**, not a hierarchy. Period over the
+  K = 240 reference, candidate alone → with the correction:
+  - exact 16 h level (bilinear nodes that move): tri_ke 300 / 1000 / 3000 at K = 15 +8 / +35 / +91 % → 0 / +0.6 /
+    0 %, sway −30 / −54 / −30 % → +1 / −11 / −16 %, largest energy rise 0.006–0.008 → ≤ 0.0005; 1000 at K = 8
+    +76 → +2.6 %. An exact 4 h level has the same period (sway −3 / −12 % at 1000 / 3000); 16 h nodes that
+    also turn reproduce the reference (sway −1 %); 16 h without coupling between nodes +1.3 %; one cell for
+    the whole sheet +2.6 %.
+  - **The sheet's rigid motions alone, with the mass over dt² as the matrix (no Hessian: the step's net force and
+    torque moving the sheet as a rigid body, here the turn about the line through its two pins)**: +2.6 % at
+    K = 15 and +3.2 % at K = 8 at tri_ke 1000, +1.3 / +2.6 % at 3000 (candidate alone +91 / +169 %), +1.3 /
+    +3.3 % at 300 (+8 / +25 %), all without a line search. With the exact Hessian instead: the same (+3.2 %). It is less damped than the reference: sway
+    +4–10 % at 1000, +18–21 % at 3000, third return 0.57–0.64 against 0.49–0.50, edge stretch p99 1.008–1.011
+    against 1.004; at 3000 K = 8 energy rises in 130 frames (≤ 0.014 of the release energy). Once per step
+    instead of before every iteration: +11–12 % at K = 15, +19 % at K = 8. A one-cell Galerkin matrix kept for
+    30 steps keeps the period and gains energy (0.075).
+  - The basis of the third network level that was tried ("Two-level network") with exact coefficients: +0.6 %.
+    That level fine-tuned: +31 %. A learned level does not find the size of the correction: the softest modes
+    want a step κ times the stiff modes', and the network's one step scale is set by the stiff ones.
+  - In contact (drape impact, cap sliding on the sphere; `loop`, error of the 11th step) a 16 h level on the
+    candidate gains ×1.0–1.3 at tri_ke 300–3000, an exact 4 h level ×1.3–2.1; 16 h on top of an exact 4 h
+    level adds nothing anywhere (its space is inside the 4 h one).
+  Variant names: `levels_of`, `coarse_steps` (T / R bilinear nodes, N the network's own coarse basis, G / M the
+  mesh's rigid motions with the Hessian / the mass alone; `-once`, `-lagN`, `-blocks`, `-raw`). `--unseen`: the candidate
+  takes its step scale to the floor when it is shown the corrections as part of its last update (the oracles
+  above, run with the plain 1M network, did show them).
 
 ## Extrapolated start guess (`solver.initialization: extrapolated`, ours, opt-in)
 
@@ -667,7 +694,11 @@ equal). `outputs/ft-start/checkpoint.pt` = `train-1m/checkpoint.pt` + the pool's
 - A fine-tune carries ~±10 % training noise: compare with a control fine-tuned identically (`ft2-control` is
   `train_ft_stiff.yaml`'s), treat < ~15 % as none. It predicted the from-scratch two-level verdict (×0.93 / 0.94 /
   0.82 / 0.59 vs ×0.89 / 0.93 / 0.81 / 0.55 on "all").
-- Negative with it: the remaining iteration budget as an input (branch `worktree-agent-a414fa38a5984b02a`).
+- Negative with it: the remaining iteration budget as an input (branch `worktree-agent-a414fa38a5984b02a`); a
+  third network level ("Two-level network").
+- From the two-level candidate, tri_ke 5–1000: `train_ft_stiffer.yaml` with `--resume
+  outputs/train-coarse-stiff-1m-solver/checkpoint.pt` (`outputs/ft4-control`, scored in `out/eval/v3/ft4-control`).
+  `load_grown` compares on the CPU: a coarse level's sums are not bitwise reproducible on the GPU.
 
 ## Two-level network (`network.coarse`, ours; experiment, report `out/model/two-level.md`)
 
@@ -708,6 +739,20 @@ Results (1M steps from scratch; `out/eval/arch-report.md`, `arch-report-2.md`, `
 - Dropped on the coarse level: per-vertex gate, pooled |feature| inputs, zeroing near collider contact, acting on
   the first iterations only. One node per part: half the gain. 8 h nodes matched 4 h in fine-tunes
   (`train_coarse8_stiff_1m_solver.yaml` asks from scratch).
+- **A third level, dropped** (`network.coarse: [4, 4]`; the code is commit 3392e02, reverted; report
+  `out/model/three-level.md`). Clusters of the first level's nodes at spacing 4 (~16 mesh edges; 9 nodes on a
+  41 × 41 sheet), a `CoarseLevel` of the first level: mean of its nodes' pooled features in, its output added to
+  the first level's per node after 2 neighbor means on the coarse graph (a V-cycle), zero-initialised, buckets
+  with n_cap / 16 nodes, PyTorch path. Grown onto the candidate and fine-tuned 60k steps on tri_ke 5–1000
+  against `train_ft_stiffer.yaml` (the same without it): step score within the fine-tune's noise ("all" ×1.00 /
+  1.05 / 1.01 / 1.19, ke300 ×1.01 / 0.99 / 0.98 / 1.07, ke10 ×1.5 at K = 30), stall 0. Stiff swing, period over
+  the K = 240 reference at K = 8 / 15 / 30 (3 runs): tri_ke 1000 +64 / +35 / +15 % → +60 / +31 / +11 %, 3000
+  +166 / +81 / +40 → +124 / +64 / +34, 300 unchanged; 1 run of 3 gains energy at 1000 K = 8 and 3000 K = 15. The
+  new level at 10× its learning rate: no faster than the control, energy gain in most cells. An exact 16 h level
+  in its place makes both stiffnesses exact at K = 8–15 ("What limits convergence", `rollout`): what is missing
+  is a correctly scaled solve of the softest modes, which a level that outputs a bounded direction times the
+  fine level's step scale does not learn. In the fused kernels it would have cost one more program per 16 nodes
+  in the update launch and a wider prolongation gather, no launch: est. +1–3 µs per network call.
 
 ### Stiffer fabric in scenes (`bench/stiff_scenes.py`; videos `out/stiff/`)
 
@@ -734,8 +779,9 @@ Beyond that (`out/eval/stiffer-report.md`; usable = swing period within 10 % of 
 gain, jump 3/3 without tearing): tri_ke 1000 only at K = 30, with the two-level networks trained with DAT (≤ 300:
 period +10 %, sway −25 %; trained to 1000: +7 %, −33 %); released fails at any K (tears even at 240), the no-DAT
 candidate at +18 %. tri_ke 3000: nothing is usable; every jump run tears from ~4.0 s for every network up to
-K = 240, the swing is ≥ 27 % slow. Training to tri_ke 1000 buys little over ≤ 300. Real-fabric stiffness needs
-more than this design (CODE.md "What limits convergence": conditioning at every scale).
+K = 240, the swing is ≥ 27 % slow. Training to tri_ke 1000 buys little over ≤ 300, a third network level too
+("Two-level network"). What the swing lacks is its rigid motion, which has a closed form ("What limits
+convergence", `rollout`); the jump at 3000 tears at any K, which that does not address.
 `bench/stiff_scenes.py`'s own crossings count no longer matches `bench/crossings.py` (stitched seams): unfixed.
 
 ### The full stack in the scenes (`bench/stack_scenes.py`; `out/eval/stack-scenes-report.md`, videos `out/stack/`)
@@ -842,7 +888,8 @@ newton-neural PR (reference only): matched 5-layer sphere 4.8–7.1 ms/step vs 2
   on `squishy-ball` the tentacles never settle (extrapolated start). `teapot-random` diverges at K ≤ 12 for any
   network and start.
 - Stiff pinned cloth gains energy (step scale climbs to its DAT bound): the stiff swing fails for every network to
-  K = 60; worse under BDF2. tri_ke 1000 is out of reach at K ≤ 15 for any oracle short of Newton.
+  K = 60; worse under BDF2. tri_ke 1000–3000: free cloth is 35–90 % slow at K = 15 for want of its rigid motion
+  (an oracle that adds it is within 3 %; not built), cloth in contact is not reachable by any coarse oracle.
 - Step-scale stall at the floor for depth-2 networks (also trained with the barrier).
 - First step after rest is under-solved by default (the scale climbs back at +1 per iteration; two-level worse);
   `solver.scale_raise` fixes it but is opt-in: single landing / sliding cases get worse at K ≤ 8.

@@ -2,6 +2,7 @@
 
     residual_anatomy.py states                      # once: saved states (1M network, K = 30, graph path)
     residual_anatomy.py anatomy|curves|reach|folds|oracles|loop|once|probe [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
+    residual_anatomy.py rollout --stiffness 1000 --ks 15 --variants plain,T16,T4 [--weights CKPT] [--tag=-T]
 
 Scenes: `drape` (a 51x51 sheet falling onto the sphere), `cap` (a small sheet on top of the sphere: contact and
 friction, no folds) and `swing` (a sheet pinned at two corners: no contact), at tri_ke 10 / 100 / 1000 with
@@ -23,6 +24,8 @@ test (the network's own history), and then taken apart:
            from the engine's float32 gradient (`-probe`, no Hessian).
   probe    the probed coarse matrix against the exact one by probe step; gradient evaluations per rebuild, also
            on example scenes (--scenes).
+  rollout  a whole stiff swing with exact coarse corrections on one or several levels before every iteration:
+           period, sway, energy.
 
 x* and all residuals come from `Mirror`, a float64 copy of the step's incremental potential built from the
 engine's own tensors and checked against the engine's float32 gradient at every measured step (the difference is
@@ -302,18 +305,20 @@ def shift(sim, state, control, displacement):
     state.candidate = solver._truncate(state, solver.constrain(state.candidate + displacement.float(), control)).detach()
 
 
-def iterate(sim, state, control, K, rescale=None, correct=None, correct_once=False, log=None):
+def iterate(sim, state, control, K, rescale=None, correct=None, correct_once=False, log=None, seen=True):
     """K network iterations as in the eager `Solver.step`; returns the iterates (K + 1, N, 3) float64.
     `rescale(state, update, history) -> (update, history)` replaces the network's step. `correct(state)` returns
     a displacement applied before every network iteration (`correct_once`: before the first only), so the step
-    ends with a network iteration; the network sees its own update plus the correction as its last update.
+    ends with a network iteration; the network sees its own update plus the correction as its last update, or
+    with `seen` off its own update only (networks trained on the solver we run read a last move of many step
+    scales as "too far" and take their scale to the floor).
     `log`: a list that gets, per iteration, (log step scale per axis, rms of the network's update, rms of what
     DAT let through, the engine's float32 gradient)."""
     solver, xs = sim.solver, [state.candidate.double()]
     for k in range(K):
         if correct is not None and not (k and correct_once):
             shift(sim, state, control, correct(state))
-            if k:
+            if k and seen:
                 state.history = History(state.history.last_gradient, (state.candidate - before)[None],
                                         state.history.log_scale)
         inputs = solver.network_inputs(state, state.candidate.detach())
@@ -828,20 +833,96 @@ def run_oracles(args):
     return rows
 
 
+def levels_of(label):
+    """"T4+R16" -> [("T", 4), ("R", 16)]: coarse levels. T / R: bilinear nodes that many h apart which move / move
+    and turn (`coarse_basis`). N: the network's own coarse level of that number (`network_basis`)."""
+    return [(level[0], int(level[1:])) for level in label.split("+")]
+
+
+def network_basis(sim, level):
+    """(3N, 3m): what a network coarse level can add to the vertices, a move per node. `level` 1: the two-level
+    network's (`CoarseLevel`: nodes 4 edges apart, a node's value to its vertices, two neighbor means); 2: of a
+    level on top of it built the same way (clusters of the first level's nodes, ~16 edges; the third level that
+    was tried, CODE.md), its values passed down through the first."""
+    from nedo.nn.network import MeshGraph, clusters
+    model, nodes = sim.model, len(sim.model.rest)
+    loops = torch.arange(nodes, device=DEV).expand(2, -1)
+    edges, graphs = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1), []
+    for _ in range(level):
+        graph = MeshGraph.build(edges, nodes)
+        owner, edges = clusters(edges, nodes, 4)
+        nodes = int(owner.max()) + 1
+        graphs.append((graph, owner))
+    P = torch.eye(nodes, dtype=torch.float64, device=DEV)
+    for graph, owner in reversed(graphs):
+        P = graph.neighbor_mean(graph.neighbor_mean(P[owner]))
+    P[model.pinned] = 0.0
+    return torch.kron(P, torch.eye(3, dtype=torch.float64, device=DEV))
+
+
+def rigid_basis(model, x):
+    """(3N, k <= 6): the rigid motions of the whole mesh at x (moves, turns about the centre of mass) that leave
+    the pinned vertices where they are (two pins: the turn about the line through them)."""
+    eye = torch.eye(3, dtype=torch.float64, device=DEV)
+    mass = model.vertex_mass.double()
+    arm = x - (mass[:, None] * x).sum(0) / mass.sum()
+    turns = torch.linalg.cross(eye[None].expand(len(x), 3, 3), arm[:, None, :].expand(-1, 3, -1))  # (N, axis, xyz)
+    modes = torch.cat((eye[None].expand(len(x), 3, 3), turns), dim=1).mT  # (N, xyz, 6)
+    held = modes[model.pinned].reshape(-1, 6)
+    if len(held):
+        _, values, vectors = torch.linalg.svd(held)
+        modes = modes @ vectors[int((values > 1e-9 * values.max()).sum()):].T
+    return modes.reshape(3 * len(x), -1)
+
+
+def coarse_steps(sim, mirror, levels, x, blocks=False):
+    """A `CoarseStep` per level of `levels`, with the Hessian and the bases at x. `blocks`: T and R levels without
+    coupling between nodes. Besides `levels_of`'s kinds: G, the mesh's rigid motions (`rigid_basis`), and M, the
+    same with the mass matrix over dt^2 in place of the Hessian (a rigid motion costs no elastic energy): the
+    step's net force and torque moving the mesh as a rigid body, which needs no Hessian."""
+    H = mirror.hessian(x, mirror.load(x), project=True)
+    steps = []
+    for kind, number in levels:
+        if kind == "N":
+            P = network_basis(sim, number)
+            steps.append(CoarseStep.of(P, P.T @ H @ P))
+        elif kind in "GM":
+            P = rigid_basis(sim.model, x)
+            inertia = (mirror.mass / mirror.h ** 2).repeat_interleave(3)[:, None]
+            steps.append(CoarseStep.of(P, P.T @ H @ P if kind == "G" else P.T @ (inertia * P)))
+        else:
+            steps.append(CoarseStep(sim, H, x, number, kind == "R", blocks))
+    return steps
+
+
+def galerkin(sim, mirror, levels, steps=None):
+    """`correct` for `iterate`: exact Galerkin corrections on `levels`, one after the other, each from the
+    gradient where the one before left the cloth. Hessian and bases at the current iterate, or the given `steps`
+    (`coarse_steps` at a step's start guess, or of an earlier step)."""
+    def correct(state):
+        x = moved = state.candidate.double()
+        for step in steps or coarse_steps(sim, mirror, levels, x):
+            moved = moved + step(mirror, moved)
+        return moved - x
+
+    return correct
+
+
 def run_loop(args):
     """Closed loop, motion cases: an oracle kept on for BURN_IN + 1 consecutive steps from the saved state, so
     that what it gains feeds the next step's start as in a rollout (`oracles` changes one step only, after a
-    burn-in with the plain network). Per variant: the residual of every step, and the last step's error."""
-    variants = {"plain": (None, False), "coarse4": (4, False), "extrapolated": (None, True), "both": (4, True)}
-    variants = {label: variants[label] for label in args.variants}
+    burn-in with the plain network). Per variant: the residual of every step, and the last step's error.
+    Variants: plain, coarse4, extrapolated, both, or levels as `levels_of` reads them (T16, T4+T16, R16)."""
+    variants = {"plain": (None, False), "coarse4": ("T4", False), "extrapolated": (None, True), "both": ("T4", True)}
+    variants = {label: variants.get(label, (label, False)) for label in args.variants}
     rows = []
     for name, sim, snap, modes in each_case(args):
         if name.endswith(("rest", "kick")):
             continue
         free = ~sim.model.pinned[:, None]
-        for K in (5, 8, 15):
+        for K in args.ks:
             row = {"case": name, "K": K}
-            for label, (factor, extrapolate) in variants.items():
+            for label, (levels, extrapolate) in variants.items():
                 ev.restore(sim, snap)
                 sim.solver.config = replace(sim.solver.config, iterations=K)
                 residuals = []
@@ -854,8 +935,8 @@ def run_loop(args):
                         check_mirror(sim, state, mirror)
                         if extrapolate:
                             walk(sim.solver, state, state.inertial + sim.dt * acceleration * free)
-                        correct = coarse_correction(sim, mirror, factor) if factor else None
-                        xs = iterate(sim, state, control, K, correct=correct)
+                        correct = galerkin(sim, mirror, levels_of(levels)) if levels else None
+                        xs = iterate(sim, state, control, K, correct=correct, seen=not args.unseen)
                         check_mirror(sim, state, mirror)
                         residuals.append(mirror.residual(xs[-1]))
                         sim.solver.finish(state)
@@ -929,10 +1010,12 @@ class CoarseStep:
         self.inverse = (vectors[:, keep] / values[keep]) @ vectors[:, keep].T
         self.unknowns = int(keep.sum())
 
+    searched = True  # off: the correction is taken whole, without the backtracking on the energy
+
     def __call__(self, mirror, x):
         load, g = mirror.load(x), mirror.gradient(x)
         step = (self.P @ (self.inverse @ (self.P.T @ -g.flatten()))).view(-1, 3)
-        return mirror.search(x, step, load, g) * step
+        return mirror.search(x, step, load, g) * step if self.searched else step
 
 
 def element_adjacency(n, cells):
@@ -1077,6 +1160,69 @@ def run_once(args):
     return rows
 
 
+def run_rollout(args):
+    """What a viewer would see if coarse levels were exact: the stiff-fabric swing of `bench/stiff_scenes.py`
+    (41 x 41 sheet hung from two corners, released flat) run for --seconds at K iterations with the Galerkin
+    corrections of `levels_of(variant)` before every network iteration (Hessian and bases from each step's start
+    guess), or `plain`. Variant suffixes: -once (before the step's first iteration only), -lagN (Hessian and bases
+    rebuilt every Nth step), -blocks (no coupling between nodes), -raw (corrections taken whole, no backtracking
+    on the energy: what an engine without a line search would do). Per run its period, return heights, sway and
+    energy rises
+    (`stiff_scenes.swing_metrics`: compare with the K = 240 reference of out/eval/stiffer-report.md) and the
+    largest edge stretch."""
+    import numpy as np
+    import stiff_scenes as S
+    rows = []
+    for ke in STIFFNESS:
+        for K in args.ks:
+            for label in args.variants:
+                plan, cfg, built = load_plan_and_scene(
+                    ROOT / "examples/configs/jelly.yaml", DEV,
+                    [*S.overrides("swing", ke, K), f"scene.duration={args.seconds}", "solver.cuda_graph=false"])
+                sim = Simulation(plan, cfg, built, args.weights)
+                mass, frames, started = sim.model.vertex_mass.double(), [], time.monotonic()
+                levels, *options = label.split("-")
+                lag = next((int(option[3:]) for option in options if option.startswith("lag")), 1)
+                for _ in range(round(args.seconds / sim.dt)):
+                    state, control = sim.state, next_control(sim)
+                    sim.solver.prepare(state, control)
+                    mirror, correct = Mirror(sim, state), None
+                    if label != "plain":
+                        if state.frame % lag == 0:
+                            steps = coarse_steps(sim, mirror, levels_of(levels), state.candidate.double(),
+                                                 "blocks" in options)
+                            for step in steps:
+                                step.searched = "raw" not in options
+                        correct = galerkin(sim, mirror, None, steps)
+                    iterate(sim, state, control, K, correct=correct, correct_once="once" in options,
+                            seen=not args.unseen)
+                    sim.solver.finish(state)
+                    sim.body = sim._scheduled_body = control.body_next
+                    if state.frame % plan["save_stride"] == 0:
+                        x, v = state.positions.double(), state.velocity.double()
+                        terms = mirror.terms(x)
+                        ratio = sim.model.edge_ratios(state.positions)
+                        frames.append({"t": state.frame * sim.dt, "ke": 0.5 * float((mass * v.square().sum(1)).sum()),
+                                       "pe": float(terms[1:].sum()), "gravity": float(terms[1]),
+                                       "com": ((mass[:, None] * x).sum(0) / mass.sum()).tolist(),
+                                       "ymin": float(x[:, 1].min()), "ymax": float(x[:, 1].max()),
+                                       "s99": float(ratio.quantile(0.99)), "smax": float(ratio.max())})
+                        if not math.isfinite(frames[-1]["ke"]):
+                            break
+                f = {key: np.array([frame[key] for frame in frames]) for key in frames[0]}
+                rise, rises = S.energy_rises(f, "swing", abs(float(f["gravity"][0])))
+                row = {"ke": ke, "K": K, "variant": label, "steps": sim.state.frame, **S.swing_metrics(f),
+                       "E_rise": rise, "E_rises": rises, "s99": float(f["s99"].max()), "smax": float(f["smax"].max()),
+                       "seconds": time.monotonic() - started}
+                rows.append(row)
+                print(f"swing tri_ke {ke} K={K} {label}: period {row['period']:.3f} s, return {row['return1']:.2f} / "
+                      f"{row['return3']:.2f}, sway {row['x_amp_end']:.3f} m, energy rise {rise:.4f} ({rises} frames), "
+                      f"stretch p99 {row['s99']:.3f} max {row['smax']:.2f}, {row['seconds']:.0f} s", flush=True)
+                del sim
+                ev.cleanup()
+    return rows
+
+
 PROBE_EPSILONS = (1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)  # [m]
 
 
@@ -1157,7 +1303,10 @@ def main():
     global STIFFNESS, PROBE_EPS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop", "once",
-                                          "probe"])
+                                          "probe", "rollout"])
+    p.add_argument("--seconds", type=float, default=6.0, help="of `rollout`")
+    p.add_argument("--unseen", action="store_true",
+                   help="of `loop` and `rollout`: the network is not shown the corrections (`iterate`'s `seen`)")
     p.add_argument("--weights", type=Path, default=WEIGHTS)
     p.add_argument("--cases", type=lambda s: tuple(s.split(",")),
                    help="case names or their beginnings, e.g. swing,cap-100- (cap-100 also selects cap-1000-...)")
@@ -1165,7 +1314,8 @@ def main():
     p.add_argument("--variants", type=lambda s: s.split(","),
                    help="of `loop` (default plain,coarse4,extrapolated,both) and `once` (default plain,every4, "
                         "T4,R4,T8,R8,T16,R16 and their -lagged)")
-    p.add_argument("--ks", type=lambda s: tuple(int(k) for k in s.split(",")), default=(5, 8, 15), help="of `once`")
+    p.add_argument("--ks", type=lambda s: tuple(int(k) for k in s.split(",")), default=(5, 8, 15),
+                   help="of `loop`, `once` and `rollout`")
     p.add_argument("--probe-eps", type=float, default=PROBE_EPS, help="[m] probe step of `once`'s -probe variants")
     p.add_argument("--scenes", type=lambda s: s.split(","), default=["sphere", "crumple", "trampoline", "two-layers"],
                    help="of `probe`: example scenes to count gradient evaluations per rebuild on")
@@ -1175,6 +1325,7 @@ def main():
     STIFFNESS, PROBE_EPS = args.stiffness, args.probe_eps
     if args.variants is None:
         args.variants = (["plain", "coarse4", "extrapolated", "both"] if args.experiment == "loop" else
+                         ["plain", "T16", "T4"] if args.experiment == "rollout" else
                          ["plain", "every4", *(f"{t}{f}{h}" for h in ("", "-lagged") for f in (4, 8, 16) for t in "TR")])
     gc.disable()  # see eval_network.cleanup
     torch.set_grad_enabled(False)
@@ -1183,7 +1334,8 @@ def main():
         make_states(args.weights)
         return
     rows = {"anatomy": run_anatomy, "curves": run_curves, "folds": run_folds, "reach": run_reach,
-            "oracles": run_oracles, "loop": run_loop, "once": run_once, "probe": run_probe}[args.experiment](args)
+            "oracles": run_oracles, "loop": run_loop, "once": run_once, "probe": run_probe,
+            "rollout": run_rollout}[args.experiment](args)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.experiment}{args.tag}.json").write_text(json.dumps(
         {"weights": str(args.weights), "code": ev.git_head(), "rows": rows}, indent=1))

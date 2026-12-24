@@ -45,8 +45,19 @@ Where things stand:
   rest and stall unchanged. Not the default: one step row per network gets 6–26 % worse beyond noise at K = 5–8
   (a raise that overshoots is not repaired in so few iterations: 5-sheet impact, first touch, 40° slide); nothing
   worse at K ≥ 15. Decide: default on, or per scene at K ≥ 15; or bound the raise where DAT shortened the last move.
+- [ ] **Rigid-motion correction in the engine** (the next step towards real-fabric stiffness; no network):
+  before the network iterations, move each connected part (optimizer group) as a rigid body by what the
+  step's net force and torque ask for: inertia over dt² as the matrix, the motions its pins allow as the basis.
+  Sums over vertices and a 6 × 6 solve per part, no Hessian, no line search. An oracle doing exactly that
+  makes the tri_ke 1000 and 3000 swing 1–3 % slow instead of 35–170 % at K = 8–15 (CODE.md "What limits
+  convergence", `rollout`; an exact 16 h level is no better). Before every iteration: once per step leaves
+  +11–19 %. Open before building: colliders and cloth-cloth contact in the way (the oracle passes the move
+  through DAT; untested in contact), parts with one pin or none, several parts, energy (the oracle's swing is
+  less damped than the converged one, sway +4–21 %, and gains a little energy at 3000 K = 8), per cluster
+  instead of per part (needs the couplings between clusters, i.e. stiffness: not free).
 - [ ] **What the network still gets wrong**, any architecture: the stiff swing (energy gain to K = 60); K = 5 (can,
-  slide); tri_ke 1000 (needs a fine level that smooths at κ of thousands, or more levels); stiff folds at rest
+  slide); tri_ke 1000–3000 (free cloth: its rigid motion, above; in contact no coarse oracle reaches it; a
+  third network level, ~16 edges, was built and dropped: it does not learn the solve); stiff folds at rest
   plateau at ~1 vertex weight. Depth 2 stalls at the step-scale floor even trained with the barrier, and also
   when trained from scratch with a straight-through floor and episodes started at the floor
   (`train-1m-d2-floorfix*`, slide still zero at K ≥ 8): dropped.
@@ -66,8 +77,9 @@ Where things stand:
   `--set solver.filter_rings=1`, rankings as on the frozen rings 2); open: kick (on 2), step time of the switch
   alone on GPU 1, `rest_exclusion_radius` limited to near neighbours. Training on 1
   (`train_coarse_stiff_1m_solver_dat_r1.yaml`) is worse than its rings-2 twin also scored on 1: keep training on 2.
-- [ ] **Model validity**: realistic (10–1000× stiffer) fabric needs a network trained for it (the candidate covers
-  tri_ke ≤ 300 at K = 15; if it becomes the default, stiffen the example scenes; `swing-stiff` exists); stiff bending and
+- [ ] **Model validity**: realistic (10–1000× stiffer) fabric: the candidate covers tri_ke ≤ 300 at K = 15 (if it
+  becomes the default, stiffen the example scenes; `swing-stiff` exists), beyond that see the rigid-motion
+  correction; garments at tri_ke 3000 tear at any K (contact, not looked into); stiff bending and
   plates; per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; unstructured meshes
   for isotropic bending.
 - [ ] **Rest**: collider contact under rotation (turntable creep); deep stacks at K = 15; a sheet on a fully pinned
