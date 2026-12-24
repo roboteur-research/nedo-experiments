@@ -657,20 +657,37 @@ BARRIER_YIELD = 2.0  # edge length over rest length beyond which the barrier let
 
 @wp.kernel
 def mark_let_go(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
-                cloth: wp.array[wp.uint8], limit: float, exempt: wp.array[wp.uint8]):
-    """exempt[v] = 1 for both vertices of every cloth edge longer than `limit` rest lengths: the barrier lets them
-    go for the step.
-    A hand that moves 10 mm per step into a skirt is followed by the vertices it pushes but, at 5 iterations, not
-    by the cloth around them: that stretches until the hand is hooked into it. Held regardless, 4-13 thousand of
-    `ballet`'s edges were beyond 2 rest lengths at once in 8 of 8 runs; let go at 2, 200-630. Let go, the penalty
-    alone lets the cloth back through, as it always did.
+                cloth: wp.array[wp.uint8], limit: float,
+                points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], through: int,
+                exempt: wp.array[wp.uint8]):
+    """exempt[v] = 1 for both vertices of every cloth edge that is longer than `limit` rest lengths or, with
+    `through` != 0, that a collider has got through: the barrier lets them go for the step.
+    The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices (fingers
+    through a skirt). Held on both sides of it the cloth stays caught and is stretched (ballet: 1 run in 16 ended
+    with 680 edges beyond 2 rest lengths; two layers on a dancer: one edge 125 times). Let go, the penalty alone
+    lets them back through, as it always did.
+    "Got through": the two ends have contact planes of one collider component that face away from each other
+    (normals more than 120 degrees apart: not the two faces at a box's edge, where cloth lies around a corner),
+    and each end is behind the other's plane, so that part of the collider lies between them. With the pairs of
+    `edge_planes` (`solver.barrier_pairs`) such edges are held off the part instead, and `through` is 0.
+    The stretch rule stays with them: a hand that moves 10 mm per step into a skirt is followed by the vertices it
+    pushes but, at 5 iterations, not by the cloth around them; held regardless, 4-13 thousand of `ballet`'s edges
+    were beyond 2 rest lengths at once in 8 of 8 runs.
     `cloth[v]` != 0: v is a vertex of the cloth. Solids are not let go: nothing gets through them, and a corner
     hitting a soft ball stretches its surface beyond the limit."""
     e = wp.tid()
     a, b = int(edges[e, 0]), int(edges[e, 1])
     if cloth[a] == wp.uint8(0) or cloth[b] == wp.uint8(0):
         return
-    if wp.length(positions[b] - positions[a]) > limit * rest_length[e]:
+    xa, xb = positions[a], positions[b]
+    go = int(wp.length(xb - xa) > limit * rest_length[e])
+    if through != 0:
+        for shape in range(points.shape[1]):
+            na, nb = normals[a, shape], normals[b, shape]
+            if (wp.dot(na, nb) < -0.5 and wp.dot(xb - points[a, shape], na) < 0.0
+                    and wp.dot(xa - points[b, shape], nb) < 0.0):
+                go = 1
+    if go != 0:
         exempt[a] = wp.uint8(1)
         exempt[b] = wp.uint8(1)
 
@@ -780,7 +797,9 @@ class ColliderFeatures:
 def collider_frames(next: wp.array[wp.vec3], collider: ColliderFeatures, sharp: float, pointed_limit: float):
     """Once per step, for collider edge k and collider vertex k: whether a cloth edge or face can be held by it
     (`sharp`, `pointed_limit`: the cosines `PAIR_SHARP`, `PAIR_POINTED`), and its frame at the collider's pose `next`
-    (`ColliderFeatures`)."""
+    (`ColliderFeatures`). Edges and corners inside another component count like any other (a gripper finger made
+    of overlapping boxes has a third of its edges inside the next box; leaving those out changed nothing in
+    `franka`)."""
     k = wp.tid()
     if k < collider.edges.shape[0]:
         c1 = next[collider.edges[k, 0]]
@@ -1380,6 +1399,11 @@ def hold_outside_planes(source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
       as in `edge_planes`) and written to `pairs.normals`. Every vertex of the pair lays the same plane, so the
       edge or face is moved out as a whole. This set is not convex: where DAT shortens the move of one end only,
       the pair can end short of the gap, and is put right at the next hold.
+    A pair's plane moves a vertex only as far as its planes of the other components that face the other way leave
+    room: cloth pressed between two parts (a gripper's finger and the table, its two pads) cannot satisfy both, and
+    pushed by the pair into the other part's gap and back out by that part's plane it went sideways by the pair's
+    tilt at every hold, the pair's plane turning with it (`franka`: a vertex 7 mm in a step, edges at 3-9 rest
+    lengths; planes per component are parallel there and do not do this).
     Applied to what the solver proposes, before DAT."""
     i = wp.tid()
     if exempt[i] != wp.uint8(0):
@@ -1411,6 +1435,16 @@ def hold_outside_planes(source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                 normal = pairs.normals[i, slot]
                 depth = gap - wp.dot(held - pairs.points[i, slot], normal)
                 if depth > 0.0:
+                    # no farther than the planes of the other components that face this one leave room (see above)
+                    for shape in range(shapes):
+                        if shape != pairs.component[i, slot]:
+                            found, point, facing, _motion = rim_plane(i, shape, held, pairs)
+                            if not found:
+                                point = points[i, shape]
+                                facing = normals[i, shape]
+                            against = -wp.dot(normal, facing)
+                            if against > 0.0:
+                                depth = wp.min(depth, wp.max(wp.dot(held - point, facing) - gap, 0.0) / against)
                     held += depth * normal
             for shape in range(shapes):
                 found, point, normal, _motion = rim_plane(i, shape, held, pairs)

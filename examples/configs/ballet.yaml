@@ -15,5 +15,8 @@ solver:
   # no contact for the slivers that touch their neighbours one ring apart in the rest shape (CODE.md "Self-contact
   # between near neighbours")
   rest_exclusion_radius: 0.002
+  # hands and feet are thinner than the skirt's cells: its edges are held off their edges too (CODE.md "Collider
+  # barrier"; 8 runs each: ends with cloth caught on a hand 6 -> 1, torn 6 -> 2)
+  barrier_pairs: true
 save_stride: 10
 check_stride: 60

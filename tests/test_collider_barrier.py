@@ -131,24 +131,47 @@ def test_thin_moving_plate_takes_the_sheet_along():
 
 
 def test_rigid_plate_is_caught_by_a_sheet():
-    """A 5 mm MuJoCo plate dropped flat from 0.45 m onto a border-pinned sheet (it hits at 2 m/s, more than its
-    thickness per step) is caught and thrown back, at 0.2 and at 1 kg; the sheet stays under it. It used to fall
-    through to the ground; with the barrier for vertices alone the 0.2 kg plate was caught, with its rim through
-    144-236 of the sheet's edges, and the 1 kg plate went through.
+    """A 5 mm, 0.2 kg MuJoCo plate dropped flat onto a border-pinned sheet at 2 m/s (it moves more than its
+    thickness per step) is caught and thrown back. It used to fall through to the ground."""
+    mjcf = ('<mujoco><worldbody><geom type="plane" size="1.5 1.5 0.1" zaxis="0 1 0"/>'
+            '<body pos="0 0.45 0"><joint type="slide" axis="0 1 0"/>'
+            '<geom type="box" size="0.05 0.0025 0.05" density="4000"/></body></worldbody></mujoco>')
+    sim = _sheet_sim(15, height=0.25, config="trampoline", overrides=[
+        "scene.side=0.4", "scene.resolution=41", "scene.ground=false", f"rigid.mjcf={yaml.safe_dump(mjcf)}"])
+    heights = []
+    for _ in range(300):
+        sim.advance(1)
+        plate = torch.as_tensor(sim.rigid.data.xpos[1], dtype=torch.float32, device=DEV)
+        local = sim.state.positions - plate
+        under = (local[:, 0].abs() < 0.045) & (local[:, 2].abs() < 0.045)
+        assert float(local[under, 1].max()) < -0.0025, float(local[under, 1].max())  # below its bottom face
+        heights.append(float(plate[1]))
+    assert min(heights) > 0.1, min(heights)
+    peaks = [heights[i] for i in range(1, len(heights) - 1) if heights[i - 1] <= heights[i] > heights[i + 1]]
+    # Thrown back to about where it was dropped from: first rebound 0.444-0.450 m in 6 runs (the sheet is a
+    # nearly lossless spring for it).
+    assert peaks and 0.42 < max(peaks) < 0.46, peaks
+
+
+def test_rigid_plate_is_caught_by_a_sheet_with_pairs():
+    """With `solver.barrier_pairs`: a 5 mm MuJoCo plate dropped flat from 0.45 m onto a border-pinned sheet (it
+    hits at 2 m/s, more than its thickness per step) is caught and thrown back, at 0.2 and at 1 kg; the sheet
+    stays under it. With the barrier for vertices alone the 0.2 kg plate is caught with its rim through 144-236
+    of the sheet's edges, and the 1 kg plate goes through.
     Crossings with its rim now (sheet edges through the plate's triangles + plate edges through the sheet's): 0.2
-    kg none in 3 runs of 4, 12 for a few frames in the 4th (cloth past the rim farther than `PAIR_REACH` in one
-    step; it is put back); 1 kg 8-22 around the lowest point in every run, where the sheet is at 2.2-2.7 rest
-    lengths and so let go.
+    kg none in any frame looked at (12 runs of 12); 1 kg 13-52 around the lowest point in every run (14 runs),
+    where the sheet is at 2.1-3.1 rest lengths and so let go.
     It comes back lower than it was dropped, and lower every time: the sheet turns around the rim under load, with
-    friction (0.2 kg: first rebound 0.34-0.40 m; with the plane per vertex laid once per step beside the rim,
-    0.44-0.48 and higher at the second rebound). Without friction (not asserted) 0.41-0.47: up to 9 % more than
-    the drop onto the sheet gives; the vertex barrier alone gave 0.443-0.445."""
+    friction (first rebound at 0.2 kg 0.34-0.42 m, at 1 kg 0.34-0.447; with the plane per vertex laid once per
+    step beside the rim, 0.44-0.48 and higher at the second rebound). Without friction (not asserted) 0.41-0.47:
+    up to 9 % more than the drop onto the sheet gives; the vertex barrier alone gave 0.443-0.445."""
     for mass, lowest in ((0.2, 0.13), (1.0, 0.05)):
         mjcf = ('<mujoco><worldbody><geom type="plane" size="1.5 1.5 0.1" zaxis="0 1 0"/>'
                 '<body pos="0 0.45 0"><joint type="slide" axis="0 1 0"/>'
                 f'<geom type="box" size="0.05 0.0025 0.05" density="{mass / 5e-5}"/></body></worldbody></mujoco>')
         sim = _sheet_sim(15, height=0.25, config="trampoline", overrides=[
-            "scene.side=0.4", "scene.resolution=41", "scene.ground=false", f"rigid.mjcf={yaml.safe_dump(mjcf)}"])
+            "scene.side=0.4", "scene.resolution=41", "scene.ground=false", f"rigid.mjcf={yaml.safe_dump(mjcf)}",
+            *PAIRS])
         heights, cut = [], 0
         for step in range(450):
             sim.advance(1)
@@ -160,9 +183,11 @@ def test_rigid_plate_is_caught_by_a_sheet():
             if step % 3 == 0 and heights[-1] < 0.27:
                 cut = max(cut, _cuts(sim))
         assert min(heights) > lowest, (mass, min(heights))
-        peaks = [heights[i] for i in range(1, len(heights) - 1) if heights[i - 1] <= heights[i] > heights[i + 1]]
-        assert len(peaks) >= 2 and 0.3 < peaks[0] < 0.45 and peaks[1] < peaks[0], (mass, peaks)
-        assert cut < 40, (mass, cut)
+        peaks = [heights[i] for i in range(20, len(heights) - 20)  # (the highest within 20 steps either way)
+                 if heights[i] == max(heights[i - 20:i + 21]) and heights[i] > heights[i - 1]]
+        highest = 0.45 if mass < 1.0 else 0.46
+        assert len(peaks) >= 2 and 0.3 < peaks[0] < highest and peaks[1] < peaks[0], (mass, peaks)
+        assert cut == 0 if mass < 1.0 else cut < 80, (mass, cut)
 
 
 def test_barrier_load_is_in_the_wrench():
@@ -201,13 +226,55 @@ def test_barrier_load_has_friction():
     assert float((sim.state.positions @ normal).min()) > 0.0
 
 
+def test_barrier_lets_go_of_cloth_a_collider_got_through():
+    """The ends of a cloth edge that has a collider part between them, or that is stretched beyond twice its rest
+    length, are exempt for the step, like pins: cloth is not held on both sides of what got through it. Not
+    solids."""
+    def exempt(sim, positions):
+        planes = sim.solver.body_query.query(positions, sim.body, sim.body)
+        sim.solver.mark_exempt(positions, planes)
+        return sim.solver._exempt
+
+    rest, tets = _cuboid_tets(2, 2, 2, 0.05)
+    sim = _tet_sim(rest + [0.0, 0.01, 0.0], tets, _plate(0.5, 3.0), 15)
+    positions = sim.state.positions.clone()
+    positions[sim.model.edges[0, 1]] += 5.0 * (positions[sim.model.edges[0, 1]] - positions[sim.model.edges[0, 0]])
+    assert not exempt(sim, positions).any()
+
+    vertices, faces = _plate(0.005)
+    sim = _sheet_sim(15, height=0.004, collider=(faces, lambda _t: vertices))
+    edges, start = sim.model.edges, sim.state.positions
+    assert not exempt(sim, start).any()
+
+    def ends(mask):
+        expected = torch.zeros_like(sim.solver._exempt)
+        expected[edges[mask].flatten()] = 1
+        return expected
+
+    positions = start.clone()
+    edge = edges[100]
+    positions[edge[1]] += 2.5 * (positions[edge[1]] - positions[edge[0]])  # 3.5 rest lengths
+    assert torch.equal(exempt(sim, positions), ends(sim.model.edge_ratios(positions) > 2.0))
+    assert bool(sim.solver._exempt[edge].all())
+
+    positions = start.clone()
+    vertex = edges[100, 0]
+    positions[vertex, 1] = -0.009  # 4 mm under the 5 mm plate: its edges pass through it, at 1.4-1.7 rest lengths
+    assert float(sim.model.edge_ratios(positions).max()) < 2.0
+    assert torch.equal(exempt(sim, positions), ends((edges == vertex).any(1)))
+
+
+PAIRS = ["solver.barrier_pairs=true"]  # the tests below: edges on collider edges, faces on collider corners
+
+
 def test_sheet_hangs_on_a_thin_rod():
     """A 4 mm rod between two rows of a sheet's vertices (1 cm cells): no vertex ever meets one of its faces, the
     edges across it have to hold the sheet. Dropped on it (landing at 0.8 m/s) or thrown at it at 2 m/s (7 mm per
     step, more than the rod is thick) the sheet went through, with 82 edges cut on the way."""
     for iterations, speed in ((15, 0.0), (8, 2.0)):
         vertices, faces = _box([0.004, 0.004, 0.3], [0.005, -0.002, 0.0])
-        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices))
+        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices),
+                         overrides=PAIRS)
         for step in range(150):
             sim.advance(1)
             assert _cuts(sim) == 0, (iterations, speed, step)
@@ -221,7 +288,7 @@ def test_thin_blade_lifts_the_sheet():
     vertices, faces = _box([0.005, 0.1, 0.3], [0.005, -0.05, 0.0])
     for iterations, speed in ((15, 0.5), (8, 2.0)):
         top = lambda t: min(speed * t, 0.1)
-        sim = _sheet_sim(iterations, height=0.03,
+        sim = _sheet_sim(iterations, height=0.03, overrides=PAIRS,
                          collider=(faces, lambda t: vertices + vertices.new_tensor([0.0, top(t), 0.0])))
         for step in range(1, round(0.1 / speed / DT) + 60):
             sim.advance(1)
@@ -237,7 +304,8 @@ def test_cube_corner_does_not_pierce_a_sheet():
     upright = trimesh.geometry.align_vectors([1, 1, 1], [0, 1, 0])
     vertices, faces = _box([0.06, 0.06, 0.06], [0.0033, -0.03 * 3 ** 0.5, 0.0033], upright)
     for iterations, speed in ((15, 0.0), (15, 2.0), (8, 2.0)):
-        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices))
+        sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices),
+                         overrides=PAIRS)
         for step in range(150):
             sim.advance(1)
             assert _cuts(sim) == 0, (iterations, speed, step)
@@ -252,7 +320,7 @@ def test_pairs_are_listed_on_this_side_of_a_thin_plate_only():
     vertices, faces = _box([0.005, 0.005, 0.3], [0.005, -0.0025, 0.0])
     for height, side in ((0.001, 0.0), (-0.006, -0.005)):
         sim = _sheet_sim(15, height=height, collider=(faces, lambda _t: vertices),
-                         overrides=["physics.gravity=0.0"])
+                         overrides=["physics.gravity=0.0", *PAIRS])
         sim.advance(1)
         pairs = sim.solver.pair_plane_tensors
         listed = torch.arange(pairs["points"].shape[1], device=DEV)[None] < pairs["count"][:, None]

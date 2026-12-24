@@ -17,6 +17,7 @@ physics:
 solver:
   iterations: 15
   query_radius: 0.005
+  barrier_pairs: true  # the box's edges and corners no longer cut the sheet (CODE.md "Collider barrier")
 save_stride: 5
 check_stride: 60
 rigid:

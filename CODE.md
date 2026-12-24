@@ -105,8 +105,14 @@ penalty layer in front is unchanged, so resting cloth never meets it. Plain solv
   (else held loads own its gradient normalisation and the rest goes unsolved) and kept in `Energy.barrier_load`,
   which counts, one iteration late, in `body_wrench` and friction (`_barrier_friction`). The eval scores the
   gradient after it.
-- **Edges and corners** (`Solver.hold_start`, once per step → `PairPlanes`, ≤ `PAIR_SLOTS` = 8 per vertex). A plane
-  per vertex cannot stop a collider part thinner than a cell. `edge_planes` lists, per vertex, the pairs within
+- `Solver.mark_exempt` (per step): pins and both ends of any cloth edge a collider got through (ends' planes > 120°
+  apart and each behind the other's) or stretched beyond `BARRIER_YIELD` = 2 rest lengths are let go. Needed
+  because it is per vertex: a feature thinner than the cells gets between vertices and cloth held on both sides
+  stays caught. Solids are never exempt.
+- **Edges and corners: `solver.barrier_pairs`**, off by default (it changes the physics wherever cloth lies on a
+  sharp collider edge, and the evaluation's states and baselines are built without it); on in `ballet` and
+  `rigid-trampoline`. With it (`Solver.hold_start`, once per step → `PairPlanes`, ≤ `PAIR_SLOTS` = 8
+  per vertex) the first release rule above is off: `edge_planes` lists, per vertex, the pairs within
   reach (`PAIR_REACH` = 1 contact radius beyond the gap) that start the step apart: cloth edge × sharp convex
   collider edge (faces > 20° apart), cloth face × pointed convex collider corner (> 15°), and the vertex itself at
   a sharp edge ("rim"). `collider_frames` (per step) marks which collider edges / corners count; the search runs
@@ -122,18 +128,20 @@ penalty layer in front is unchanged, so resting cloth never meets it. Plain solv
   - Pair loads: out of the gradient with the vertex loads (`release_held` → `pairs.load`), in the wrench and in
     friction (`_pair_friction`: rate friction, no stick).
   - A pair that starts cut (segment–triangle test) is listed too and pushed back: recovery, a step late.
-- `mark_let_go` (per step, in `hold_start`): both ends of any cloth edge beyond `BARRIER_YIELD` = 2 rest lengths
-  are let go, with pins. The other release (edges a collider got through) is gone: the pairs do its job. This one
-  stays: a hand moving 10 mm/step is followed by the vertices it pushes but, at K = 5, not by the cloth around
-  them; held regardless, 4–13 thousand of ballet's edges were beyond 2× at once in 8 of 8 runs. Solids are never
-  let go.
+  - A pair moves a vertex only as far as the planes of the *other* components that face it leave room. Cloth
+    pressed between two parts (finger and table, two pads) cannot satisfy both; pushed into the other part's gap
+    and back out, it went sideways by the pair's tilt at every hold (`franka`: 7 mm in a step).
+  - The stretch release stays with pairs: a hand moving 10 mm/step is followed by the vertices it pushes but, at
+    K = 5, not by the cloth around them; held regardless, 4–13 thousand of ballet's edges were beyond 2× at once
+    in 8 of 8 runs.
 
 Off in training unless `train.barrier`; off under `JointBody` / `DeformableBody` (joint DAT is the barrier there).
 Guaranteed: a vertex of a solid, or of cloth not let go, against the plane it started the step in front of — any
-speed, any K, static / animated / MuJoCo colliders. Edge and corner pairs are **not a proof**: the planes move
-between holds and DAT shortens the held move afterwards, so a pair can end a step short; and a pair is only
-listed within reach of the start guess (cloth the solve moves farther past a thin part in one step is cut for
-that step, then put back). Rod, blade and cube corner below: nothing cut in any frame at K = 8 and 15, to 2 m/s.
+speed, any K, static / animated / MuJoCo colliders. Edge and corner pairs (`solver.barrier_pairs`) are **not a
+proof**: the planes move between holds and DAT shortens the held move afterwards, so a pair can end a step
+short; and a pair is only listed within reach of the start guess (cloth the solve moves farther past a thin part
+in one step is cut for that step, then put back). Rod, blade and cube corner below: nothing cut in any frame at
+K = 8 and 15, to 2 m/s.
 **Not covered**: cloth let go (stretched > 2×: it goes through, as before; ballet and the 1 kg plate still show
 cuts for moments); edges blunter than 20° and corners blunter than 15° (an edge sinks ≤ 0.09 of its length into
 them); more than 8 pairs per vertex; concave parts of one connected mesh (one plane per component: floor and wall
@@ -142,37 +150,45 @@ Measured (`tests/test_collider_barrier.py`): stiff ball, sheet at 10 m/s on a 5 
 sheet: through → held at 0.2 mm, K = 8–30; an 8 kg cube rests with reaction = weight to 0.01 %. Dancers' worst
 depth below the body: jump 2–26 → 0.7–2.8 mm, ballet 5.6–7.9 → 2.2–4.7, two-layers 6.7–7.3 → 1.3–5.1. Cost of
 the vertex barrier: sphere +3.1 %, crumple +7.4 %, trampoline +2.6 %, rigid-trampoline +3.2 % (a9aaa29 vs b0d1e63).
-Edges and corners, before → after (cuts = cloth edges through collider triangles + collider edges through cloth
-triangles, every frame):
+`solver.barrier_pairs` off → on (cuts = cloth edges through collider triangles + collider edges through cloth
+triangles):
 - 4 mm rod / 5 mm blade between two rows of a 1 cm sheet, to 2 m/s, K = 8 and 15: the sheet passed through (82
   edges cut on the way) → hangs on the rod / is lifted by the blade, 0 cuts.
 - Cube corner under the middle of a cell: 30–40 edges + 16–21 collider edges through at the end → 0.
-- 5 mm MuJoCo plate dropped flat from 0.45 m on a pinned sheet: 0.2 kg caught with 144–236 cuts → none in 3 runs
-  of 4, 12 for a few frames in the 4th; 1 kg went through → caught (lowest 8 cm above ground), 8–22 cuts around
-  the lowest point in every run (sheet at 2.2–2.7×, let go). Rebounds are lower than the drop and decay (0.2 kg:
-  0.34–0.40 m; vertex barrier 0.444–0.450). **Without friction** 0.41–0.47: up to 9 % more energy than the drop
-  gives (vertex barrier 0.443–0.445): the planes laid per hold do some work. Open.
-- `rigid-trampoline` (1 run each): 26 + 11 cuts by the box → 0, peak stretch 3.1 → 1.7.
-- Runs ending caught (edges beyond 2× or cuts in the last frame) / torn at some time (an edge beyond 10×), 8 runs
-  each: `ballet` 6 → 1 / 6 → 2 (most edges beyond 2× at once 195–629 → 36–160, peak stretch 8.8–30.8 → 5.2–15.3;
-  cuts for moments remain, worst frame 128 + 169 → 71 + 140: cloth let go passes the hands as before);
-  `two-layers` 0 → 0 / 1 → 0; `breakdancing` (co-sim, no barrier) 0 / 0 both. All 21 scenes complete.
-- **Worse: `franka`** (cloth in a gripper; 6 and 8 runs): peak stretch 2.1–2.4 → 2.2–8.0, stretch at the end 1.26
-  → 1.3–2.6, one run ends with 7 edges beyond 2×. It is the edge and corner pairs (all off: as before; rims off:
-  no change; without their friction: worse, peaks 6–16; without putting cut pairs back: peaks 2.4–4.8, but the
-  1 kg plate's cuts double). Not understood beyond that. `jump`: 27–69 edges beyond 2× at once instead of 11–32;
-  its rare burst (thousands of edges for 0.1 s when the body moves 14 mm/step, barrier loads ~0) is old (1 run of
-  20 before, 1 of 6 now).
+- 5 mm MuJoCo plate dropped flat from 0.45 m on a pinned sheet: 0.2 kg caught with 144–236 cuts → none in any
+  frame (12 runs of 12); 1 kg went through → caught (lowest 8 cm above ground), 13–52 cuts around the lowest
+  point in every run (sheet at 2.1–3.1×, let go). Rebounds decay (first: 0.2 kg 0.34–0.42 m, 1 kg 0.34–0.447; off
+  0.444–0.450 at 0.2 kg). **Without friction** 0.41–0.47: up to 9 % more energy than the drop gives (off
+  0.443–0.445): the planes laid per hold do some work. Open. The test asserts 0 cuts at 0.2 kg, < 80 at 1 kg.
+- **On: `rigid-trampoline`** (4 runs each): ends with 27–42 cuts by the box in every run → 0 in every run; peak
+  stretch 2.5–2.8 → 1.8–2.3.
+- **On: `ballet`** (8 and 16 runs): ends caught (edges beyond 2× or cuts in the last frame) 6 of 8 → 3 of 16;
+  torn at some time (an edge beyond 10×) 6 of 8 → 5 of 16; most edges beyond 2× at once 195–629 → 30–393; peak
+  stretch 8.8–30.8 → 5.1–28.5. Cuts for moments remain (worst frame 297 → 170): cloth let go passes the hands as
+  before. (Rims listed only within the contact radius, tried for `franka`'s slots: ballet 9 of 16 torn, two runs
+  with 5 thousand edges stretched at once.)
+- Off, no clear gain: `two-layers` (8 runs each: torn 1 → 0, peak 4.1–6.4 both, worst frame 20–82 → 21–68 cuts);
+  `jump` (edges beyond 2× at once 11–32 → 22–88; its rare burst of thousands for 0.1 s, when the body moves
+  14 mm/step with no barrier load, is in both: 1 run of 20 and 1 of 8). `breakdancing` and the other co-sim
+  scenes have no barrier.
+- **Off, worse: `franka`** (cloth in a gripper of overlapping boxes, pressed on a table; 6 and 8 runs): peak
+  stretch 2.1–2.7 → 2.6–10.7, stretch at the end 1.26 → 1.3–3.8. Two causes found in traces. Cloth pressed
+  between two parts walks sideways under a pair: fixed (the limit above). Beside the gripper the rims of every
+  box take all 8 slots, 2–3 per box, so real pairs are dropped and a box's corner is seen through one of its
+  three edges: with rims listed only within the contact radius most runs came to 2.3–3.7 (one 9.7), but ballet
+  got worse (above), so that is not in; rims need slots of their own. Ruled out: pair friction (without it
+  peaks 6–16), edges inside another box (leaving them out changed nothing). Putting cut pairs back is part of
+  it (without: 2.4–4.8, but the 1 kg plate's cuts double).
 - `PAIR_REACH` is a trade, see its comment: one edge length instead of one radius never cut the 0.2 kg plate but
   hooked more cloth (ballet 4 of 8 caught, franka 4 of 6 ending stretched).
-- Physics changed where cloth lies on sharp collider edges (rim planes, pair friction): the eval's saved answers
-  for `jump` and `franka` no longer solve their steps (residual 0.02 → 0.1–0.5, franka manipulated 0.05 → 2.5
-  vertex weights); every other state is bit-identical. Those 6 states need a rebuilt state set to be scored. The
-  rest of the step score and every check: within the baseline's noise.
-- Cost per step: 3 more kernel launches (`collider_frames`, `edge_planes`, a second hold of the start guess) and
-  the BVH refit of the feature faces; per iteration no launch (more work in `hold_outside_planes`, `release_held`
-  and the gradient for the vertices with pairs: ballet 7 %, 0.2 pairs per vertex). Step time alone on a GPU: not
-  measured.
+- On, the physics changes where cloth lies on sharp collider edges (rim planes, pair friction): the eval's saved
+  answers for `jump` and `franka` no longer solve their steps (residual 0.02 → 0.1–0.5, franka manipulated 0.05 →
+  2.5 vertex weights). Off, all 73 saved answers solve their steps as before (residuals equal to 4 digits) and the
+  evaluation is within the baselines' noise.
+- Cost when on, per step: 3 more kernel launches (`collider_frames`, `edge_planes`, a second hold of the start
+  guess) and the BVH refit of the feature faces; per iteration no launch (more work in `hold_outside_planes`,
+  `release_held` and the gradient for the vertices with pairs: ballet 7 %, 0.2 pairs per vertex). Step time
+  alone on a GPU: not measured.
 
 ## Self-contact between near neighbours (`solver.filter_rings`, `rest_exclusion_radius`)
 
@@ -745,9 +761,9 @@ newton-neural PR (reference only): matched 5-layer sphere 4.8–7.1 ms/step vs 2
 - Step-scale stall at the floor for depth-2 networks (also trained with the barrier).
 - First step after rest is under-solved by default (the scale climbs back at +1 per iteration; two-level worse);
   `solver.scale_raise` fixes it but is opt-in: single landing / sliding cases get worse at K ≤ 8.
-- Barrier gaps: cloth stretched beyond 2× is let go (ballet: transient cuts by the hands remain); edge / corner
-  pairs are held but not proven, and stretch cloth in `franka`'s grasp; the plate without friction gains energy;
-  concave single meshes, open meshes; nothing of it in the co-sim solvers.
+- Barrier gaps: collider edges/corners between cloth vertices unless `solver.barrier_pairs` (opt-in: it stretches
+  cloth in `franka`'s grasp, and the plate without friction gains energy); cloth stretched beyond 2× is let go
+  either way; concave single meshes, open meshes; nothing of it in the co-sim solvers.
 - `kick` (on rings 2) crosses one ring apart through its seams; on 1 seam edges stay stretched. `rest_exclusion_radius`
   opens holes wherever a rest shape has parts close together.
 - Rest: turntable creep, deep stacks at K = 15, a sheet on a fully pinned sheet, balls rolling on the trampoline /

@@ -43,7 +43,8 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
     its start)."""
     config = load_train_config(ROOT / "train.yaml")
     config = replace(
-        config, seed=seed, solver=replace(config.solver, initialization="adaptive" if options else "inertial"),
+        config, seed=seed, solver=replace(config.solver, initialization="adaptive" if options else "inertial",
+                                          barrier_pairs=options),  # (the barrier's edge and corner pairs too)
         train=replace(config.train, pool_size=1, batch_size=1, iteration_budgets=[ITERATIONS], horizons=[FRAMES],
                       horizon_caps={}, horizon_unlock_steps=0, barrier=options, stick=options, damping=options,
                       dat=dat))

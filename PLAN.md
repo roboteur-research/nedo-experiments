@@ -42,13 +42,14 @@ Where things stand:
   DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
   (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
   Not built: plasticity and tets in training. Training data of our own.
-- [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges and corners are now held
-  (pairs laid per hold; thin rod, blade, cube corner, 1 kg plate pass), but cloth stretched beyond 2× is still let
-  go, so dancers' hands still cut through skirts for moments (the cloth around a fast hand does not follow at
-  K = 5: a solver limit, not a contact one). Open, in order: `franka` stretches more with pairs (cause unknown:
-  look at the grasp, pairs against two fingers at once); energy gain of the plate without friction; step time
-  alone on a GPU; the eval's `jump` / `franka` states need a rebuilt set; then concave single-mesh colliders, open
-  meshes, pairs in the co-sim solvers, a proof for pairs (collider edges in DAT as `JointBody` has).
+- [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges and corners can be held
+  (`solver.barrier_pairs`, opt-in; on in `ballet`, `rigid-trampoline`; thin rod, blade, cube corner, 1 kg plate
+  pass), but cloth stretched beyond 2× is still let go, so dancers' hands still cut through skirts for moments
+  (the cloth around a fast hand does not follow at K = 5: a solver limit, not a contact one). To make it the
+  default: `franka` must not stretch more with it (what is left after the fixes: unknown; start from putting cut
+  pairs back, and from pairs of two components on one edge); the plate without friction gains energy; step time
+  alone on a GPU; then rebuild the eval's states. After that: concave single-mesh colliders, open meshes, pairs in
+  the co-sim solvers, a proof for pairs (collider edges in DAT as `JointBody` has).
   Barrier cost (one of its two per-iteration kernels could move into DAT's first). Self-crossings: base config on
   `filter_rings: 1` (the eval's crossings check guards it); open: kick (on 2), step time of the switch alone on
   GPU 1, `rest_exclusion_radius` limited to near neighbours, training on 1 (not tried).

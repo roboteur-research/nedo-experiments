@@ -154,17 +154,19 @@ class Solver:
         # JointBody / DeformableBody, whose colliders take part in DAT.
         self.barrier = self.body_query is not None and (not network.training if barrier is None else barrier)
         self._pinned_u8 = model.pinned.view(torch.uint8)  # the barrier leaves pins alone
-        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`hold_start`)
+        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`mark_exempt`)
         self._cloth_u8 = torch.zeros_like(self._pinned_u8)
         self._cloth_u8[model.faces[:base_energy.cloth_faces].flatten()] = 1
-        # The barrier's planes against collider edges and corners (`edge_planes`), their loads included; the energy
-        # reads them for friction and the wrench.
+        # `solver.barrier_pairs`: the barrier's planes against collider edges and corners (`edge_planes`), their
+        # loads included; the energy reads them for friction and the wrench. Empty without.
+        self.barrier_pairs = self.barrier and self.config.barrier_pairs
         self.pair_planes, self.pair_plane_tensors = allocate_pair_planes(
-            len(model.rest) if self.barrier else 0, model.rest.device)
+            len(model.rest) if self.barrier_pairs else 0, model.rest.device)
         base_energy.pair_planes = self.pair_planes
         self._no_pair_planes = allocate_pair_planes(0, model.rest.device)[0]
         if self.barrier:
             base_energy.barrier_load = model.rest.new_zeros((len(model.rest), len(self.body_query.components)))
+        if self.barrier_pairs:
             self._rings = surface_rings(model.faces, len(model.rest))
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
@@ -230,22 +232,32 @@ class Solver:
         result[self.pin_indices] = control.pin_targets
         return result
 
-    def hold_start(self, positions, target, planes, control):
-        """Collider barrier, at the start of a step from `positions`: marks the vertices it leaves alone during the
-        step (pins, and the ends of cloth edges stretched beyond `BARRIER_YIELD`: `mark_let_go`), lists the step's
-        pairs of edges with collider edges and of faces with collider corners (`edge_planes`, into
-        `self.pair_planes`) and returns the start guess `target` held outside the collider (`hold_outside`).
-        After the body query of the step (`planes`; the collider's mesh is at `control.body_next`)."""
+    def mark_exempt(self, positions, planes):
+        """Collider barrier: the vertices it leaves alone during the step that starts at `positions` with the
+        body-contact `planes`: pins, and the ends of cloth edges stretched beyond `BARRIER_YIELD` or, without
+        `solver.barrier_pairs`, that a collider has got through (`mark_let_go`)."""
         if not self.barrier:
-            return target
-        radius = self.model.config.body_contact_radius
-        query = self.body_query
+            return
         self._exempt.copy_(self._pinned_u8)
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(mark_let_go, len(self.model.edges), [
                 (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, self._cloth_u8,
-                BARRIER_YIELD, self._exempt])
-        features, count, mesh = query.features(control.body_next)
+                BARRIER_YIELD, (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
+                int(not self.barrier_pairs), self._exempt])
+
+    def hold_start(self, positions, target, planes, control):
+        """Collider barrier, at the start of a step from `positions`: marks the vertices it leaves alone during the
+        step (`mark_exempt`), with `solver.barrier_pairs` lists the step's pairs of edges with collider edges and
+        of faces with collider corners (`edge_planes`, into `self.pair_planes`), and returns the start guess
+        `target` held outside the collider (`hold_outside`).
+        After the body query of the step (`planes`; the collider's mesh is at `control.body_next`)."""
+        if not self.barrier:
+            return target
+        self.mark_exempt(positions, planes)
+        if not self.barrier_pairs:
+            return self.hold_outside(target, planes)
+        radius = self.model.config.body_contact_radius
+        features, count, mesh = self.body_query.features(control.body_next)
         if mesh is None:  # a collider without sharp edges or corners
             return self.hold_outside(target, planes)
         guess = self.hold_outside(target, planes, pairs=self._no_pair_planes)  # as the planes per component leave it

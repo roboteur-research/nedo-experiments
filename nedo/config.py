@@ -107,6 +107,11 @@ class SolverConfig:
     # (`nn.network.secant_raise`): the first step after rest no longer spends its iterations climbing.
     # 0 = the network's own +1. Opt-in (6 is what was evaluated): single landing / sliding cases get worse at K <= 8.
     scale_raise: float = 0.0
+    # The collider barrier also holds cloth edges off sharp collider edges and faces off pointed corners
+    # (`collision.body.edge_planes`): parts thinner than a cell no longer get between vertices. Opt-in, per scene:
+    # it changes the physics wherever cloth lies on a sharp collider edge (the evaluation's states were built
+    # without it). Plain solver only.
+    barrier_pairs: bool = False
     rest_exclusion_radius: float = 0.0
     filter_rings: int = 2
     edge_eps: float = 1e-5

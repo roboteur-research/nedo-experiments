@@ -454,12 +454,15 @@ class _Barrier:
         self.exempt = torch.cat([episode.solver._exempt for episode in group])
         self.loads = [episode.solver.base_energy.barrier_load for episode in group]
         self.sizes = [len(item) for item in self.loads]
-        self.episode_pairs = [episode.solver.pair_plane_tensors for episode in group]
-        self.joined = {name: torch.cat([tensors[name] for tensors in self.episode_pairs])
-                       for name in self.episode_pairs[0] if name != "base"}
-        starts = torch.tensor([0, *itertools.accumulate(self.sizes)][:-1], dtype=torch.int32)
-        self.joined["base"] = torch.repeat_interleave(starts, torch.tensor(self.sizes)).to(self.points.device)
-        self.pairs = pair_plane_struct(self.joined)
+        self.with_pairs = group[0].solver.barrier_pairs  # (`solver.barrier_pairs`: the same for all episodes)
+        self.pairs = group[0].solver._no_pair_planes
+        if self.with_pairs:
+            self.episode_pairs = [episode.solver.pair_plane_tensors for episode in group]
+            self.joined = {name: torch.cat([tensors[name] for tensors in self.episode_pairs])
+                           for name in self.episode_pairs[0] if name != "base"}
+            starts = torch.tensor([0, *itertools.accumulate(self.sizes)][:-1], dtype=torch.int32)
+            self.joined["base"] = torch.repeat_interleave(starts, torch.tensor(self.sizes)).to(self.points.device)
+            self.pairs = pair_plane_struct(self.joined)
         radius = group[0].solver.model.config.body_contact_radius
         self.gap, self.margin = BARRIER_GAP * radius, PAIR_MARGIN * radius
 
@@ -469,6 +472,8 @@ class _Barrier:
                 (positions, wp.vec3), self.exempt, (self.points, wp.vec3), (self.normals, wp.vec3), *rest])
 
     def _to_episodes(self, name):
+        if not self.with_pairs:
+            return
         torch._foreach_copy_([tensors[name] for tensors in self.episode_pairs], self.joined[name].split(self.sizes))
 
     def hold(self, positions):
