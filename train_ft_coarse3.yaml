@@ -1,6 +1,0 @@
-# train_ft_stiffer.yaml (its control) with a third level grown onto the two-level candidate: nodes 4 edges apart
-# on the first coarse graph, ~16 mesh edges (CODE.md "Three-level network").
-base_config: train_ft_stiffer.yaml
-
-network:
-  coarse: [4, 4]

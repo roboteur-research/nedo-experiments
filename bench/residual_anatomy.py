@@ -840,20 +840,22 @@ def levels_of(label):
 
 
 def network_basis(sim, level):
-    """(3N, 3m): what `CoarseLevel` number `level` of a hierarchy at spacing 4 (1: nodes 4 edges apart, 2: ~16,
-    `network.coarse: [4, 4]`) can add to the vertices, a move per node: the node's value to its nodes of the
-    level below, two neighbor means there, and so on down to the vertices."""
-    from nedo.nn.network import MeshGraph
-    model = sim.model
-    loops = torch.arange(len(model.rest), device=DEV).expand(2, -1)
-    graph = MeshGraph.build(torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1), len(model.rest),
-                            [4] * level)
-    graphs = [graph]
-    while len(graphs) < level:
-        graphs.append(graphs[-1].coarse)
-    P = torch.eye(len(graphs[-1].coarse.row_ptr) - 1, dtype=torch.float64, device=DEV)
-    for below in reversed(graphs):
-        P = below.neighbor_mean(below.neighbor_mean(P[below.cluster]))
+    """(3N, 3m): what a network coarse level can add to the vertices, a move per node. `level` 1: the two-level
+    network's (`CoarseLevel`: nodes 4 edges apart, a node's value to its vertices, two neighbor means); 2: of a
+    level on top of it built the same way (clusters of the first level's nodes, ~16 edges; the third level that
+    was tried, CODE.md), its values passed down through the first."""
+    from nedo.nn.network import MeshGraph, clusters
+    model, nodes = sim.model, len(sim.model.rest)
+    loops = torch.arange(nodes, device=DEV).expand(2, -1)
+    edges, graphs = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1), []
+    for _ in range(level):
+        graph = MeshGraph.build(edges, nodes)
+        owner, edges = clusters(edges, nodes, 4)
+        nodes = int(owner.max()) + 1
+        graphs.append((graph, owner))
+    P = torch.eye(nodes, dtype=torch.float64, device=DEV)
+    for graph, owner in reversed(graphs):
+        P = graph.neighbor_mean(graph.neighbor_mean(P[owner]))
     P[model.pinned] = 0.0
     return torch.kron(P, torch.eye(3, dtype=torch.float64, device=DEV))
 
@@ -1008,10 +1010,12 @@ class CoarseStep:
         self.inverse = (vectors[:, keep] / values[keep]) @ vectors[:, keep].T
         self.unknowns = int(keep.sum())
 
+    searched = True  # off: the correction is taken whole, without the backtracking on the energy
+
     def __call__(self, mirror, x):
         load, g = mirror.load(x), mirror.gradient(x)
         step = (self.P @ (self.inverse @ (self.P.T @ -g.flatten()))).view(-1, 3)
-        return mirror.search(x, step, load, g) * step
+        return mirror.search(x, step, load, g) * step if self.searched else step
 
 
 def element_adjacency(n, cells):
@@ -1161,7 +1165,8 @@ def run_rollout(args):
     (41 x 41 sheet hung from two corners, released flat) run for --seconds at K iterations with the Galerkin
     corrections of `levels_of(variant)` before every network iteration (Hessian and bases from each step's start
     guess), or `plain`. Variant suffixes: -once (before the step's first iteration only), -lagN (Hessian and bases
-    rebuilt every Nth step), -blocks (no coupling between nodes). Per run its period, return heights, sway and
+    rebuilt every Nth step), -blocks (no coupling between nodes), -raw (corrections taken whole, no backtracking
+    on the energy: what an engine without a line search would do). Per run its period, return heights, sway and
     energy rises
     (`stiff_scenes.swing_metrics`: compare with the K = 240 reference of out/eval/stiffer-report.md) and the
     largest edge stretch."""
@@ -1186,6 +1191,8 @@ def run_rollout(args):
                         if state.frame % lag == 0:
                             steps = coarse_steps(sim, mirror, levels_of(levels), state.candidate.double(),
                                                  "blocks" in options)
+                            for step in steps:
+                                step.searched = "raw" not in options
                         correct = galerkin(sim, mirror, None, steps)
                     iterate(sim, state, control, K, correct=correct, correct_once="once" in options,
                             seen=not args.unseen)

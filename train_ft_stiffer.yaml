@@ -1,5 +1,5 @@
 # Short fine-tune (CODE.md "Fine-tuning") of the two-level candidate on cloth up to tri_ke 1000, on the solver we
-# run without DAT, rings 2: the control for network changes aimed at real-fabric stiffness (train_ft_coarse3.yaml).
+# run without DAT, rings 2: the control for network changes aimed at real-fabric stiffness.
 #   train.py --config train_ft_stiffer.yaml --resume outputs/train-coarse-stiff-1m-solver/checkpoint.pt --output outputs/ft4-<name>
 base_config: train_coarse_stiff_1m_solver.yaml
 

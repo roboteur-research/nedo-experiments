@@ -84,11 +84,6 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
-def coarse_spacings(coarse) -> list[int]:
-    """`network.coarse` as the list of its levels' spacings: 0 = none, N = one level, [N, M, ...] = a hierarchy."""
-    return list(coarse) if isinstance(coarse, (list, tuple)) else [coarse] if coarse else []
-
-
 def clusters(edges: torch.Tensor, vertices: int, spacing: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Coarse nodes of a mesh graph, for any mesh: seeds at least `spacing` edges apart (greedy, in vertex order),
     every vertex joined to its nearest seed (so a connected part always has a node of its own, and has exactly one
@@ -134,24 +129,21 @@ def clusters(edges: torch.Tensor, vertices: int, spacing: int) -> tuple[torch.Te
 class MeshGraph:
     neighbors: torch.Tensor
     row_ptr: torch.Tensor
-    # For a network with coarse levels (`LearnedOptimizer.coarse`): every vertex's coarse node, and their graph,
-    # which has the next level's in turn.
+    # For a network with a coarse level (`LearnedOptimizer.coarse`): every vertex's coarse node, and their graph.
     cluster: torch.Tensor | None = None
     coarse: "MeshGraph | None" = None
 
     @classmethod
-    def build(cls, edges: torch.Tensor, vertices: int, coarse=0) -> "MeshGraph":
-        """`coarse` > 0: with the coarse nodes of `clusters` at that spacing; a list of spacings: a hierarchy, each
-        level's nodes clustered at its spacing in edges of the level below."""
+    def build(cls, edges: torch.Tensor, vertices: int, coarse: int = 0) -> "MeshGraph":
+        """`coarse` > 0: with the coarse nodes of `clusters` at that spacing."""
         sources, destinations = edges
         neighbors = sources[destinations.argsort(stable=True)]
         counts = torch.bincount(destinations, minlength=vertices)
         row_ptr = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-        spacings = coarse_spacings(coarse)
-        if not spacings:
+        if not coarse:
             return cls(neighbors, row_ptr)
-        cluster, coarse_edges = clusters(edges, vertices, spacings[0])
-        return cls(neighbors, row_ptr, cluster, cls.build(coarse_edges, int(cluster.max()) + 1, spacings[1:]))
+        cluster, coarse_edges = clusters(edges, vertices, coarse)
+        return cls(neighbors, row_ptr, cluster, cls.build(coarse_edges, int(cluster.max()) + 1))
 
     def neighbor_mean(self, values):
         mean = torch.nn.functional.embedding_bag(
@@ -209,19 +201,11 @@ class CoarseLevel(nn.Module):
     Its output goes back to the node's vertices, is smoothed over the mesh (`smooth` neighbor means: a field that
     jumps between clusters costs membrane energy) and is added to the fine level's direction before the tanh:
     the update stays within the step scale, which is what the scale controller steers by (a correction on top
-    of the bounded direction made it collapse the scale). The output layer starts at zero: no correction.
+    of the bounded direction made it collapse the scale). The output layer starts at zero: no correction."""
 
-    `spacings`: this level's node spacing and those of the levels above it, each a `CoarseLevel` of the one
-    below (`coarse_level`), to which this level's nodes are the vertices: it sees the mean of their (pooled)
-    features, and its correction, smoothed over this level's graph, is added to this level's output per node
-    before that goes down. So the coarsest correction reaches the vertices through every level's interpolation,
-    as in a multigrid V-cycle, and all smoothing above the first level is on coarse graphs."""
-
-    def __init__(self, width: int, depth: int, spacings: list[int]):
+    def __init__(self, width: int, depth: int, smooth: int):
         super().__init__()
-        self.smooth = min(spacings[0] // 2, 4)
-        if len(spacings) > 1:
-            self.coarse_level = CoarseLevel(width, depth, spacings[1:])
+        self.smooth = smooth
         self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)
@@ -238,17 +222,11 @@ class CoarseLevel(nn.Module):
         tiny = torch.finfo(features.dtype).tiny
         square = torch.segment_reduce(pooled[cluster, :3].square().sum(-1), "sum", lengths=lengths, unsafe=True)
         rms = (square / (3 * lengths).clamp_min(1)).clamp_min(tiny).sqrt()
-        # Of each coarse node; one without vertices (only in a training bucket's padding) is the last mesh's, as
-        # the padding is: the level above needs every mesh's nodes back to back.
-        mesh = node_ids.new_full((nodes,), len(lengths) - 1).scatter(0, cluster, node_ids)
-        hidden = self.input_encoder(torch.cat((soft_clip(pooled[:, :6] / rms[mesh, None]), pooled[:, 6:]), dim=-1))
+        rms = rms[node_ids.new_zeros(nodes).scatter(0, cluster, node_ids), None]  # of each coarse node's mesh
+        hidden = self.input_encoder(torch.cat((soft_clip(pooled[:, :6] / rms), pooled[:, 6:]), dim=-1))
         for block in self.blocks:
             hidden = block(hidden, graph.coarse)
-        correction = self.direction_head(self.output_norm(hidden))
-        if hasattr(self, "coarse_level"):
-            sizes = lengths.new_zeros(len(lengths)).index_add(0, mesh, torch.ones_like(mesh))
-            correction = correction + self.coarse_level(pooled, graph.coarse, sizes, mesh)
-        correction = correction[cluster]
+        correction = self.direction_head(self.output_norm(hidden))[cluster]
         for _ in range(self.smooth):
             correction = graph.neighbor_mean(correction)
         return correction
@@ -257,14 +235,14 @@ class CoarseLevel(nn.Module):
 class LearnedOptimizer(nn.Module):
     """Graph neural optimizer predicting per-vertex updates and adaptive log step scales."""
 
-    def __init__(self, width: int = 96, depth: int = 1, initial_scale: float = 1e-4, coarse=0):
+    def __init__(self, width: int = 96, depth: int = 1, initial_scale: float = 1e-4, coarse: int = 0):
         super().__init__()
         self.width = width
         self.depth = depth
         self.initial_scale = initial_scale
         self.coarse = coarse
         if coarse:
-            self.coarse_level = CoarseLevel(width, depth, coarse_spacings(coarse))
+            self.coarse_level = CoarseLevel(width, depth, min(coarse // 2, 4))
         self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)

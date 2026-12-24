@@ -32,7 +32,7 @@ def load_grown(network, checkpoint) -> list:
     by a new option, e.g. a coarse level); they are returned. The grown network must start as the function of the
     checkpoint's own network, bit for bit on a random input (a new part ends in a layer of zeros; all-zero inner
     layers would never train). Compared on the CPU: on the GPU a coarse level's sums over its nodes' vertices
-    differ between two runs."""
+    differ between two runs, so a network grown from a two-level one would never pass."""
     loaded = network.load_state_dict(checkpoint["network"], strict=False)
     if loaded.unexpected_keys:
         raise ValueError(f"checkpoint parameters the network does not have: {loaded.unexpected_keys}")
@@ -66,10 +66,8 @@ def build_optimizers(network, config, new=()):
     matrix = []
     other = []
     heads = [network.direction_head, network.scale_head]
-    level = network
-    while hasattr(level, "coarse_level"):  # every coarse level's
-        level = level.coarse_level
-        heads.append(level.direction_head)
+    if network.coarse:
+        heads.append(network.coarse_level.direction_head)
     output_ids = {id(p) for head in heads for p in head[-1].parameters()}
     new_ids = {id(p) for p in new}
     for parameter in network.parameters():

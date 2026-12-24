@@ -62,29 +62,20 @@ def test_clusters():
     graph = MeshGraph.build(both, 2 * vertices, 10 ** 6)
     assert graph.cluster.tolist() == [0] * vertices + [1] * vertices
     assert graph.coarse.neighbors.tolist() == [0, 1]
-    # A hierarchy: the second level clusters the first level's nodes.
-    edges, vertices = _sheet_edges(40)
-    graph = MeshGraph.build(edges, vertices, [4, 4])
-    first, second = len(graph.coarse.row_ptr) - 1, len(graph.coarse.coarse.row_ptr) - 1
-    assert graph.coarse.coarse.cluster is None and len(graph.coarse.cluster) == first
-    assert first / 30 < second < first / 6 and int(torch.bincount(graph.coarse.cluster, minlength=second).min()) > 0
 
 
-def test_training_batch_matches_single_meshes(coarse=4):
+def test_training_batch_matches_single_meshes():
     """The bucket's packed graph (offsets, padding, coarse nodes) gives every mesh what it gets alone."""
     torch.manual_seed(0)
-    network = LearnedOptimizer(**asdict(NetworkConfig(coarse=coarse))).to(DEV).train()
-    level = network
-    while hasattr(level, "coarse_level"):
-        level = level.coarse_level
-        torch.nn.init.normal_(level.direction_head[-1].weight, std=0.1)
+    network = LearnedOptimizer(**asdict(NetworkConfig(coarse=4))).to(DEV).train()
+    torch.nn.init.normal_(network.coarse_level.direction_head[-1].weight, std=0.1)
     cases = []
     for resolution in (12, 20, 15):
         edges, vertices = _sheet_edges(resolution)
         history = History(torch.randn(1, vertices, 3, device=DEV), 1e-4 * torch.randn(1, vertices, 3, device=DEV),
                           torch.full((1, 1, 3), -9.0, device=DEV))
         pinned = torch.arange(vertices, device=DEV) < 2
-        cases.append((torch.randn(vertices, 3, device=DEV), history, pinned, MeshGraph.build(edges, vertices, coarse)))
+        cases.append((torch.randn(vertices, 3, device=DEV), history, pinned, MeshGraph.build(edges, vertices, 4)))
     sizes = [len(gradient) for gradient, *_ in cases]
     bucket = TrainingBatch(network)._get_bucket(len(cases), sum(sizes), sum(len(c[3].neighbors) for c in cases), DEV)
     bucket.pack_inputs([SimpleNamespace(history=history) for _, history, _, _ in cases],
@@ -97,37 +88,27 @@ def test_training_batch_matches_single_meshes(coarse=4):
         with torch.no_grad():
             alone, _ = network(gradient=gradient[None], history=history, pinned=pinned, graph=graph)
         assert torch.allclose(update, alone[0], rtol=1e-3, atol=1e-9), float((update - alone[0]).abs().max())
-    # The (coarsest) coarse level is part of that: without it the updates differ.
+    # The coarse level is part of that: without it the updates differ.
     with torch.no_grad():
-        level.direction_head[-1].weight.zero_()
+        network.coarse_level.direction_head[-1].weight.zero_()
         gradient, history, pinned, graph = cases[0]
         without, _ = network(gradient=gradient[None], history=history, pinned=pinned, graph=graph)
     assert float((packed[0] - without[0]).abs().max()) > 1e-6
 
 
-def test_training_batch_three_levels():
-    test_training_batch_matches_single_meshes([4, 4])
-
-
-def test_grown_network_starts_as_the_checkpoint(start=0, grown=4):
-    plain = LearnedOptimizer(**asdict(NetworkConfig(coarse=start))).to(DEV)
-    for head in (plain.direction_head, *([plain.coarse_level.direction_head] if start else [])):
-        torch.nn.init.normal_(head[-1].weight, std=0.1)
-    checkpoint = {"network": plain.state_dict(), "config": {"network": asdict(NetworkConfig(coarse=start))}}
-    grown = LearnedOptimizer(**asdict(NetworkConfig(coarse=grown))).to(DEV)
+def test_grown_network_starts_as_the_checkpoint():
+    plain = LearnedOptimizer(**asdict(NetworkConfig())).to(DEV)
+    torch.nn.init.normal_(plain.direction_head[-1].weight, std=0.1)
+    checkpoint = {"network": plain.state_dict(), "config": {"network": asdict(NetworkConfig())}}
+    grown = LearnedOptimizer(**asdict(NetworkConfig(coarse=4))).to(DEV)
     new = load_grown(grown, checkpoint)
-    level = grown.coarse_level.coarse_level if start else grown.coarse_level
-    assert len(new) == len(list(level.parameters()))
-    torch.nn.init.normal_(level.direction_head[-1].weight, std=0.1)
+    assert len(new) == len(list(grown.coarse_level.parameters()))
+    torch.nn.init.normal_(grown.coarse_level.direction_head[-1].weight, std=0.1)
     try:
         load_grown(grown, checkpoint)
     except ValueError:
         return
     raise AssertionError("a coarse level that changes the function was accepted")
-
-
-def test_third_level_grown_from_two():
-    test_grown_network_starts_as_the_checkpoint(4, [4, 4])
 
 
 def _grown_released():
