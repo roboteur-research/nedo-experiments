@@ -13,11 +13,17 @@ Where things stand:
 - Tools: `bench/step_time.py` (timing alone on the GPU, ±1–2 %), `bench/eval_network.py` (one-step accuracy against
   converged steps + behaviour checks + stall check, compared against measured noise; frozen rings 2 by default,
   the scenes' rings 1 on request). See CODE.md.
-- Network: the default is still the released 2026-12-08. The candidate is the two-level network trained on the
-  stiff recipe and on the solver we run (`train_coarse_stiff_1m_solver.yaml`): ×0.67–0.69 of the plain 1M error at
-  K = 15, no step-scale stall in 2 seeds. What decides it: step time at equal accuracy (not measured), the can
-  check (runs away at K = 15–30 in seed 1), and whether more seeds stay stall-free. (Its loss on the first step
-  after rest goes away with `solver.scale_raise`, opt-in.)
+- Network: the default is still the released 2026-12-08. Two two-level networks trained on the solver we run
+  (barrier + stick + damping; no DAT, rings 2) are confirmed, without stall: the stiff recipe (4 seeds, best on
+  tri_ke 100–300) and the soft recipe (2 seeds, best on the scenes' soft cloth). With the extrapolated start and
+  `solver.scale_raise` on top ("the stack") the one-step score matches released K = 15 at K ≈ 9–10.
+  In the example scenes (`out/eval/stack-scenes-report.md`) the stack with the soft network is as good or better
+  and 1.1–2.2× faster in 9 of 19 plain-solver scenes (can, cup, beams, jelly, swing-stiff, crumple, trampoline,
+  twist); not in sphere (a layer keeps sliding), rigid-trampoline (energy through the MuJoCo coupling), squishy-ball,
+  teapot-random, nor the six K = 5 scenes.
+  **Waiting for the owner:** whether to ship that network (it would be a tracked file `checkpoints/…-coarse.pt`,
+  our own weights trained on the SMPL / HOOD / VTO data, in a public repo) and switch those 9 scenes to it —
+  prepared, not merged: commit `1d9a1c8` on branch `worktree-agent-a70890ce18b7b92d8`.
 - The aim behind the network work: K = 8 as good as today's K = 15, worth 1.6–1.7× per step on plain scenes.
 
 ## TODO (in priority order)
