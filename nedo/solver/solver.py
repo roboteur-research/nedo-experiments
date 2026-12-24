@@ -181,7 +181,7 @@ class Solver:
                 self.group_graphs = []
                 for start, end in self.group_bounds:
                     inside = (edges[0] >= start) & (edges[0] < end)
-                    self.group_graphs.append(MeshGraph.build(edges[:, inside] - start, end - start))
+                    self.group_graphs.append(MeshGraph.build(edges[:, inside] - start, end - start, network.coarse))
         # Per vertex: its optimizer group, -1 if pinned (the extrapolated start guess is chosen per group).
         self.start_groups = torch.empty(len(model.rest), dtype=torch.int32, device=model.rest.device)
         for index, (start, end) in enumerate(self.group_bounds):

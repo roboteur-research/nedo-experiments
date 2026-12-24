@@ -621,7 +621,7 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
                    help="override for every scene (e.g. solver.initialization=extrapolated); repeatable")
     p.add_argument("--without", default="", help="scenes (of the state set, the bank) and checks to leave out, e.g. "
-                   "trampoline: its optimizer groups need the fused network, which one with a coarse level lacks")
+                   "trampoline (optimizer groups need the fused network: width 96, depth 1)")
     p.add_argument("--compare", nargs="+", type=Path, metavar="DIR", help="with one DIR: its eval.md again, from "
                    "its eval.json (after a change of the tables or the pass bands)")
     p.add_argument("--make-states", action="store_true")

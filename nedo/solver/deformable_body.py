@@ -679,7 +679,8 @@ class DeformableBody:
                 self._att_offsets_wp = from_torch(self._att_offsets, dtype=wp.vec3)
 
         loops = torch.arange(self.n_surf, device=self.device).expand(2, -1)
-        self.body_graph = MeshGraph.build(torch.cat((surf_edges.T, surf_edges.T.flip(0), loops), dim=1), self.n_surf)
+        self.body_graph = MeshGraph.build(torch.cat((surf_edges.T, surf_edges.T.flip(0), loops), dim=1), self.n_surf,
+                                          solver.network.coarse)
         self.body_pinned = torch.zeros(self.n_surf, dtype=torch.bool, device=self.device)
         self.body_net = (
             FusedOptimizer(solver.network, [self.body_graph], [(0, self.n_surf)])

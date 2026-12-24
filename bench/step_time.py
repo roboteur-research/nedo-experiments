@@ -4,6 +4,7 @@ sets of overrides.
   step_time.py [--scenes sphere,crumple] [--runs 6] [--set solver.iterations=8 ...]    table for this tree
   step_time.py --a-root /tree/before --b-root /tree/after [--runs 6]                    A/B: code
   step_time.py --b-set solver.initialization=extrapolated                               A/B: overrides
+  step_time.py --b-set weights=/abs/path/weights.pt         A/B: networks (default: the tree's checkpoints/2026-12-08.pt)
   step_time.py --b-root .                                                               A vs A: the resolution
   step_time.py --report out.json                                                        print a --json file again
 
@@ -79,9 +80,11 @@ def worker(root: Path, scene_name: str, overrides: list[str]):
     import torch
     from infer import Simulation, load_plan_and_scene
 
+    weights = [o[len("weights="):] for o in overrides if o.startswith("weights=")]
+    overrides = [o for o in overrides if not o.startswith("weights=")]
     plan, config, scene = load_plan_and_scene(root / f"examples/configs/{scene_name}.yaml", torch.device("cuda"),
                                               overrides)
-    sim = Simulation(plan, config, scene, root / "checkpoints/2026-12-08.pt")
+    sim = Simulation(plan, config, scene, Path(weights[-1]) if weights else root / "checkpoints/2026-12-08.pt")
     dt = sim.dt
     total = plan.get("steps", int(math.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7)))
     end = round(phases_of(scene_name, dt, total)["all"][1] / dt)
