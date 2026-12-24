@@ -1,0 +1,8 @@
+# train_coarse_stiff_1m_solver.yaml (two-level, tri_ke 5-300, barrier / stick / damping) with DAT in the training
+# step as well (`train.dat`, CODE.md "Training on the solver we run"). Questions: the stacked-sheet loss of the
+# two-level network (DAT's territory) and the stall at the step-scale floor (the scale cap is DAT's).
+# Controls: train_coarse_stiff_1m_solver.yaml, train_coarse_stiff_1m.yaml and its seed 2.
+base_config: train_coarse_stiff_1m_solver.yaml
+
+train:
+  dat: true

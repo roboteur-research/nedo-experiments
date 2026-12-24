@@ -1,0 +1,7 @@
+# train_1m_solver.yaml with DAT in the training step as well (`train.dat`, CODE.md "Training on the solver we
+# run"): proposals truncated, step scale capped at log(DAT ball), contacts re-detected, the walk to the start guess.
+# Controls: train_1m_solver.yaml, and the plain 1M seeds.
+base_config: train_1m_solver.yaml
+
+train:
+  dat: true
