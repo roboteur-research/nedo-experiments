@@ -122,7 +122,7 @@ def scene_data(folder):
     without; the collider triangles the solver collides with (without the hands under `exclude_hand_contact`),
     None for all of the rollout's."""
     plan = yaml.safe_load((Path(folder) / "plan.yaml").read_text())
-    if "sequence" not in plan:
+    if "scene" in plan or "sequence" not in plan:  # generated (infer.load_plan_and_scene): no garment
         return None, None
     sequence = (ROOT / "examples/configs" / plan["sequence"]).resolve()
     garment = np.load(sequence / "garment.npz")
