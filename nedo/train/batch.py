@@ -6,8 +6,9 @@ import torch
 from torch.autograd.function import once_differentiable
 import warp as wp
 
-from ..collision.body import (BARRIER_GAP, BodyShape, allocate_contact_outputs, contact_point, held_backward,
-                              hold_outside_planes, query_components, release_held, swept_plane)
+from ..collision.body import (BARRIER_GAP, PAIR_MARGIN, BodyShape, allocate_contact_outputs, contact_point,
+                              held_backward, hold_outside_planes, pair_plane_struct, query_components, release_held,
+                              swept_plane)
 from ..energy.kernels import EnergyTrajectory, trajectory_energy, trajectory_gradient, trajectory_total_energy
 from ..energy.physical import EnergyTerms, set_trajectory_state
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
@@ -428,8 +429,9 @@ def _compute_gradients(group, sizes, energy, candidate, inertial, current, *, ou
 class _Barrier:
     """`train.barrier` over a batch: the collider barrier's kernels (collision/body.py) as `Solver.hold_outside`
     and `release_held` run them, plus `held_backward`, each one launch over the batch's vertices, with the
-    episodes' frame planes and let-go vertices back to back (a launch per episode costs ~25 us of host time each).
-    In place."""
+    episodes' frame planes, their pairs of edges and faces with collider edges and corners (`PairPlanes`) and
+    their pins back to back (a launch per episode costs ~25 us of host time each). What the kernels write into
+    the pairs (the plane normals a hold laid, the loads a release found) goes back to the episodes."""
 
     launcher = KernelLauncher()
 
@@ -437,29 +439,45 @@ class _Barrier:
         contacts = [episode.state.body_contact for episode in group]
         self.points = torch.cat([contact.collision_points for contact in contacts])
         self.normals = torch.cat([contact.collision_normals for contact in contacts])
-        self.exempt = torch.cat([episode.solver._exempt for episode in group])
+        self.exempt = torch.cat([episode.solver._pinned_u8 for episode in group])
         self.loads = [episode.solver.base_energy.barrier_load for episode in group]
-        self.gap = BARRIER_GAP * group[0].solver.model.config.body_contact_radius
+        self.sizes = [len(item) for item in self.loads]
+        self.episode_pairs = [episode.solver.pair_plane_tensors for episode in group]
+        self.joined = {name: torch.cat([tensors[name] for tensors in self.episode_pairs])
+                       for name in self.episode_pairs[0] if name not in ("base", "displacement", "component")}
+        starts = torch.tensor([0, *itertools.accumulate(self.sizes)][:-1], dtype=torch.int32)
+        self.joined["base"] = torch.repeat_interleave(starts, torch.tensor(self.sizes)).to(self.points.device)
+        self.pairs = pair_plane_struct(self.joined)
+        radius = group[0].solver.model.config.body_contact_radius
+        self.gap, self.margin = BARRIER_GAP * radius, PAIR_MARGIN * radius
 
     def _launch(self, kernel, positions, *rest):
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(kernel, len(positions), [
                 (positions, wp.vec3), self.exempt, (self.points, wp.vec3), (self.normals, wp.vec3), *rest])
 
+    def _to_episodes(self, name):
+        torch._foreach_copy_([tensors[name] for tensors in self.episode_pairs], self.joined[name].split(self.sizes))
+
     def hold(self, positions):
-        """Positions held outside the planes (`Solver.hold_outside`)."""
-        self._launch(hold_outside_planes, positions, float(self.gap))
+        """`positions` held outside the collider, as a new tensor (`Solver.hold_outside`)."""
+        held = torch.empty_like(positions)
+        self._launch(hold_outside_planes, positions, float(self.gap), float(self.margin), self.pairs,
+                     (held, wp.vec3))
+        self._to_episodes("normals")
+        return held
 
     def release(self, gradient, positions):
-        """The gradient at `positions` without the held load, which goes to each episode's `barrier_load`
-        (`Solver.release_held`)."""
+        """The gradient at `positions` without the held load, which goes to each episode's `barrier_load` and
+        pairs (`Solver.release_held`)."""
         load = gradient.new_empty((len(positions), self.points.shape[1]))
-        self._launch(release_held, positions, float(1.01 * self.gap), (gradient, wp.vec3), load)
-        torch._foreach_copy_(self.loads, load.split([len(item) for item in self.loads]))
+        self._launch(release_held, positions, float(1.01 * self.gap), (gradient, wp.vec3), load, self.pairs)
+        torch._foreach_copy_(self.loads, load.split(self.sizes))
+        self._to_episodes("load")
 
     def backward(self, gradient, positions):
         """`gradient` with respect to the output `positions` of `hold` made that with respect to its input."""
-        self._launch(held_backward, positions, float(1.01 * self.gap), (gradient, wp.vec3))
+        self._launch(held_backward, positions, float(1.01 * self.gap), (gradient, wp.vec3), self.pairs)
 
 
 class _HeldOutside(torch.autograd.Function):
@@ -468,8 +486,7 @@ class _HeldOutside(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, proposal, barrier):
-        held = proposal.detach().clone()
-        barrier.hold(held)
+        held = barrier.hold(proposal.detach())
         ctx.barrier = barrier
         ctx.save_for_backward(held)
         return held
@@ -765,7 +782,7 @@ class TrainingBatch:
         if pins is not None:
             proposal[pins] = targets
         if barrier:  # as `Solver.evaluate_update`; the loss is taken at the held proposal
-            barrier.hold(proposal)
+            proposal = barrier.hold(proposal)
         after, proposal_grad = energy.total_and_gradient(proposal, inertial, current)
         upstream = proposal_grad  # also the next iteration's gradient (cached), so a copy is changed
         if barrier:
@@ -893,8 +910,7 @@ def prepare_batch(episodes):
             if target is inertial:
                 target = inertial.clone()
             for row, episode in enumerate(group):
-                episode.solver.mark_exempt(positions[row], contacts[row])
-                episode.solver.hold_outside(target[row], contacts[row])
+                target[row] = episode.solver.hold_start(positions[row], target[row], contacts[row], episode.control)
         reference = target.clone()
         detected = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
         if not solver.barrier:  # the body query (independent of the cloth contacts) is queued while the GPU detects

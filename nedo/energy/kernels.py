@@ -1,6 +1,6 @@
 import warp as wp
 
-from ..collision.body import triangle_closest_point
+from ..collision.body import PairPlanes, rim_planes, triangle_closest_point
 from ..collision.separators import separation_eps
 from .contact import contact_potential, friction_work
 
@@ -228,6 +228,21 @@ def _barrier_friction(
 
 
 @wp.func
+def _pair_friction(i: int, x_i: wp.vec3, current_i: wp.vec3, friction: float, epsilon: float, pairs: PairPlanes):
+    """Friction gradient of the loads the collider barrier's edge and corner planes carry (`pairs.load`, of the
+    previous iteration; `edge_planes` in collision/body.py), on the step's displacement against the collider's:
+    these planes are new every step, so there is no stored slip to add."""
+    gradient = wp.vec3(0.0)
+    if pairs.count.shape[0] > 0:
+        for slot in range(pairs.count[i]):
+            if pairs.load[i, slot] > 0.0:
+                relative = x_i - current_i - pairs.displacement[i, slot]
+                _, f_grad = friction_work(relative, pairs.normals[i, slot], friction * pairs.load[i, slot], epsilon)
+                gradient += f_grad
+    return gradient
+
+
+@wp.func
 def _leash(offset: wp.vec3, length: float):
     distance = wp.length(offset)
     if distance > length:
@@ -276,15 +291,25 @@ def body_wrench_kernel(
     x: wp.array[wp.vec3], velocity: wp.array[wp.vec3], dt: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
-    slip: wp.array2d[wp.vec3], barrier_load: wp.array2d[float], wrench: wp.array2d[wp.vec3],
+    slip: wp.array2d[wp.vec3], barrier_load: wp.array2d[float], pairs: PairPlanes, wrench: wp.array2d[wp.vec3],
 ):
     """Reaction of vertex i's body contact on each collider component: wrench[shape] = (force, torque about origin).
     The same terms as `_body_contact_terms`: the reaction on the body is the gradient with respect to the vertex.
     `slip` (empty = none) is the stick state already committed for the step, which then is the whole relative
     displacement that friction saw (clamped where it saturates, which leaves the force as it was).
     `barrier_load` (empty = none): what the collider barrier carries of each contact beyond the penalty
-    (`release_held` in collision/body.py)."""
+    (`release_held` in collision/body.py); `pairs`: what its edge and corner planes carry."""
     i = wp.tid()
+    if pairs.count.shape[0] > 0:
+        for slot in range(pairs.count[i]):
+            load = pairs.load[i, slot]
+            if load > 0.0:
+                normal = pairs.normals[i, slot]
+                relative = velocity[i] * dt - pairs.displacement[i, slot]
+                _, slip_force = friction_work(relative, normal, friction * load, epsilon)
+                force = slip_force - load * normal
+                wp.atomic_add(wrench, pairs.component[i, slot], 0, force)
+                wp.atomic_add(wrench, pairs.component[i, slot], 1, wp.cross(x[i], force))
     for shape in range(points.shape[1]):
         normal = normals[i, shape]
         _, load = contact_potential(wp.dot(x[i] - points[i, shape], normal), body_radius, body_stiffness)
@@ -748,9 +773,11 @@ def vertex_gradient(
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float, slip: wp.array2d[wp.vec3],
-    barrier_load: wp.array2d[float], gradient: wp.array[wp.vec3], drift_stats: wp.array[wp.int32],
+    barrier_load: wp.array2d[float], pairs: PairPlanes, gradient: wp.array[wp.vec3],
+    drift_stats: wp.array[wp.int32],
 ):
-    """`barrier_load` (empty = none): the loads the collider barrier carries, for their friction."""
+    """`barrier_load` (empty = none), `pairs`: the loads the collider barrier carries, for their friction. A vertex
+    at a collider edge gets its plane laid for x here (`rim_planes`), for all that read the planes after."""
     i = wp.tid()
     if i == 0 and drift_stats.shape[0] >= 11:
         drift_stats[0] = 0
@@ -767,6 +794,7 @@ def vertex_gradient(
     total = mass[i] * (x[i] - inertial[i]) / (dt * dt)
     total[1] += gravity * mass[i]
     if points.shape[0] > 0:
+        rim_planes(i, x[i], pairs, points, body_displacement, normals)
         _, _, contact_grad, slip_grad = _body_contact_terms(
             i, x[i], current[i], points, body_displacement, normals,
             body_radius, body_stiffness, friction, epsilon, slip)
@@ -774,6 +802,7 @@ def vertex_gradient(
         if barrier_load.shape[0] > 0:
             total += _barrier_friction(i, x[i], current[i], body_displacement, normals,
                                        friction, epsilon, slip, barrier_load)
+            total += _pair_friction(i, x[i], current[i], friction, epsilon, pairs)
     gradient[i] = total
 
 
@@ -1223,6 +1252,7 @@ class EnergyTrajectory:
     # ignores them, as inference's energy values do): the collider barrier's loads, for their friction (empty =
     # none), and the Kelvin-Voigt relaxation times over dt of membrane and bending (0 = none), as `Energy.gradient`.
     barrier_load: wp.array2d[float]
+    pair_planes: PairPlanes
     damping: float
     bending_damping: float
     values: wp.array2d[float]
@@ -1278,6 +1308,7 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
         total = t.mass[index] * (t.x[index] - t.inertial[index]) / (t.dt * t.dt)
         total[1] += t.gravity * t.mass[index]
         if t.points.shape[0] > 0:
+            rim_planes(index, t.x[index], t.pair_planes, t.points, t.body_displacement, t.normals)
             _, _, contact_grad, slip_grad = _body_contact_terms(
                 index, t.x[index], t.current[index], t.points, t.body_displacement, t.normals,
                 t.body_radius, t.body_k, t.body_friction, t.epsilon, t.body_slip)
@@ -1285,6 +1316,8 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
             if t.barrier_load.shape[0] > 0:
                 total += _barrier_friction(index, t.x[index], t.current[index], t.body_displacement, t.normals,
                                            t.body_friction, t.epsilon, t.body_slip, t.barrier_load)
+                total += _pair_friction(index, t.x[index], t.current[index], t.body_friction, t.epsilon,
+                                        t.pair_planes)
         wp.atomic_add(t.summed_gradient, index, total)
     if index < t.faces.shape[0]:
         i, j, k = t.faces[index, 0], t.faces[index, 1], t.faces[index, 2]
@@ -1328,6 +1361,7 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
         total = m * displacement * inv_dt2
         total[1] += t.gravity * m
         if t.points.shape[0] > 0:
+            rim_planes(index, t.x[index], t.pair_planes, t.points, t.body_displacement, t.normals)
             energy, work, contact_grad, slip_grad = _body_contact_terms(
                 index, t.x[index], t.current[index], t.points, t.body_displacement, t.normals,
                 t.body_radius, t.body_k, t.body_friction, t.epsilon, t.body_slip)
@@ -1336,6 +1370,8 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
             if t.barrier_load.shape[0] > 0:  # its friction work stays out of the value, as in `Energy.evaluate`
                 total += _barrier_friction(index, t.x[index], t.current[index], t.body_displacement, t.normals,
                                            t.body_friction, t.epsilon, t.body_slip, t.barrier_load)
+                total += _pair_friction(index, t.x[index], t.current[index], t.body_friction, t.epsilon,
+                                        t.pair_planes)
         wp.atomic_add(t.summed_gradient, index, total)
     if index < t.faces.shape[0]:
         i, j, k = t.faces[index, 0], t.faces[index, 1], t.faces[index, 2]

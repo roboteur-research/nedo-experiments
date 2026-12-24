@@ -510,8 +510,8 @@ class IterationGraph:
 
     def refit_body(self):
         body_query = self.solver.body_query
-        if body_query is not None:
-            body_query.refit(self.control.body_next, merged=len(body_query.components) == 1)
+        if body_query is not None:  # the barrier's `edge_planes` queries the whole collider as one mesh
+            body_query.refit(self.control.body_next, merged=len(body_query.components) == 1 or self.solver.barrier)
 
     def prepare(self):
         state = self.state
@@ -532,14 +532,14 @@ class IterationGraph:
                 refit=False,
                 swept=solver.barrier,
             )
-            solver.mark_exempt(state.positions, self.body)
         if solver.dat is None:
             # (as `Solver.prepare`: the cloth contacts are detected at the start guess, its choice does not see them)
             solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate,
                            gradient=lambda x, inertial: self.energy.gradient(
                                x, inertial, state.positions, self.body, cloth_pairs=None,
                                body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness))
-            solver.hold_outside(state.candidate, self.body)
+            if solver.barrier:
+                state.candidate.copy_(solver.hold_start(state.positions, state.candidate, self.body, control))
             self.status[_REFRESH:_REFRESH + 1].zero_()
             self.condition.fill_(1)
             self.prepare_pending.zero_()
@@ -551,7 +551,8 @@ class IterationGraph:
                            x, inertial, state.positions, self.body, cloth_pairs=self.pairs,
                            pair_counts=self.pair_counts, body_stiffness=self.body_stiffness,
                            cloth_stiffness=self.cloth_stiffness, reference=self.snapshot.reference))
-        solver.hold_outside(target, self.body)
+        if solver.barrier:
+            target.copy_(solver.hold_start(state.positions, target, self.body, control))
         projection = solver.dat.project(
             self.snapshot, target, state.positions, pair_counts=self.pair_counts,
         )
@@ -612,7 +613,7 @@ class IterationGraph:
             graph=solver.graph,
         )
         proposal = solver.constrain(current + update[0], control)
-        solver.hold_outside(proposal, self.body)
+        proposal = solver.hold_outside(proposal, self.body)
         refresh = self.no_refresh
         if solver.dat is not None:
             projection = solver.dat.project(

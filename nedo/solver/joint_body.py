@@ -705,6 +705,7 @@ class JointBody:
             raise NotImplementedError("solver.initialization=extrapolated needs the plain solver, not JointBody")
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         solver.barrier, solver.base_energy.barrier_load = False, None  # the body takes part in DAT: the barrier here
+        solver.pair_planes = solver.base_energy.pair_planes = solver._no_pair_planes
         self.solver = solver
         self.config = config
         self.positions = body.clone()

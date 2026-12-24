@@ -2,6 +2,7 @@ import torch
 from torch.autograd.function import once_differentiable
 import warp as wp
 
+from ..collision.body import allocate_pair_planes
 from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
@@ -169,6 +170,8 @@ class Energy:
         # contact beyond the penalty, as of the last iteration. Friction and `body_wrench` count it. None = none.
         self.barrier_load = None
         self._no_loads = from_torch(model.rest.new_empty((0, 0)))
+        # Its planes against collider edges and corners, with their loads (the solver's; `PairPlanes`). Empty = none.
+        self.pair_planes = allocate_pair_planes(0, model.rest.device)[0]
         # Training: Kelvin-Voigt damping in the trajectory gradient (`build_trajectory`), as `gradient` always has it.
         self.trajectory_damping = False
         self._no_stick = self._stick_table(0)
@@ -281,7 +284,8 @@ class Energy:
                 (planes.collision_normals, wp.vec3), config.body_contact_radius,
                 config.body_contact_stiffness if body_stiffness is None else body_stiffness,
                 material.friction, config.friction_eps * config.dt, self.body_slip_wp,
-                self._no_loads if self.barrier_load is None else self.barrier_load, (wrench, wp.vec3)])
+                self._no_loads if self.barrier_load is None else self.barrier_load, self.pair_planes,
+                (wrench, wp.vec3)])
         return wrench
 
     def _body_arrays(self, contact):
@@ -328,6 +332,7 @@ class Energy:
         traj.edge_epsilon = self.solver_config.edge_eps
         traj.barrier_load = (self._no_loads if self.barrier_load is None or contact is None
                              else from_torch(self.barrier_load))
+        traj.pair_planes = self.pair_planes
         traj.damping = material.damping / config.dt if self.trajectory_damping else 0.0
         traj.bending_damping = material.bend_damping / config.dt if self.trajectory_damping else 0.0
         pair_count = len(traj.vertices) + len(traj.first_edges) if traj.cloth_k else 0
@@ -397,7 +402,7 @@ class Energy:
                     *body, config.body_contact_radius, body_k, material.friction, epsilon,
                     self.body_slip_wp if body_contact is not None else self._empty_planes,
                     self._no_loads if self.barrier_load is None or body_contact is None else self.barrier_load,
-                    grad_arg, self._drift_stats_wp,
+                    self.pair_planes, grad_arg, self._drift_stats_wp,
                 ],
             )
             elastic_count = max(self.cloth_faces, len(model.bending_indices)) if self.cloth_faces else 0

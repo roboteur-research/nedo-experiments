@@ -67,6 +67,16 @@ def crossings(x, faces, edges):
     return e[keep], f[keep], depth[keep]
 
 
+def collider_crossings(x, faces, body, body_faces):
+    """Is the deformable mesh cut by a collider mesh in one frame: (its edges through collider triangles, collider
+    edges through its triangles), each as `crossings` returns them, with ids into `mesh_edges(faces)` / `body_faces`
+    and `mesh_edges(body_faces)` / `faces`. The first is what a vertex-only barrier lets happen; the second also
+    catches a collider corner through a face."""
+    both = np.concatenate((x, body))
+    return (crossings(both, body_faces + len(x), mesh_edges(faces)),
+            crossings(both, faces, mesh_edges(body_faces) + len(x)))
+
+
 def rings(faces, edges, vertex_count, e, f, limit=6):
     """Mesh-edge hops between the closest vertices of each (edge, face) pair; limit + 1 beyond, inf across parts."""
     graph = sparse.coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(vertex_count,) * 2).tocsr()

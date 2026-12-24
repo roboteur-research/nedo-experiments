@@ -652,72 +652,696 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
 
 
 BARRIER_GAP = 0.1  # how close the barrier lets a vertex come to a contact plane, in contact radii
-BARRIER_YIELD = 2.0  # edge length over rest length beyond which the barrier lets the edge's vertices go
+PAIR_SLOTS = 8  # edge and corner pairs a vertex can be held by (`edge_planes`)
+PAIR_MARGIN = 0.5  # how far beside a collider edge or corner an edge or face still counts as on it, in contact radii
+_FLAT = 0.9998  # cosine of the angle between the faces of a collider edge below which it is no edge (1.1 degrees)
+# ... and above which a vertex at the edge gets its plane laid anew for every position (20 degrees; below, the plane
+# through its nearest point is at most that far from either face's, and smooth meshes stay as they were)
+_SHARP = 0.94
+_PAIR_VECTORS = ("points", "axis", "first", "second", "normals", "displacement")
 
 
-@wp.kernel
-def mark_let_go(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_length: wp.array[float],
-                cloth: wp.array[wp.uint8], limit: float,
-                points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], exempt: wp.array[wp.uint8]):
-    """exempt[v] = 1 for both vertices of every cloth edge that a collider has got through, or that is longer than
-    `limit` rest lengths: the barrier lets them go.
-    The barrier is per vertex, so a collider feature thinner than the cloth's cells gets between vertices (fingers
-    through a skirt). Held on both sides of it the cloth stays caught and is stretched (ballet: 1 run in 16 ended
-    with 680 edges beyond 2 rest lengths; two layers on a dancer: one edge 125 times). Let go, the penalty alone
-    lets them back through, as it always did.
-    "Got through": the two ends have contact planes of one collider component that face away from each other
-    (normals more than 120 degrees apart: not the two faces at a box's edge, where cloth lies around a corner),
-    and each end is behind the other's plane, so that part of the collider lies between them.
-    `cloth[v]` != 0: v is a vertex of the cloth. Solids are not let go: nothing gets through them, and a corner
-    hitting a soft ball stretches its surface beyond the limit."""
-    e = wp.tid()
-    a, b = int(edges[e, 0]), int(edges[e, 1])
-    if cloth[a] == wp.uint8(0) or cloth[b] == wp.uint8(0):
+@wp.struct
+class PairPlanes:
+    """The collider barrier at the collider's convex edges and corners, where one plane per vertex and collider
+    component, laid once per step, is not enough: per vertex up to `points.shape[1]` pairs (`edge_planes` lists
+    them for a step). For slot < count[i], three kinds:
+    - one of the vertex's edges with a collider edge (partner >= 0, other = -1), one of its faces with a collider
+      corner (partner, other >= 0): the barrier keeps them apart (`hold_outside_planes`). partner, other: the
+      other vertices of the edge or face, counted from base[i] (the first vertex of i's mesh where several are
+      held back to back; empty = 0);
+    - the vertex itself at a collider edge (partner = -1): its plane for that collider component is laid anew for
+      every position, as the plane of the edge's face it is farther in front of (`rim_planes`), so that it can
+      go around the edge within a step.
+    Fields:
+    - points: a point of the collider edge, or the corner, at the end of the step; `displacement`: its motion over
+      the step; `component`: its collider component;
+    - edge: axis (unit) and extent [m] from `points`, and the outward normals `first`, `second` of the collider's
+      two faces there. Corner: `axis` = the collider's outward direction at it;
+    - normals: an edge or corner pair's plane at the last hold, through `points` (zero: the pair did not ask for
+      one). Vertex i was held the barrier's gap in front of it; `load` [N]: what it carried at the last
+      `release_held`.
+    Empty arrays = none."""
+    count: wp.array[wp.int32]
+    base: wp.array[wp.int32]
+    partner: wp.array2d[wp.int32]
+    other: wp.array2d[wp.int32]
+    points: wp.array2d[wp.vec3]
+    axis: wp.array2d[wp.vec3]
+    extent: wp.array2d[float]
+    first: wp.array2d[wp.vec3]
+    second: wp.array2d[wp.vec3]
+    normals: wp.array2d[wp.vec3]
+    displacement: wp.array2d[wp.vec3]
+    component: wp.array2d[wp.int32]
+    load: wp.array2d[float]
+
+
+def allocate_pair_planes(vertices: int, device, slots: int = PAIR_SLOTS):
+    """`PairPlanes` for `vertices` vertices of one mesh (0 = none) and the tensors it is made of, by field name."""
+    tensors = {name: torch.zeros((vertices, slots, 3), device=device) for name in _PAIR_VECTORS}
+    tensors.update({name: torch.zeros((vertices, slots), dtype=torch.int32, device=device)
+                    for name in ("partner", "other", "component")})
+    tensors.update(count=torch.zeros(vertices, dtype=torch.int32, device=device),
+                   base=torch.zeros(0, dtype=torch.int32, device=device),
+                   extent=torch.zeros((vertices, slots), device=device),
+                   load=torch.zeros((vertices, slots), device=device))
+    return pair_plane_struct(tensors), tensors
+
+
+def pair_plane_struct(tensors) -> PairPlanes:
+    planes = PairPlanes()
+    for name, tensor in tensors.items():
+        setattr(planes, name, from_torch(tensor, dtype=wp.vec3 if name in _PAIR_VECTORS else None))
+    return planes
+
+
+@wp.struct
+class ColliderFeatures:
+    """The edges and corners of a collider mesh that a cloth edge or face can rest on (`collider_features`)."""
+    # (edges, 4): the ends c, d and the third vertices o1, o2 of its two faces (c, d, o1) and (d, c, o2), wound
+    # outwards
+    edges: wp.array2d[wp.int32]
+    edge_component: wp.array[wp.int32]
+    # (faces, 3): the edges / vertices this face answers for in a query that finds faces (-1: another face does,
+    # or it is none: an edge with other than two faces, a vertex whose faces do not close a ring around it)
+    face_edges: wp.array2d[wp.int32]
+    face_corners: wp.array2d[wp.int32]
+    # the neighbours of vertex p in order around it, counterclockwise from outside: ring[ring_start[p]:ring_start[p + 1]]
+    ring_start: wp.array[wp.int32]
+    ring: wp.array[wp.int32]
+    vertex_component: wp.array[wp.int32]
+
+
+def collider_features(faces: torch.Tensor, body: torch.Tensor, vertex_component: torch.Tensor):
+    """`ColliderFeatures` of the collider mesh `faces` (F, 3) over vertices at `body` (only to tell which way each
+    component is wound: its signed volume), and the tensors it holds."""
+    device = faces.device
+    triangles = faces.cpu().numpy().astype(np.int64)
+    component = vertex_component.cpu().numpy().astype(np.int64)
+    points = body.double().cpu().numpy()
+    points = points - points.mean(0)
+    count, vertices = len(triangles), len(points)
+    corners = points[triangles]
+    volume = np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2]))
+    face_component = component[triangles[:, 0]]
+    outward = np.bincount(face_component, weights=volume, minlength=int(component.max()) + 1) > 0
+    triangles = np.where(outward[face_component][:, None], triangles, triangles[:, ::-1])
+
+    # half-edges tail -> head with the face's third vertex, slot by slot
+    tail = triangles.T.reshape(-1)
+    head = triangles[:, [1, 2, 0]].T.reshape(-1)
+    third = triangles[:, [2, 0, 1]].T.reshape(-1)
+    face = np.tile(np.arange(count), 3)
+    slot = np.repeat(np.arange(3), count)
+    key = tail * vertices + head
+    order = np.argsort(key, kind="stable")
+    ordered = key[order]
+    repeated = ordered[1:] == ordered[:-1]
+    single = ~(np.concatenate(([False], repeated)) | np.concatenate((repeated, [False])))
+
+    def find(keys):
+        """Row of the half-edge with each key, -1 if there is none or more than one."""
+        at = np.minimum(np.searchsorted(ordered, keys), len(ordered) - 1)
+        return np.where((ordered[at] == keys) & single[at], order[at], -1)
+
+    twin = find(head * vertices + tail)
+    own = np.flatnonzero((tail < head) & (twin >= 0) & (find(key) >= 0))
+    edges = np.stack((tail[own], head[own], third[own], third[twin[own]]), 1)
+    face_edges = np.full((count, 3), -1, dtype=np.int64)
+    face_edges[face[own], slot[own]] = np.arange(len(own))
+
+    # the ring around each vertex: face (i, j, k) leads from neighbour j to neighbour k
+    following = find(tail * vertices + third)
+    first = np.full(vertices, -1, dtype=np.int64)
+    first[tail[::-1]] = np.arange(len(tail))[::-1]
+    degree = np.bincount(tail, minlength=vertices)
+    ring = np.full((vertices, max(int(degree.max()), 1)), -1, dtype=np.int64)
+    rows = first.copy()
+    closed = (first >= 0) & (degree >= 3)
+    for step in range(ring.shape[1]):
+        active = closed & (step < degree)
+        ring[active, step] = head[rows[active]]
+        rows[active] = following[rows[active]]
+        closed &= rows >= 0
+    closed &= rows == first
+    kept = closed[:, None] & (np.arange(ring.shape[1])[None] < degree[:, None])
+    ring_start = np.concatenate(([0], np.cumsum(np.where(closed, degree, 0))))
+    seen, where = np.unique(triangles.reshape(-1), return_index=True)
+    face_corners = np.full((count, 3), -1, dtype=np.int64)
+    face_corners[where[closed[seen]] // 3, where[closed[seen]] % 3] = seen[closed[seen]]
+
+    tensors = {name: torch.as_tensor(np.ascontiguousarray(values), dtype=torch.int32, device=device)
+               for name, values in (("edges", edges), ("edge_component", component[edges[:, 0]]),
+                                    ("face_edges", face_edges), ("face_corners", face_corners),
+                                    ("ring_start", ring_start), ("ring", ring[kept]),
+                                    ("vertex_component", component))}
+    features = ColliderFeatures()
+    for name, tensor in tensors.items():
+        setattr(features, name, from_torch(tensor))
+    return features, tensors
+
+
+@wp.struct
+class SurfaceRings:
+    """The edges and faces at each vertex of the deformable surface (`surface_rings`): vertex i has the edges
+    edge_ids[edge_start[i]:edge_start[i + 1]] of `edges` and the faces face_ids[face_start[i]:...] of `faces`."""
+    edges: wp.array2d[wp.int32]
+    faces: wp.array2d[wp.int32]
+    edge_start: wp.array[wp.int32]
+    edge_ids: wp.array[wp.int32]
+    face_start: wp.array[wp.int32]
+    face_ids: wp.array[wp.int32]
+
+
+def surface_rings(faces: torch.Tensor, vertices: int):
+    """`SurfaceRings` of the triangles `faces` (F, 3) over `vertices` vertices, and the tensors it holds."""
+    triangles = faces.cpu().numpy().astype(np.int64)
+    edges = np.unique(np.sort(np.concatenate((triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]])),
+                              axis=1), axis=0)
+
+    def incident(primitives):
+        ends = primitives.reshape(-1)
+        ids = np.repeat(np.arange(len(primitives)), primitives.shape[1])
+        return (np.concatenate(([0], np.cumsum(np.bincount(ends, minlength=vertices)))),
+                ids[np.argsort(ends, kind="stable")])
+
+    edge_start, edge_ids = incident(edges)
+    face_start, face_ids = incident(triangles)
+    tensors = {name: torch.as_tensor(np.ascontiguousarray(values), dtype=torch.int32, device=faces.device)
+               for name, values in (("edges", edges), ("faces", triangles), ("edge_start", edge_start),
+                                    ("edge_ids", edge_ids), ("face_start", face_start), ("face_ids", face_ids))}
+    rings = SurfaceRings()
+    for name, tensor in tensors.items():
+        setattr(rings, name, from_torch(tensor))
+    return rings, tensors
+
+
+@wp.func
+def rim_plane(i: int, component: int, x: wp.vec3, pairs: PairPlanes):
+    """For vertex i at x, if it is at convex edges of collider component `component` (`PairPlanes`, partner = -1):
+    of the planes of those edges' faces, the one x is farthest in front of, as (True, a point of it, its normal,
+    the motion of that point over the step); (False, ...) if it is at none. At one edge that is the face x is
+    over; at a corner, where several edges meet, likewise. Where the collider is convex this is its nearest face,
+    measured as the distance to the face's plane (beyond a 90 degree edge that is up to 1 / sqrt(2) of the
+    distance to the edge)."""
+    at = int(-1)
+    second = int(0)
+    clear = float(-1.0e30)
+    if pairs.count.shape[0] > 0:
+        for slot in range(pairs.count[i]):
+            if pairs.partner[i, slot] < 0 and pairs.component[i, slot] == component:
+                offset = x - pairs.points[i, slot]
+                if wp.dot(offset, pairs.first[i, slot]) > clear:
+                    clear = wp.dot(offset, pairs.first[i, slot])
+                    at = slot
+                    second = 0
+                if wp.dot(offset, pairs.second[i, slot]) > clear:
+                    clear = wp.dot(offset, pairs.second[i, slot])
+                    at = slot
+                    second = 1
+    if at < 0:
+        return False, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0)
+    normal = wp.where(second == 1, pairs.second[i, at], pairs.first[i, at])
+    return True, pairs.points[i, at], normal, pairs.displacement[i, at]
+
+
+@wp.func
+def rim_planes(i: int, x: wp.vec3, pairs: PairPlanes,
+               points: wp.array2d[wp.vec3], displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3]):
+    """Lays vertex i's plane per collider component anew for its position x where it is at a convex collider edge
+    (`rim_plane`); the others stay as the step's body query left them. Called where the planes are first read in
+    an iteration (the energy gradient), by the vertex's own thread only."""
+    if pairs.count.shape[0] == 0 or pairs.count[i] == 0:
         return
-    xa, xb = positions[a], positions[b]
-    go = int(wp.length(xb - xa) > limit * rest_length[e])
     for shape in range(points.shape[1]):
-        na, nb = normals[a, shape], normals[b, shape]
-        if (wp.dot(na, nb) < -0.5 and wp.dot(xb - points[a, shape], na) < 0.0
-                and wp.dot(xa - points[b, shape], nb) < 0.0):
-            go = 1
-    if go != 0:
-        exempt[a] = wp.uint8(1)
-        exempt[b] = wp.uint8(1)
+        found, point, normal, motion = rim_plane(i, shape, x, pairs)
+        if found:
+            points[i, shape] = point
+            normals[i, shape] = normal
+            displacement[i, shape] = motion
+
+
+_SlotSlack = wp.types.vector(length=PAIR_SLOTS, dtype=float)
+
+
+@wp.func
+def _add_pair(i: int, partner: int, other: int, point: wp.vec3, axis: wp.vec3, extent: float,
+              first: wp.vec3, second: wp.vec3, motion: wp.vec3, component: int, slack: float,
+              slacks: _SlotSlack, pairs: PairPlanes):
+    """One more pair for vertex i (fields as in `PairPlanes`); `slack`: how far it is from binding. When the slots
+    are full, the pairs farthest from binding go. Returns the slots' slacks."""
+    kept = slacks
+    used = pairs.count[i]
+    slot = int(used)
+    if used == pairs.points.shape[1]:
+        slot = int(0)
+        for filled in range(1, used):
+            if kept[filled] > kept[slot]:
+                slot = filled
+        if slack >= kept[slot]:
+            return kept
+    else:
+        pairs.count[i] = used + 1
+    kept[slot] = slack
+    pairs.partner[i, slot] = partner
+    pairs.other[i, slot] = other
+    pairs.points[i, slot] = point
+    pairs.axis[i, slot] = axis
+    pairs.extent[i, slot] = extent
+    pairs.first[i, slot] = first
+    pairs.second[i, slot] = second
+    pairs.normals[i, slot] = wp.vec3(0.0)
+    pairs.displacement[i, slot] = motion
+    pairs.component[i, slot] = component
+    pairs.load[i, slot] = 0.0
+    return kept
+
+
+@wp.func
+def _across(a: wp.vec3, b: wp.vec3, c: wp.vec3, axis: wp.vec3, length: float, pad: float):
+    """Whether edge a b lies across the edge from c along the unit `axis` over `length`, seen along the direction
+    normal to both: the feet of their common normal are on both edges, to within `pad`."""
+    edge = b - a
+    offset = a - c
+    edge_sq = wp.dot(edge, edge)
+    cosine = wp.dot(edge, axis)
+    sine_sq = edge_sq - cosine * cosine
+    if sine_sq <= 4.0e-4 * edge_sq:  # parallel to within a degree
+        return False
+    s = (cosine * wp.dot(axis, offset) - wp.dot(edge, offset)) / sine_sq
+    t = (edge_sq * wp.dot(axis, offset) - cosine * wp.dot(edge, offset)) / sine_sq
+    margin = pad / wp.sqrt(edge_sq)
+    return s >= -margin and s <= 1.0 + margin and t >= -pad and t <= length + pad
+
+
+@wp.func
+def _crosses(p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3):
+    """Whether the segment p q passes through the triangle a b c."""
+    along = q - p
+    ab = b - a
+    ac = c - a
+    h = wp.cross(along, ac)
+    det = wp.dot(ab, h)
+    if det == 0.0:
+        return False
+    offset = p - a
+    u = wp.dot(offset, h) / det
+    if u < 0.0 or u > 1.0:
+        return False
+    g = wp.cross(offset, ab)
+    v = wp.dot(along, g) / det
+    if v < 0.0 or u + v > 1.0:
+        return False
+    t = wp.dot(ac, g) / det
+    return t >= 0.0 and t <= 1.0
+
+
+@wp.func
+def _edge_pair_normal(a: wp.vec3, b: wp.vec3, point: wp.vec3, axis: wp.vec3, extent: float,
+                      first: wp.vec3, second: wp.vec3, margin: float):
+    """Normal of the plane that keeps edge a b off the collider edge from `point` along the unit `axis` over
+    `extent`, whose two faces have the outward normals `first` and `second`: of the planes through the collider
+    edge that have the collider behind them, the one a b is farthest in front of (or least behind). Three can be
+    it: the planes of the two faces, and the plane parallel to a b if the faces are behind it (both ends of a b
+    are then equally far from it: the edge is moved out as a whole, along the two edges' common normal).
+    An edge in front of any of them is clear of the collider's edge, so cloth that lies on one face is not pushed
+    for being behind the plane of the other.
+    Zero if a b does not lie across the collider edge (`_across`: over the faces the ends' own planes do, beside
+    the edge's ends its neighbours and the corners)."""
+    if not _across(a, b, point, axis, extent, margin):
+        return wp.vec3(0.0)
+    best = first
+    clear = _edge_clear(first, a, b, point)
+    if _edge_clear(second, a, b, point) > clear:
+        best = second
+        clear = _edge_clear(second, a, b, point)
+    normal = wp.cross(axis, b - a)
+    size = wp.length(normal)
+    if size >= 1.0e-9:
+        normal = normal / size
+        if wp.dot(normal, first + second) < 0.0:
+            normal = -normal
+        # the faces leave the edge along first x axis and axis x second
+        if (wp.dot(normal, wp.cross(first, axis)) <= 0.0 and wp.dot(normal, wp.cross(axis, second)) <= 0.0
+                and wp.dot(normal, a - point) > clear):
+            best = normal
+    return best
+
+
+@wp.func
+def _edge_clear(normal: wp.vec3, a: wp.vec3, b: wp.vec3, point: wp.vec3):
+    return wp.min(wp.dot(normal, a - point), wp.dot(normal, b - point))
+
+
+@wp.func
+def _edge_distance(a: wp.vec3, b: wp.vec3, point: wp.vec3, axis: wp.vec3):
+    """Distance between the line of a b and the line through `point` along the unit `axis`."""
+    normal = wp.cross(axis, b - a)
+    size = wp.length(normal)
+    if size < 1.0e-9:
+        return wp.length(wp.cross(axis, a - point))
+    return wp.abs(wp.dot(normal, a - point)) / size
+
+
+@wp.func
+def _corner_pair_normal(a: wp.vec3, b: wp.vec3, c: wp.vec3, corner: wp.vec3, outward: wp.vec3, margin: float):
+    """Normal of the plane that keeps face a b c off a collider corner: the plane through the corner and parallel to
+    the face, facing the collider's `outward` direction there (unit). The three vertices are equally far in front
+    of it. Zero if the corner is not over the face to within `margin` (beside it the face's edges take over), or
+    if the face is edge-on to that direction."""
+    normal = wp.cross(b - a, c - a)
+    size = wp.length(normal)
+    if size == 0.0:
+        return wp.vec3(0.0)
+    normal = normal / size
+    facing = wp.dot(normal, outward)
+    if wp.abs(facing) < 0.2:
+        return wp.vec3(0.0)
+    if facing < 0.0:
+        normal = -normal
+    closest, _ = triangle_closest_point(a, b, c, corner)
+    offset = corner - closest
+    if wp.length(offset - wp.dot(offset, normal) * normal) > margin:
+        return wp.vec3(0.0)
+    return normal
+
+
+@wp.func
+def _edge_pairs(
+    i: int, k: int, positions: wp.array[wp.vec3], target: wp.array[wp.vec3],
+    current: wp.array[wp.vec3], next: wp.array[wp.vec3], collider: ColliderFeatures, rings: SurfaceRings,
+    points: wp.array2d[wp.vec3], lo: wp.vec3, hi: wp.vec3, gap: float, margin: float, slacks: _SlotSlack,
+    pairs: PairPlanes,
+):
+    """Pairs for vertex i with collider edge k: of the edges at i, and of i itself (see `edge_planes`; `points`:
+    the planes per component; `lo`, `hi`: the box around the edges at i)."""
+    kept = slacks
+    c, d = collider.edges[k, 0], collider.edges[k, 1]
+    c1, d1 = next[c], next[d]
+    axis = d1 - c1
+    length = wp.length(axis)
+    if length == 0.0 or wp.max(wp.max(wp.min(c1, d1) - hi, lo - wp.max(c1, d1))) > 0.0:
+        return kept
+    axis = axis / length
+    side = next[collider.edges[k, 3]] - c1
+    first = wp.normalize(wp.cross(axis, next[collider.edges[k, 2]] - c1))
+    second = wp.normalize(wp.cross(side, axis))
+    blunt = wp.dot(first, second)
+    if blunt > _FLAT or wp.dot(first, side) >= 0.0:  # flat, or a valley: nothing rests on it
+        return kept
+    # the collider edge at the start of the step
+    c0, d0 = current[c], current[d]
+    # The vertex itself is at this edge if its nearest point of the collider is on it: its plane then follows it
+    # around the edge (`rim_planes`). Never left out for want of slots.
+    nearest = points[i, collider.edge_component[k]] - c1
+    beside = nearest - wp.clamp(wp.dot(nearest, axis), 0.0, length) * axis
+    if blunt < _SHARP and wp.length(beside) < 1.0e-5 + 1.0e-4 * length:
+        kept = _add_pair(i, -1, -1, c1, axis, length, first, second, c1 - c0, collider.edge_component[k],
+                         -1.0e30, kept, pairs)
+    third0, fourth0 = current[collider.edges[k, 2]], current[collider.edges[k, 3]]
+    axis0 = d0 - c0
+    length0 = wp.length(axis0)
+    if length0 == 0.0:
+        return kept
+    axis0 = axis0 / length0
+    first0 = wp.normalize(wp.cross(axis0, third0 - c0))
+    second0 = wp.normalize(wp.cross(fourth0 - c0, axis0))
+    for q in range(rings.edge_start[i], rings.edge_start[i + 1]):
+        e = rings.edge_ids[q]
+        a, b = rings.edges[e, 0], rings.edges[e, 1]
+        a_s, b_s, a_t, b_t = positions[a], positions[b], target[a], target[b]
+        # With both ends the gap in front of the collider's faces, an edge of length L reaches a collider edge whose
+        # faces meet at an angle t (between their normals) only if tan(t / 2) > 2 gap / L: blunter ones are left to
+        # the vertices' planes (on a smooth mesh that is nearly all of them).
+        if (1.0 - blunt) * wp.length_sq(b_s - a_s) <= 4.0 * gap * gap * (1.0 + blunt):
+            continue
+        before = _edge_pair_normal(a_s, b_s, c0, axis0, length0, first0, second0, margin)
+        moved = _edge_pair_normal(a_s, b_s, c1, axis, length, first, second, margin)
+        guess = _edge_pair_normal(a_t, b_t, c1, axis, length, first, second, margin)
+        if wp.length_sq(before) == 0.0 or _edge_clear(before, a_s, b_s, c0) < 0.0:
+            # not in front of the collider edge at the start: cut by its faces there, or beyond the collider
+            if not (_crosses(a_s, b_s, c0, d0, third0) or _crosses(a_s, b_s, d0, c0, fourth0)):
+                continue
+        slack = float(1.0e30)
+        if wp.length_sq(moved) > 0.0:
+            slack = _edge_distance(a_s, b_s, c1, axis)
+        if wp.length_sq(guess) > 0.0:
+            slack = wp.min(slack, _edge_distance(a_t, b_t, c1, axis))
+        if slack - gap < wp.length(b_s - a_s):
+            kept = _add_pair(i, a + b - i, -1, c1, axis, length, first, second, c1 - c0,
+                             collider.edge_component[k], slack, kept, pairs)
+    return kept
+
+
+@wp.func
+def _corner_pairs(
+    i: int, p: int, positions: wp.array[wp.vec3], target: wp.array[wp.vec3],
+    current: wp.array[wp.vec3], next: wp.array[wp.vec3], collider: ColliderFeatures, rings: SurfaceRings,
+    lo: wp.vec3, hi: wp.vec3, gap: float, margin: float, slacks: _SlotSlack, pairs: PairPlanes,
+):
+    """Pairs for vertex i of the faces at i with collider vertex p (see `edge_planes`; `lo`, `hi`: the box around
+    them)."""
+    kept = slacks
+    first, last = collider.ring_start[p], collider.ring_start[p + 1]
+    p0, p1 = current[p], next[p]
+    if wp.max(wp.max(p1 - hi, lo - p1)) > 0.0:
+        return kept
+    outward = wp.vec3(0.0)
+    for m in range(first, last):
+        following = m + 1
+        if following == last:
+            following = first
+        outward += wp.cross(next[collider.ring[m]] - p1, next[collider.ring[following]] - p1)
+    if wp.length_sq(outward) == 0.0:
+        return kept
+    outward = wp.normalize(outward)
+    # how pointed the corner is: the cosine of the largest angle between `outward` and a face at it
+    pointed = float(1.0)
+    for m in range(first, last):
+        following = m + 1
+        if following == last:
+            following = first
+        face = wp.cross(next[collider.ring[m]] - p1, next[collider.ring[following]] - p1)
+        if wp.length_sq(face) > 0.0:
+            pointed = wp.min(pointed, wp.dot(wp.normalize(face), outward))
+    for q in range(rings.face_start[i], rings.face_start[i + 1]):
+        f = rings.face_ids[q]
+        a, b, c = rings.faces[f, 0], rings.faces[f, 1], rings.faces[f, 2]
+        a_s, b_s, c_s = positions[a], positions[b], positions[c]
+        a_t, b_t, c_t = target[a], target[b], target[c]
+        size = wp.max(wp.length(b_s - a_s), wp.max(wp.length(c_s - b_s), wp.length(a_s - c_s)))
+        # With its vertices the gap in front of the collider's faces, a face of this size reaches the corner only if
+        # those faces fall away from it by an angle t with tan(t) > gap / size (as for edges, `_edge_pairs`).
+        if pointed > 0.0 and (1.0 - pointed * pointed) * size * size <= gap * gap * pointed * pointed:
+            continue
+        before = _corner_pair_normal(a_s, b_s, c_s, p0, outward, margin)
+        moved = _corner_pair_normal(a_s, b_s, c_s, p1, outward, margin)
+        guess = _corner_pair_normal(a_t, b_t, c_t, p1, outward, margin)
+        if wp.length_sq(before) == 0.0 or wp.dot(before, a_s - p0) < 0.0:
+            # not in front of the corner at the start: pierced by the collider's edges there, or beyond the collider
+            pierced = int(0)
+            for m in range(first, last):
+                if _crosses(p0, current[collider.ring[m]], a_s, b_s, c_s):
+                    pierced += 1
+            if pierced == 0:
+                continue
+        slack = float(1.0e30)
+        if wp.length_sq(moved) > 0.0:
+            slack = wp.dot(moved, a_s - p1)
+        if wp.length_sq(guess) > 0.0:
+            slack = wp.min(slack, wp.dot(guess, a_t - p1))
+        if slack - gap < size:
+            partner = int(b)
+            other = int(c)
+            if i == b:
+                partner = int(c)
+                other = int(a)
+            elif i == c:
+                partner = int(a)
+                other = int(b)
+            kept = _add_pair(i, partner, other, p1, outward, 0.0, wp.vec3(0.0), wp.vec3(0.0), p1 - p0,
+                             collider.vertex_component[p], slack, kept, pairs)
+    return kept
 
 
 @wp.kernel
-def hold_outside_planes(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
-                        points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float):
-    """The collider barrier: a vertex (not `exempt`: pinned, or let go by `mark_let_go`) closer than `gap`
-    to one of its contact planes, or behind it, is moved out to that gap along the plane's normal. Applied to what
-    the solver proposes, before DAT: the half-space is convex and DAT only shortens the move from a position that
-    was in it, so a step ends in front of every plane it used. Two sweeps over several planes: a later plane can
-    push a vertex back behind an earlier one."""
+def edge_planes(
+    positions: wp.array[wp.vec3], target: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
+    current: wp.array[wp.vec3], next: wp.array[wp.vec3], mesh: wp.uint64,
+    collider: ColliderFeatures, rings: SurfaceRings,
+    points: wp.array2d[wp.vec3], motion: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
+    gap: float, margin: float, pairs: PairPlanes,
+):
+    """The pairs the collider barrier holds apart during a step, beyond vertex and face: for vertex i, into `pairs`.
+
+    The plane per collider component (`points`, `normals`, with its `motion`) keeps vertices in front of faces.
+    That leaves an edge free to cut a collider edge it lies across, and a face to be pierced by a collider corner:
+    features thinner than the cloth's cells get between its vertices. So the barrier also keeps
+    - every edge at i off every convex collider edge it lies across (`_edge_pair_normal`),
+    - every face at i off every collider corner over it (`_corner_pair_normal`),
+    each by a plane through the collider's edge or corner, which `hold_outside_planes` lays anew for every position
+    it holds: the edge may turn about the collider's edge and slide along and across it, as a straight edge on an
+    edge does, and is pushed out along the two edges' common normal. (One plane per pair and step, laid for the
+    start or for the start guess, was tried first: an edge held at the gap cannot turn within the step, and the
+    solve ends too far from the guess for the guess's plane to be the right one.)
+    Third, vertex i itself where its nearest point of the collider is on a convex edge: its plane per component,
+    laid once per step through that point, is the right one only while the vertex stays where it is, and keeps it
+    from going around the edge. Beside a thin plate that moves 7 mm per step that plane is at the plate's upper
+    rim while the edge pairs at its lower rim push the vertex down past it; cloth around the rim was then pressed
+    between the two, and a 0.2 kg plate dropped on a sheet came back up to 6 % above its drop height (25-45 %
+    without friction; the reported wrench was half the force the cloth took). Such a vertex is listed with the
+    edge and gets its plane laid for every position (`rim_planes`).
+    Which pairs of edges and faces are listed here, once per step:
+    - those in front of the collider's edge or corner at the start of the step (`positions` against the collider
+      at `current`): a collider that moves into the cloth then pushes it ahead whatever its speed, and cloth on the
+      other side of a thin collider is not taken for cloth on this side;
+    - those the collider's faces at the edge, or its edges at the corner, cut at the start: they are put back;
+    - and of both only those where the start, or the start guess `target` (as the planes per component leave it),
+      is less than the edge's own length (the face's longest edge) from the gap in front of the collider at
+      `next`. The solve can end far from the guess: cloth let go by a rising plate moved 12 mm in a step.
+    `margin`: how far beside a collider edge or corner an edge or face still counts as across or over it.
+    `mesh` is the whole collider at `next`; `exempt` vertices get none."""
     i = wp.tid()
+    pairs.count[i] = 0
     if exempt[i] != wp.uint8(0):
         return
+    x_i = positions[i]
+    nearest = float(1.0e30)
+    carried = wp.vec3(0.0)
+    for shape in range(points.shape[1]):
+        distance = wp.abs(wp.dot(x_i - points[i, shape], normals[i, shape]))
+        if distance < nearest:
+            nearest = distance
+            carried = motion[i, shape]
+    lo = wp.min(x_i, target[i])
+    hi = wp.max(x_i, target[i])
+    span = float(0.0)
+    for q in range(rings.edge_start[i], rings.edge_start[i + 1]):
+        e = rings.edge_ids[q]
+        span = wp.max(span, wp.length(positions[rings.edges[e, 1]] - positions[rings.edges[e, 0]]))
+        for end in range(2):
+            j = rings.edges[e, end]
+            lo = wp.min(lo, wp.min(positions[j], target[j]))
+            hi = wp.max(hi, wp.max(positions[j], target[j]))
+    # the collider's parts near the vertex, also where they come from
+    pad = wp.vec3(gap + margin + span)
+    lo = wp.min(lo, lo + carried) - pad
+    hi = wp.max(hi, hi + carried) + pad
+    if nearest > wp.length(hi - lo):
+        return
+    slacks = _SlotSlack()
+    query = wp.mesh_query_aabb(mesh, lo, hi)
+    face = int(0)
+    while wp.mesh_query_aabb_next(query, face):
+        for side in range(3):
+            k = collider.face_edges[face, side]
+            if k >= 0:
+                slacks = _edge_pairs(i, k, positions, target, current, next, collider, rings,
+                                     points, lo, hi, gap, margin, slacks, pairs)
+            p = collider.face_corners[face, side]
+            if p >= 0:
+                slacks = _corner_pairs(i, p, positions, target, current, next, collider, rings,
+                                       lo, hi, gap, margin, slacks, pairs)
+
+
+@wp.func
+def _pair_count(pairs: PairPlanes, i: int):
+    if pairs.count.shape[0] == 0:
+        return 0
+    return pairs.count[i]
+
+
+@wp.func
+def _in_front(j: int, source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
+              points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float, pairs: PairPlanes):
+    """source[j] moved out to `gap` in front of vertex j's plane per collider component: the step's (`points`,
+    `normals`), or where j is at a collider edge the one laid for source[j] (`rim_plane`). Two sweeps over several
+    planes: a later plane can push a vertex back behind an earlier one."""
+    x = source[j]
+    if exempt[j] != wp.uint8(0):
+        return x
     shapes = points.shape[1]
-    shift = wp.vec3(0.0)
     for _sweep in range(wp.min(shapes, 2)):
         for shape in range(shapes):
-            normal = normals[i, shape]
-            depth = gap - wp.dot(positions[i] + shift - points[i, shape], normal)
+            found, point, normal, _motion = rim_plane(j, shape, x, pairs)
+            if not found:
+                point = points[j, shape]
+                normal = normals[j, shape]
+            depth = gap - wp.dot(x - point, normal)
             if depth > 0.0:
-                shift += depth * normal
-    if shift[0] != 0.0 or shift[1] != 0.0 or shift[2] != 0.0:
-        positions[i] = positions[i] + shift
+                x += depth * normal
+    return x
+
+
+@wp.kernel
+def hold_outside_planes(source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
+                        points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float, margin: float,
+                        pairs: PairPlanes, positions: wp.array[wp.vec3]):
+    """The collider barrier: `positions` = `source` held outside the collider. A vertex (not `exempt`: pinned)
+    closer than `gap` to one of its planes, or behind it, is moved out to that gap along the plane's normal.
+    Its planes:
+    - one per collider component (`points`, `normals`), for the step: the half-space is convex and DAT only
+      shortens the move from a position that was in it, so a step ends in front of every such plane;
+    - one per pair of `pairs` (its edges on collider edges, its faces on collider corners: `edge_planes`), laid
+      here for `source` as the planes per component leave it (`_edge_pair_normal`, `_corner_pair_normal`; `margin`
+      as in `edge_planes`) and written to `pairs.normals`. Every vertex of the pair lays the same plane, so the
+      edge or face is moved out as a whole. This set is not convex: where DAT shortens the move of one end only,
+      the pair can end short of the gap, and is put right at the next hold.
+    Applied to what the solver proposes, before DAT."""
+    i = wp.tid()
+    if exempt[i] != wp.uint8(0):
+        positions[i] = source[i]
+        return
+    slots = _pair_count(pairs, i)
+    x = _in_front(i, source, exempt, points, normals, gap, pairs)
+    if slots > 0:
+        base = int(0)
+        if pairs.base.shape[0] > 0:
+            base = pairs.base[i]
+        for slot in range(slots):
+            normal = wp.vec3(0.0)
+            if pairs.partner[i, slot] >= 0:
+                partner = _in_front(base + pairs.partner[i, slot], source, exempt, points, normals, gap, pairs)
+                if pairs.other[i, slot] < 0:
+                    normal = _edge_pair_normal(x, partner, pairs.points[i, slot], pairs.axis[i, slot],
+                                               pairs.extent[i, slot], pairs.first[i, slot], pairs.second[i, slot],
+                                               margin)
+                else:
+                    other = _in_front(base + pairs.other[i, slot], source, exempt, points, normals, gap, pairs)
+                    normal = _corner_pair_normal(x, partner, other, pairs.points[i, slot], pairs.axis[i, slot],
+                                                 margin)
+            pairs.normals[i, slot] = normal
+        held = x
+        shapes = points.shape[1]
+        for _sweep in range(2):
+            for slot in range(slots):
+                normal = pairs.normals[i, slot]
+                depth = gap - wp.dot(held - pairs.points[i, slot], normal)
+                if depth > 0.0:
+                    held += depth * normal
+            for shape in range(shapes):
+                found, point, normal, _motion = rim_plane(i, shape, held, pairs)
+                if not found:
+                    point = points[i, shape]
+                    normal = normals[i, shape]
+                depth = gap - wp.dot(held - point, normal)
+                if depth > 0.0:
+                    held += depth * normal
+        x = held
+    positions[i] = x
 
 
 @wp.kernel
 def release_held(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                  points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float,
-                 gradient: wp.array[wp.vec3], load: wp.array2d[float]):
+                 gradient: wp.array[wp.vec3], load: wp.array2d[float], pairs: PairPlanes):
     """The energy gradient at `positions` as the optimizer may see it under the collider barrier: where a vertex is
     held at a plane (within `gap` of it), the part of the gradient that pushes it into the plane is taken out, as
     the plane takes that load. What is left is zero at the constrained minimum; with it left in, the loads the
     barrier carries would dominate the network's gradient normalisation and it would stop solving the rest.
-    load[i, shape] [N] = what was taken out: the barrier's reaction on vertex i along the normal."""
+    load[i, shape] [N] = what was taken out: the barrier's reaction on vertex i along the normal; for the planes
+    of `pairs`, `pairs.load`."""
     i = wp.tid()
     taken = wp.vec3(0.0)
     for shape in range(points.shape[1]):
@@ -727,6 +1351,13 @@ def release_held(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
             push = wp.max(wp.dot(gradient[i] - taken, normal), 0.0)
             taken += push * normal
         load[i, shape] = push
+    for slot in range(_pair_count(pairs, i)):
+        normal = pairs.normals[i, slot]
+        push = float(0.0)
+        if exempt[i] == wp.uint8(0) and wp.dot(positions[i] - pairs.points[i, slot], normal) <= gap:
+            push = wp.max(wp.dot(gradient[i] - taken, normal), 0.0)
+            taken += push * normal
+        pairs.load[i, slot] = push
     if taken[0] != 0.0 or taken[1] != 0.0 or taken[2] != 0.0:
         gradient[i] = gradient[i] - taken
 
@@ -734,7 +1365,7 @@ def release_held(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
 @wp.kernel
 def held_backward(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                   points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float,
-                  gradient: wp.array[wp.vec3]):
+                  gradient: wp.array[wp.vec3], pairs: PairPlanes):
     """Training: backpropagation through `hold_outside_planes`. Where it put a vertex (`positions`, its output) at
     a plane (within `gap`, as `release_held` tells held vertices), moving the input along the normal does not move
     the output: the gradient with respect to the output loses its normal component (Jacobian I - n n^T; at a
@@ -746,6 +1377,10 @@ def held_backward(positions: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
     for shape in range(points.shape[1]):
         normal = normals[i, shape]
         if wp.dot(positions[i] - points[i, shape], normal) <= gap:
+            g = g - wp.dot(g, normal) * normal
+    for slot in range(_pair_count(pairs, i)):
+        normal = pairs.normals[i, slot]
+        if wp.dot(positions[i] - pairs.points[i, slot], normal) <= gap:
             g = g - wp.dot(g, normal) * normal
     gradient[i] = g
 
@@ -874,6 +1509,7 @@ class BodyContactQuery:
         self._cache_val = None
         self._refit_plan_key = None
         self._refit_plan = None
+        self._features = None
 
     def _get_refit_plan(self, meshes, device):
         key = tuple(m.id for m in meshes)
@@ -918,6 +1554,14 @@ class BodyContactQuery:
         if leaf_n > 0:
             self.launcher.launch(_refit_bvh_all, leaf_n,
                                  inputs=[ids_wp, leaf_off_wp, n], device=dev)
+
+    def features(self, body) -> ColliderFeatures:
+        """The mesh's edges and corners for `edge_planes`, built at the first call (`body`: its vertices then)."""
+        if self._features is None:
+            component = torch.zeros(len(body), dtype=torch.int32, device=body.device)
+            component[self._comp_verts.long()] = self._comp_ids
+            self._features = collider_features(self.faces, body, component)
+        return self._features[0]
 
     def invalidate_cache(self, prev_faces=None):
         """Reset temporal contact cache after target planes are overwritten externally."""

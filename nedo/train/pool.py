@@ -160,11 +160,13 @@ class EpisodePool:
         if state.candidate is None:
             self._pending.append(episode)
         else:
-            # A resumed frame: its planes and the barrier's let-go vertices again (both depend only on the frame's
-            # start). Not saved: the barrier's last loads and the stick state, which start empty.
+            # A resumed frame: its planes and its pairs with collider edges and corners again (they depend only on
+            # the frame's start; which pairs are listed also on the start guess, for which the inertial position
+            # stands here: within g dt^2 of it). Not saved: the barrier's last loads and the stick state, which
+            # start empty.
             state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current,
                                                          swept=solver.barrier)
-            solver.mark_exempt(state.positions, state.body_contact)
+            solver.hold_start(state.positions, state.inertial, state.body_contact, control)
             state.collision_snapshot = solver.detect(state.inertial)
             cache_episode_trajectory(episode)
         return episode

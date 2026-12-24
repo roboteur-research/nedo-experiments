@@ -492,7 +492,8 @@ class _DeformableBodyGraph:
             float(cfg.dt), float(cfg.gravity),
             base_energy._empty_planes, base_energy._empty_planes, base_energy._empty_planes,
             float(cfg.body_contact_radius), 0.0, float(mat.friction), float(cfg.friction_eps * cfg.dt),
-            base_energy._empty_planes, base_energy._no_loads, self.cloth_grad_wp, self.drift_stats_wp,
+            base_energy._empty_planes, base_energy._no_loads, base_energy.pair_planes, self.cloth_grad_wp,
+            self.drift_stats_wp,
         ])
         elastic_count = max(len(solver.model.faces), len(solver.model.bending_indices))
         if elastic_count:
@@ -639,6 +640,7 @@ class DeformableBody:
         wp.init()
         solver.base_energy.disable_stick()  # static friction state is only committed by the plain solver
         solver.barrier, solver.base_energy.barrier_load = False, None  # the body takes part in DAT: the barrier here
+        solver.pair_planes = solver.base_energy.pair_planes = solver._no_pair_planes
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
         self.device, self.nv, self.nb = body.device, len(solver.model.rest), len(body)
         self.positions = body.clone()
