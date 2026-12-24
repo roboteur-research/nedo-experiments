@@ -105,8 +105,8 @@ class SolverConfig:
     # > 0: when the network's step-scale controller asks for all it can raise per iteration (+1 e-fold, on every
     # axis), the raise is what the secant along the last move measures, up to this many e-folds
     # (`nn.network.secant_raise`): the first step after rest no longer spends its iterations climbing.
-    # 0 = the network's own +1.
-    scale_raise: float = 6.0
+    # 0 = the network's own +1. Opt-in (6 is what was evaluated): single landing / sliding cases get worse at K <= 8.
+    scale_raise: float = 0.0
     rest_exclusion_radius: float = 0.0
     filter_rings: int = 2
     edge_eps: float = 1e-5

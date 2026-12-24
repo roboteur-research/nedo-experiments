@@ -39,7 +39,7 @@ def test_first_step_after_rest():
     """A sheet at rest on top of the sphere gets a bump of upward velocity (0.5 m/s at its centre). Without the
     secant raise the step scale climbs back by its +1 per iteration (4-5 iterations of the step's 15); with it,
     one iteration raises it by what is missing, and the step ends closer to its converged answer (measured
-    0.4-0.6 of the error). At rest the raise never acts: no iteration raises the scale by more than the
+    0.2-0.45 of the error). At rest the raise never acts: no iteration raises the scale by more than the
     controller's own +1. The fused kernels and the PyTorch network give the same raise."""
     cap = [*es.CAP, "material.tri_ke=10", "material.tri_ka=20"]
     with tempfile.TemporaryDirectory() as directory:

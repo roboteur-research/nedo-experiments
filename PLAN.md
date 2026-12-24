@@ -15,7 +15,8 @@ Where things stand:
 - Network: the default is still the released 2026-12-08. The candidate is the two-level network trained on the
   stiff recipe and on the solver we run (`train_coarse_stiff_1m_solver.yaml`): ×0.67–0.69 of the plain 1M error at
   K = 15, no step-scale stall in 2 seeds. What decides it: step time at equal accuracy (not measured), the can
-  check (runs away at K = 15–30 in seed 1), the first step after rest, and whether more seeds stay stall-free.
+  check (runs away at K = 15–30 in seed 1), and whether more seeds stay stall-free. (Its loss on the first step
+  after rest goes away with `solver.scale_raise`, opt-in.)
 - The aim behind the network work: K = 8 as good as today's K = 15, worth 1.6–1.7× per step on plain scenes.
 
 ## TODO (in priority order)
@@ -25,10 +26,16 @@ Where things stand:
   seeds 3–4 (stall rate); soft-recipe two-level on the real solver (`train_coarse_1m_solver.yaml`: is the stiff
   recipe needed?); 8-edge coarse nodes (`train_coarse8_stiff_1m_solver.yaml`: cheaper coarse graph). Then retest
   the extrapolated start with it (its stalled rigid modes are what a coarse level should converge).
-- [ ] **What the network still gets wrong**, any architecture: the first step after rest (two-level worse there);
-  the stiff swing (energy gain to K = 60); K = 5 (can, slide); tri_ke 1000 (needs a fine level that smooths at κ of
-  thousands, or more levels); stiff folds at rest plateau at ~1 vertex weight. Depth 2 stalls at the step-scale
-  floor even trained with the barrier: dropped unless that is fixed.
+- [ ] **First step after rest**: the cause is the controller's +1 per iteration (3–5 of a step's iterations spent
+  climbing), fixed engine-side by the opt-in secant raise `solver.scale_raise: 6` (CODE.md "Step scale after
+  rest"): kick rows ×0.3–0.9 for all three networks (two-level soft kick ×0.05–0.12 at K ≥ 15), "all" ×0.73–0.94,
+  rest and stall unchanged. Not the default: one step row per network gets 6–26 % worse beyond noise at K = 5–8
+  (a raise that overshoots is not repaired in so few iterations: 5-sheet impact, first touch, 40° slide); nothing
+  worse at K ≥ 15. Decide: default on, or per scene at K ≥ 15; or bound the raise where DAT shortened the last move.
+- [ ] **What the network still gets wrong**, any architecture: the stiff swing (energy gain to K = 60); K = 5 (can,
+  slide); tri_ke 1000 (needs a fine level that smooths at κ of thousands, or more levels); stiff folds at rest
+  plateau at ~1 vertex weight. Depth 2 stalls at the step-scale floor even trained with the barrier: dropped
+  unless that is fixed.
   DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
   (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
   Not built: plasticity and tets in training. Training data of our own.
