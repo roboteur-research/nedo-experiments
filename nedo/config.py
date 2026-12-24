@@ -101,12 +101,6 @@ class SolverConfig:
     dat: bool = False
     query_radius: float = 0.02
     dat_gamma: float = 0.85
-    # EXPERIMENT (ac9 idea 1; not a design, see out/ext/ac9-experiments.md): DAT truncates the move only on
-    # iterations k (0-based) with (k + 1) % dat_every == 0 or k >= K - dat_last, then from the position DAT last
-    # passed (the anchor), not from the previous iterate. The other iterations are only clipped to DAT's ball;
-    # one that would leave it runs the full DAT from the anchor instead (then re-detects as usual). 1 = every.
-    dat_every: int = 1
-    dat_last: int = 1
     initialization: str = "adaptive"
     rest_exclusion_radius: float = 0.0
     filter_rings: int = 2

@@ -168,13 +168,6 @@ def _remap_surface_ids(ids: wp.array[wp.int32], surface_ids: wp.array[wp.int32],
 
 
 @wp.kernel(enable_backward=False)
-def _dat_due(status: wp.array[int], every: int, last: int, due: wp.array[int]):
-    """EXPERIMENT `solver.dat_every` (config.py): whether this iteration runs the full DAT."""
-    k = status[ITER_INDEX]
-    due[0] = wp.int32((k + 1) % every == 0 or k >= status[_LIMIT] - last)
-
-
-@wp.kernel(enable_backward=False)
 def _predictor_init(refresh: wp.array[int], remaining: wp.array[int],
                     status: wp.array[int], cond: wp.array[int]):
     remaining[0] = 7
@@ -312,15 +305,6 @@ class IterationGraph:
             self.walk_reference = torch.empty_like(state.positions)
             self.pred_remaining_wp = wp.from_torch(self.pred_remaining)
             self.pred_cond_wp = wp.from_torch(self.pred_cond)
-            # EXPERIMENT `solver.dat_every`: the position DAT last passed, and the scheduled projection's outputs
-            if solver.config.dat_every > 1:
-                if solver.config.tolerance > 0.0:
-                    raise NotImplementedError("solver.dat_every with solver.tolerance (a step could end unprojected)")
-                self.dat_anchor = torch.empty_like(state.positions)
-                self.dat_out = torch.empty_like(state.positions)
-                self.dat_refresh = torch.zeros(1, dtype=torch.int32, device=device)
-                self.dat_due = torch.zeros(1, dtype=torch.int32, device=device)
-                self.ball_snapshot = ContactSnapshot(self.snapshot.reference, solver._empty_pairs)
         else:
             self.pred_target = None
 
@@ -517,8 +501,6 @@ class IterationGraph:
             else:
                 self.body_prev_faces.fill_(-1)
         torch._foreach_copy_(targets, sources)
-        if self.solver.dat is not None and self.solver.config.dat_every > 1:
-            self.dat_anchor.copy_(self.state.candidate)  # a loaded candidate is one DAT passed
         self.load_controls(control)
         self.status[ITER_INDEX].fill_(state.iteration)
         self.status[_UPDATED].zero_()
@@ -586,8 +568,6 @@ class IterationGraph:
             ],
         )
         wp.capture_while(self.pred_cond_wp, self._predictor_step)
-        if solver.config.dat_every > 1:
-            self.dat_anchor.copy_(state.candidate)
         self.condition.copy_(1 - self.status[_REFRESH:_REFRESH + 1])
         self.prepare_pending.zero_()
 
@@ -634,9 +614,7 @@ class IterationGraph:
         proposal = solver.constrain(current + update[0], control)
         solver.hold_outside(proposal, self.body)
         refresh = self.no_refresh
-        if solver.dat is not None and solver.config.dat_every > 1:
-            proposal, refresh = self._scheduled_dat(proposal, current)
-        elif solver.dat is not None:
+        if solver.dat is not None:
             projection = solver.dat.project(
                 self.snapshot, proposal, current, pair_counts=self.pair_counts,
             )
@@ -665,26 +643,6 @@ class IterationGraph:
         )
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
-
-    def _scheduled_dat(self, proposal, current):
-        """EXPERIMENT `solver.dat_every` (config.py; as `Solver._truncate`): the full DAT from the anchor when due
-        or when the ball clip alone would need a refresh, else the ball clip from `current`."""
-        dat, config = self.solver.dat, self.solver.config
-        out, refresh = self.dat_out, self.dat_refresh
-        due_wp, refresh_wp = wp.from_torch(self.dat_due), wp.from_torch(refresh)
-        wp.launch(_dat_due, 1, inputs=[self.status_wp, int(config.dat_every), int(config.dat_last), due_wp])
-
-        def full():
-            dat.project(self.snapshot, proposal, self.dat_anchor, pair_counts=self.pair_counts,
-                        positions_out=out, refresh_out=refresh)
-            self.dat_anchor.copy_(out)
-
-        def ball():
-            dat.project(self.ball_snapshot, proposal, current, positions_out=out, refresh_out=refresh)
-            wp.capture_if(refresh_wp, full)
-
-        wp.capture_if(due_wp, on_true=full, on_false=ball)
-        return out, refresh
 
     def _walk_refresh(self):
         self.solver.dat.walk_reference(self.state.candidate, self.pred_target, out=self.walk_reference)

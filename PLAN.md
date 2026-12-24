@@ -53,8 +53,8 @@ Where things stand:
   dense Cholesky, energy backtracking. Oracle: residual ×2–3.6, error ×2.5–4 in closed loop at tri_ke 10–300.
   Needs the coupled A without a Hessian: try gradient probing (54–96 gradient evaluations per rebuild) on the
   engine's float32 gradient in a bench script first; then the engine, then with the two-level network.
-- [ ] DAT on fewer iterations (ac9 idea 1): tried as a switch, negative (garment ×1.1–1.2, step time −0–2 %);
-  open only in a form that keeps cuts local and removes launches (slide, per-pair skip, unrolled schedule).
+- [x] DAT on every 2nd / 3rd / last iteration: no crossings, but garments ×1.1–1.5 worse and ≤ 2 % faster; see
+  out/ext/ac9-experiments.md.
 - [ ] **Speed**: time on an actual 3080; per-scene dt / K budgets (lower K with the default start not looked at per
   scene); ~1 detection per step remains while bodies move fast; why the walk-ahead tears breakdancing's garment,
   then `DeformableBody` could have it back (5–10 %); breakdancing has no tuned `query_radius`; MuJoCo coupling

@@ -260,19 +260,10 @@ class Solver:
         if self.dat is None:
             return proposed
         current = state.positions if state.candidate is None else state.candidate
-        every, k = self.config.dat_every, state.iteration
-        if every > 1:  # EXPERIMENT `solver.dat_every` (config.py): ball clip only, unless due or leaving the ball
-            if (k + 1) % every and k < self.config.iterations - self.config.dat_last:
-                ball = ContactSnapshot(state.collision_snapshot.reference, self._empty_pairs)
-                clipped = self.dat.project(ball, proposed, current)
-                if not clipped.needs_refresh[0]:
-                    return clipped.positions
-            current = self._dat_anchor
         projection = self.dat.project(state.collision_snapshot, proposed, current)
         projected = projection.positions
         if projection.needs_refresh[0]:
             state.collision_snapshot = self.detect(projected)
-        self._dat_anchor = projected
         return projected
 
     def inference_network(self):
@@ -421,7 +412,6 @@ class Solver:
                 if not projection.needs_refresh[0]:
                     break
                 state.collision_snapshot = self.detect(self.dat.walk_reference(state.candidate, target))
-            self._dat_anchor = state.candidate  # EXPERIMENT `solver.dat_every`
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
