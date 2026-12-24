@@ -1,0 +1,3 @@
+# train_coarse_stiff_1m_solver_dat.yaml with another seed.
+base_config: train_coarse_stiff_1m_solver_dat.yaml
+seed: 318
