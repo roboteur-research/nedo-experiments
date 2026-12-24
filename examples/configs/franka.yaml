@@ -12,7 +12,6 @@ physics:
 solver:
   iterations: 5
   query_radius: 0.007
-  filter_rings: 1
   graph_pair_reserve: [262144, 524288]
   grid_row_reserve: [512, 768]
 hold_seconds: 2.0

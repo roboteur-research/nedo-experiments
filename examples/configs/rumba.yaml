@@ -14,7 +14,6 @@ physics:
 solver:
   iterations: 5
   query_radius: 0.006
-  filter_rings: 1
 stitch_stiffness: 10.0
 save_stride: 12
 check_stride: 30

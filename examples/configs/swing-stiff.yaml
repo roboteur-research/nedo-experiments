@@ -1,0 +1,34 @@
+base_config: ../../config.yaml
+# A 0.5 m sheet of a stiffer fabric (tri_ke 100: Y = 267 N/m, 10x the other scenes), pinned at two adjacent corners,
+# released horizontal. Made for the two-level stiff network (CODE.md "Stiffer fabric in scenes"):
+#   infer.py --config examples/configs/swing-stiff.yaml --weights outputs/train-coarse-stiff-1m-solver/weights_1000000.pt
+# With the released network at K = 15 it swings ~20 % slow and gains energy (at K = 8 it flies up past its start).
+material:
+  density: 0.2
+  tri_ke: 100.0
+  tri_ka: 200.0
+  bend_stiffness: 6.2e-6  # N m, as jelly's sheet
+  friction: 0.6
+physics:
+  body_contact_radius: 0.002
+  cloth_contact_radius: 0.002
+solver:
+  iterations: 15
+  query_radius: 0.005
+save_stride: 5
+check_stride: 60
+scene:
+  type: jelly
+  side: 0.5
+  resolution: 41
+  sheet_height: 0.75
+  pin: two_corners
+  balls: []
+  ground_side: 3.0
+  ground_thickness: 0.5
+  duration: 6.0
+render:
+  center: [-0.2, 0.52, 0.0]
+  parallel_scale: 0.45
+  resolution: [1620, 1080]
+  direction: [2.0, 0.8, 2.6]
