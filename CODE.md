@@ -15,7 +15,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   `prepare_data.py` writes `nedo_garments/` and the motion cache into it). Changes: fewer host syncs — SMPL
   `parents` stays on the CPU (smplx indexed a list with it), small host→GPU copies are pinned + async
   (`batch.device_tensor`), see "Training step" below; opt-in inference physics in the training step
-  (`train.barrier`, `stick`, `damping`, "Training on the solver we run"); the batch kernels compile with the
+  (`train.barrier`, `stick`, `damping`, `dat`, "Training on the solver we run"); the batch kernels compile with the
   inference modules' options (upstream had `fuse_fp` off there, a rounding-level change of the default).
   CUDA graphs in training: destroying a graph frees the cuBLAS workspaces of its capture stream, which other
   graphs captured on that stream replay with (`CUDAGraph::reset`). A pool stream per optimizer capture wrapped
@@ -595,7 +595,7 @@ Measured alone on the GPU, alternating old/new: late regime (resumed at 500k) 16
 lagging any check by a step, pipelining the next step's selection (generator order). Resets cost ~5 ms each
 (SMPL posing ~4 ms of small ops), ~27 % of the early step, ~4 % late.
 
-## Training on the solver we run (ours; `train.barrier`, `stick`, `damping`)
+## Training on the solver we run (ours; `train.barrier`, `stick`, `damping`, `dat`)
 
 Training (`nedo/train/batch.py`: one iteration of 8 episodes per step, loss = the step's energy at the proposal,
 backpropagated through the move) shares the energy with inference but not what the plain solver does around the
@@ -608,13 +608,14 @@ network. The gap, per ingredient of inference (base config) → training before 
 | Kelvin–Voigt damping (base `bend_damping` 0.02, membrane 0) | not in the trajectory gradient although the material has it | the gradient | `train.damping`, done |
 | start guess `adaptive` | `inertial` (train.yaml) | the start | config only (`prepare_batch` had it) |
 | start guess `extrapolated` (opt-in) | raises | the start | small–medium: a gradient at a midpoint per frame, per-episode `last_acceleration`; not built (not a default) |
-| DAT truncation, ball refresh, `max_log_scale` cap; the walk to the start guess with re-detections | none (`runner.train` raises "DAT is only supported for inference") | the move, the history (last update, scale cap), the pair set, the start | not built, see below |
+| DAT truncation, ball refresh, `max_log_scale` cap; the walk to the start guess with re-detections | none | the move, the history (last update, scale cap), the pair set, the start | `train.dat`, done (below) |
 | plasticity | elastic only | the gradient (return map), state per frame | config only in principle (the trajectory carries `bending_state`, `finish` commits flow); material sampling has no "some elastic, some plastic"; untested |
 | tets / soft bodies, optimizer groups | garments only | a whole energy, per-group normalisation | redesign: tet data, `TetEnergy` in the batched trajectory kernel, groups in the packed network path |
 | BDF2 (opt-in), FP16 fused network | Euler, FP32 | | not wanted / rounding only |
 
-Why upstream has `solver.dat: false`: the batch path has no DAT at all (no projection, no refresh, no walk) and
-`runner.train` refuses it; the contact ramp (stiffness 1/300 → 1 over 100k steps) stands in for it early on.
+Upstream trains with `solver.dat: false` (its batch path had no DAT); the contact ramp (stiffness 1/300 → 1 over
+100k steps) stands in for it early on. `runner.train` refuses `solver.dat` (inference's switch); training's is
+`train.dat`.
 
 How the options run (default off = upstream's training, bit for bit but for the module options below):
 - Barrier: `prepare_batch` queries the planes swept, marks let-go vertices (`Solver.mark_exempt`) and holds the
@@ -627,7 +628,25 @@ How the options run (default off = upstream's training, bit for bit but for the 
 - Stick: `Solver(stick=True)` allocates the tables per episode (16 slots per face, ~30 MB per garment episode);
   `EnergyTrajectory` already read them. Damping: `Energy.trajectory_damping` puts the Kelvin–Voigt terms of
   `elasticity_gradient` into `trajectory_gradient` / `trajectory_total_energy` (gradient only, as inference).
-- Not saved in a checkpoint: barrier loads and stick state (a resumed frame starts them empty).
+- DAT (`train.dat`; the episodes' solvers are built with `solver.dat`, which gives each its `max_log_scale`), as
+  `Solver.prepare` / `_truncate` / `evaluate_update` with `reuse_contacts: false` (train.yaml):
+  - Frame start: cloth contacts detected at the frame's positions, then the walk to the (held) start guess.
+  - Per iteration the held proposal is projected, the loss taken at the result; backward: the loss gradient times
+    each vertex's kept share s (projected − candidate = s (proposal − candidate); s held constant), then the
+    barrier's. History: last update = projected − candidate, log scale clamped to `max_log_scale`.
+  - `batch._BatchedDat`: one `DAT.project` for the batch, its meshes back to back (`DAT.bind`), pairs renumbered,
+    a refresh flag per episode (`DAT.project(rows=)`); bitwise each episode's own projection. A projection per
+    episode was 0.3 ms of host time each (7 launches, all arrays new) for 30 µs of GPU work.
+  - Host reads deferred to the episode's next iteration (`EpisodeCache.pending`, run by `batch.settle`; the GPU
+    has finished by then): an iteration's re-detection is queued at once (its flag rides on the check read), its
+    pairs collected, trajectory rebuilt and cached gradient dropped at the next iteration; the walk's first
+    projection is made at the frame setup, whether to go on is read at the next iteration (then a host read per
+    detection and projection, rare). No re-detection after a frame's last iteration (the next frame detects anew;
+    the stick commit sees the same pairs in contact).
+  - Pins: the candidate keeps where DAT left a pin (the walk can stop it short of its target, as in inference);
+    training used to overwrite the candidate's pins with their targets, which without DAT is a no-op.
+- Not saved in a checkpoint: barrier loads, stick state, DAT's deferred work (a resumed frame starts them empty and
+  detects at its candidate).
 - The batch module now compiles with the inference modules' Warp options. Upstream had `fuse_fp` off there; the
   batch body query then picked another of two equidistant collider faces (concave body regions, 1–2 % of the
   vertices: planes 0.2 mm apart, normals off by up to 0.05) and near-parallel edge pairs got other weights,
@@ -641,6 +660,12 @@ differs from itself when an iteration is repeated (atomics). Frame starts (plane
 to < 1e-6 m and the stick state each side commits gives the same moves. The barrier held up to 1050 vertices,
 1385 vertices had collider slip stored, 68–92 cloth stick points. Options off: 1.27 of the move. The bucket path's
 hand-made backward and the dynamic path's autograd give the same parameter gradients (1e-6 at the first step).
+With `train.dat` too, against `Solver.iterate` with DAT (contacts also synchronised per iteration): 2.6e-4 and
+0.7–1.3e-4 of the move (seed 1 at 1/300, seed 4 at 1/30: a garment with pins), where the inference solver repeating
+the same iteration differs from itself by 2.6e-4 and 1.0–1.3e-4. DAT truncated up to 98 vertices in an iteration
+(self-contact of the garment), both sides re-detected in the same iterations (7–12 of 30), and the walk ended at
+the same detection (< 1e-6 m; re-detected on the walk at 2 of 3 frame starts). With the candidate's pins set to
+their targets (as training did) seed 4 is 0.2–0.3 of the move off: the walk leaves pins up to 1.1 mm short.
 
 Cost, all three + adaptive, in one process taking turns with the options off (blocks of 250 steps, 12 per side,
 GPU 0 shared with a scoring job, so relative only): late regime (resumed 1M pool) 0.88 of the steps/s (170 → 151),
@@ -649,22 +674,32 @@ measurable. The barrier is ~0.33 ms of host time per step (cat of planes, three 
 a launch per episode instead was 0.6 ms). Smoke runs of the recipes (2 min from scratch): episodes end done / stretch
 97.8 / 2.2 % (baselines at the same steps 96–97.4 / 2.6–3.9 %), no dropped or non-finite, losses finite.
 
-DAT in the batch path, not built — what it takes:
-- per iteration and episode `DAT.project` (5–7 launches; ~1 ms of host per step for 8 episodes, ~+20 %, unless
-  DAT learns to take a batch of meshes with offset pair lists: a rewrite of its buffers and launches);
-- its backward: the truncated move is the proposal's scaled per vertex (`fractions` × ball budget), so the loss
-  gradient times that scale, the scale held constant;
-- the ball refresh: the flag rides on the check read; refreshed episodes re-detect (a host sync each), rebuild
-  their trajectory and drop the cached gradient; the history's scale clamped to `max_log_scale`;
-- the walk to the start guess: 1–8 detections per frame and episode in sequence, each a host sync, in
-  `prepare_batch` (today one batched, captured detection per frame, overlapped with the step by `prepare_ahead`);
-- ~16 MB of DAT buffers per episode.
-So ~150 lines and an estimated 20–40 % of the throughput; the equivalence would hold only with the walk. What it
-would change in what the network sees is the smaller part by the inference measurements: DAT passes 94–102 % of
-the update in folded drapes ("What limits convergence"), the scale cap binds only in the stiff energy gain.
-Recipes, 1M steps: `train_1m_solver.yaml` (plain; controls: the plain 1M seeds) and
-`train_coarse_stiff_1m_solver.yaml` (two-level stiff; controls: `train-coarse-stiff-1m` and its seed 2; asks
-whether its step-scale stall goes away). Not run yet.
+Cost of `train.dat` on top of the other three (one process, one pool and network, DAT taken off every solver in
+the "off" blocks; 250-step blocks alternated, 12 per side; GPU 0 time-sliced with two other trainings, 30–90
+steps/s instead of ~190 alone, host load 100–130 on 120 threads; so the ratio only, and noisy): early (from
+scratch, steps 300–6300) 0.88 of the steps/s (blocks 0.79–1.25), late (resumed 1M pool) 0.75 (0.49–0.90).
+Per step with DAT: 0.2–1 re-detections in the iterations (an episode leaves its 8.5 mm ball once in 8–40
+iterations; more often early), ~0.4 frame starts, most of which walk on past the first projection, 1.6 batched
+projections. Where the time goes (per step, on this host): the projection's host side ~3 ms (1.2 ms per call for
+8 episodes: list building, the index join, Warp's 7 launches and array conversions; per episode it was 3.2 ms),
+`settle` 2–5 ms (host reads that wait for the GPU: an episode is selected again in the next step 2 times in 3,
+before its re-detection or walk detection has run under the time-slicing; and a read per walk round), the walk's
+first projection and detection ~1 ms, trajectory rebuilds ~0.5–0.9 ms. DAT's GPU work is small (a projection of
+one 4.7K-vertex garment ~30 µs on the shared GPU, a detection 60–115 µs). Cut already: the batched projection
+(was 8 calls), the deferred reads (were a read per re-detection and two per walk round and episode), the
+speculative detection ahead at the walk's start, walk rounds batched over episodes (the contention changed too
+much between runs to credit each). Not done, what would cut more: the re-detection as a conditional graph node on
+the GPU flag (as `IterationGraph` does), its counts riding on the check read; persistent DAT buffers so the
+launches keep their arguments. DAT buffers: 16 MB per episode solver (used only for `walk_reference` and
+`max_log_scale`) plus one batch DAT sized 2× the largest batch seen.
+Recipes, 1M steps: `train_1m_solver.yaml` (plain; controls: the plain 1M seeds), `train_coarse_stiff_1m_solver.yaml`
+(two-level stiff; controls: `train-coarse-stiff-1m` and its seed 2; asks whether its step-scale stall goes away);
+with DAT as well `train_1m_solver_dat.yaml` and `train_coarse_stiff_1m_solver_dat.yaml` (controls: the `_solver`
+runs; the two-level network's loss on stacked sheets and the stall are DAT's territory). Smoke runs of the DAT
+recipes (~3 min from scratch, to steps 4100 / 2800, against their `_solver` runs over the same steps): no episode
+ended on the edge check (stretch 0 of 1604 / 1024; the controls 2.6 / 2.3 %), none dropped or non-finite; the
+largest episode loss per log window median 161 / 551 (controls 2e5 / 2.2e5), the mean loss median 1.6 / 4.6
+(controls 1.25 / 3.8); peak memory 3.85 / 3.6 GB (3.3 / 3.4).
 
 ## Network evaluation (`bench/eval_network.py`, `bench/eval_states.py`, ours)
 

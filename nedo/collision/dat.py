@@ -449,7 +449,7 @@ def _apply_truncation(
     reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3], fractions: wp.array[float], radius: float,
     positions: wp.array[wp.vec3],
-    refresh_radius: float, moved_start: int, refresh: wp.array[wp.int32],
+    refresh_radius: float, moved_start: int, refresh: wp.array[wp.int32], rows: wp.array[wp.int32],
     stats: wp.array[wp.int32],
 ):
     i = wp.tid()
@@ -485,7 +485,10 @@ def _apply_truncation(
     pos = point + direction * budget
     positions[i] = pos
     if budget < 1.0 or wp.length(pos - reference[i]) >= refresh_radius:
-        wp.atomic_max(refresh, 0, 1)
+        flag = int(0)
+        if rows.shape[0] > 0:
+            flag = rows[i]
+        wp.atomic_max(refresh, flag, 1)
     if moved_start >= 0 and i >= moved_start:
         if pos[0] != point[0] or pos[1] != point[1] or pos[2] != point[2]:
             wp.atomic_max(refresh, 1, 1)
@@ -518,19 +521,16 @@ class DAT:
         self.query_radius = query_radius
         self.gamma = gamma
         self._empty_counts = model.rest.new_empty(0, dtype=torch.int32)
-        self._faces_i32 = model.faces.to(torch.int32).contiguous()
-        self._edges_i32 = model.edges.to(torch.int32).contiguous()
         self._empty_counts_wp = from_torch(self._empty_counts)
-        self._faces_wp = from_torch(self._faces_i32)
-        self._edges_wp = from_torch(self._edges_i32)
 
         num_verts = len(model.rest)
         dev = model.rest.device
         self._displacement = model.rest.new_empty((num_verts, 3))
         self._vert_boxes = torch.empty((num_verts, 4), dtype=torch.int32, device=dev)
         self._fractions = model.rest.new_empty(num_verts)
-        self._face_boxes = torch.empty((len(self._faces_i32), 4), dtype=torch.int32, device=dev)
-        self._edge_boxes = torch.empty((len(self._edges_i32), 4), dtype=torch.int32, device=dev)
+        self._face_boxes = torch.empty((len(model.faces), 4), dtype=torch.int32, device=dev)
+        self._edge_boxes = torch.empty((len(model.edges), 4), dtype=torch.int32, device=dev)
+        self.bind(model.faces.to(torch.int32).contiguous(), model.edges.to(torch.int32).contiguous())
         self._empty_boxes = torch.empty((0, 4), dtype=torch.int32, device=dev)
         self._stats = torch.tensor(
             [0, 0, 0, 0x7F800000, 0x7F800000, 0x7F800000, -0x7F800001, -0x7F800001, -0x7F800001, 0, 0, 0],
@@ -541,12 +541,19 @@ class DAT:
         self._disp_wp = from_torch(self._displacement, dtype=wp.vec3)
         self._vert_boxes_wp = from_torch(self._vert_boxes, dtype=wp.vec4i)
         self._fractions_wp = from_torch(self._fractions)
-        self._face_boxes_wp = from_torch(self._face_boxes, dtype=wp.vec4i)
-        self._edge_boxes_wp = from_torch(self._edge_boxes, dtype=wp.vec4i)
         self._empty_boxes_wp = from_torch(self._empty_boxes, dtype=wp.vec4i)
         self._stats_wp = from_torch(self._stats)
         self._surv_vt_wp = from_torch(self._surv_vt)
         self._surv_ee_wp = from_torch(self._surv_ee)
+
+    def bind(self, faces: torch.Tensor, edges: torch.Tensor):
+        """The faces and edges (int32, contiguous) of the meshes projected from now on: the model's, or (training)
+        a batch's meshes back to back, at most as many vertices, faces and edges as the model this DAT was made
+        for."""
+        self.faces, self.edges = faces, edges
+        self._faces_wp, self._edges_wp = from_torch(faces), from_torch(edges)
+        self._face_boxes_wp = from_torch(self._face_boxes[:len(faces)], dtype=wp.vec4i)
+        self._edge_boxes_wp = from_torch(self._edge_boxes[:len(edges)], dtype=wp.vec4i)
 
     @property
     def radius(self):
@@ -569,7 +576,9 @@ class DAT:
     def project(self, snapshot: ContactSnapshot, proposed: torch.Tensor, current: torch.Tensor,
                 *, pair_counts=None, track_moved_from: int = -1,
                 positions_out: torch.Tensor | None = None,
-                refresh_out: torch.Tensor | None = None) -> Projection:
+                refresh_out: torch.Tensor | None = None, rows=None) -> Projection:
+        """`rows` (int32 per vertex, or None): the vertex's flag in `refresh_out` (zeroed by the caller), for a batch
+        of meshes back to back (see `bind`); else flag 0."""
         positions = (torch.empty_like(current, memory_format=torch.contiguous_format)
                      if positions_out is None else positions_out)
         refresh_len = 2 if track_moved_from >= 0 else 1
@@ -593,8 +602,8 @@ class DAT:
                 ref_arg, (proposed, wp.vec3), origin_arg, self._disp_wp,
                 self._vert_boxes_wp, self._fractions_wp, refresh, self._stats_wp, n_verts])
             if vt_n or ee_n:
-                nf = len(self._faces_i32) if vt_n else 0
-                ne = len(self._edges_i32) if ee_n else 0
+                nf = len(self.faces) if vt_n else 0
+                ne = len(self.edges) if ee_n else 0
                 fb_wp = self._face_boxes_wp if vt_n else self._empty_boxes_wp
                 eb_wp = self._edge_boxes_wp if ee_n else self._empty_boxes_wp
                 self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
@@ -623,5 +632,5 @@ class DAT:
             self.launcher.launch(_apply_truncation, n_verts, [
                 ref_arg, origin_arg, self._disp_wp, self._fractions_wp,
                 self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
-                track_moved_from, refresh, self._stats_wp])
+                track_moved_from, refresh, self._empty_counts_wp if rows is None else rows, self._stats_wp])
         return Projection(positions, refresh)

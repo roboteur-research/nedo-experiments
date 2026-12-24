@@ -114,10 +114,13 @@ through contact. Newton PR not used.
     iterations only.
   - [ ] Train on the solver we run (CODE.md "Training on the solver we run"). Built, opt-in, each equal to the
     inference move (test): collider barrier, static friction, Kelvin–Voigt damping in the training step; with the
-    adaptive start ~0.88 of the steps/s. Next: the two 1M runs `train_1m_solver.yaml` (vs the plain seeds) and
-    `train_coarse_stiff_1m_solver.yaml` (vs its two seeds; does the slide stall go away), scored with the step
-    score, checks and stall check. Not built: DAT and the walk to the start (~150 lines, est. 20–40 % throughput;
-    do it only if these runs show the mismatch matters), plasticity (config-level, untested), tets (redesign).
+    adaptive start ~0.88 of the steps/s. Runs `train_1m_solver.yaml`, `train_coarse_stiff_1m_solver.yaml` have
+    reached 1M (their scoring is not tracked here). DAT too (`train.dat`: truncation, scale cap,
+    re-detection, walk; equal to inference with DAT to its own repeat noise; ~0.8 of the steps/s on a contended
+    GPU). Next: the 1M runs
+    `train_1m_solver_dat.yaml` and `train_coarse_stiff_1m_solver_dat.yaml` against their `_solver` controls
+    (questions: two-level on stacked sheets, the step-scale stall). Not built: plasticity (config-level,
+    untested), tets (redesign).
   Open besides: the stiff swing at K = 15; K = 5; stiff folds at rest plateau at ~1 vertex weight for any K;
   training data of our own.
   2M steps is no better than 1M (`out/eval/score2m-report.md`: within seed spread at K = 5–15, worse at

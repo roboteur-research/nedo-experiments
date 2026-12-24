@@ -26,7 +26,7 @@ from nedo.nn.network import LearnedOptimizer
 from nedo.solver import Solver
 from nedo.state import State
 from nedo.train import load_train_config
-from nedo.train.batch import TrainingBatch
+from nedo.train.batch import TrainingBatch, settle
 from nedo.train.pool import EpisodePool
 
 DEV = torch.device("cuda")
@@ -56,6 +56,7 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
     if dynamic:
         batch._get_bucket = lambda *args: None
     episode = pool.episodes[0]
+    settle(pool.episodes)
     # The inference solver: built with the network in eval mode (barrier and stick on by its own rule), run
     # eagerly with the PyTorch network (FP32, as training; the fused FP16 kernels are inference's own rounding).
     network.eval()
@@ -66,7 +67,7 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
     body_k = config.physics.body_contact_stiffness * contact_scale
     cloth_k = config.physics.cloth_contact_stiffness * contact_scale
     state = State(episode.state.positions.clone(), episode.state.velocity.clone())
-    worst, held, dat_stats = 0.0, 0, {"truncated": 0, "redetected": [], "repeat": 0.0}
+    worst, held, dat_stats = 0.0, 0, {"truncated": 0, "redetected": [], "walked": [], "repeat": 0.0}
 
     def iterate_inference():
         """One inference iteration from training's state (candidate, history, barrier loads, contacts)."""
@@ -87,6 +88,8 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
                 ours, theirs = state.collision_snapshot, episode.state.collision_snapshot
                 assert (ours.reference - theirs.reference).abs().max().item() < 1e-6
                 assert [len(t) for t in ours.contacts.tensors()] == [len(t) for t in theirs.contacts.tensors()]
+                if not torch.equal(theirs.reference, episode.state.positions):  # re-detected on the walk
+                    dat_stats["walked"].append(frame)
             for iteration in range(ITERATIONS):
                 before, snapshot = episode.state.candidate.clone(), episode.state.collision_snapshot
                 expected = iterate_inference()
@@ -104,13 +107,14 @@ def _run(*, options: bool, dynamic: bool, seed: int, contact_scale: float = 1.0,
                 worst = max(worst, (moved - expected).norm(dim=1).max().item() / move)
                 if options:
                     held = max(held, (solver.base_energy.barrier_load > 0).any(dim=1).sum().item())
+                pool.accept_many(completed, frame * ITERATIONS + iteration + 1, ahead)
+                pool.prepare_pending()
+                settle(pool.episodes)  # what training defers to the episode's next iteration
                 if dat and iteration + 1 < ITERATIONS:  # (training does not re-detect at a frame's end)
                     sides = (inference_redetected, episode.state.collision_snapshot is not snapshot)
                     assert sides[0] == sides[1], f"frame {frame}, iteration {iteration}: re-detected {sides}"
                     if sides[0]:
                         dat_stats["redetected"].append((frame, iteration))
-                pool.accept_many(completed, frame * ITERATIONS + iteration + 1, ahead)
-                pool.prepare_pending()
             if frame + 1 < FRAMES:
                 state.candidate = episode.state.positions.clone()
                 solver.finish(state)
@@ -133,8 +137,10 @@ def _check(dynamic, dat):
         assert held > 0 and slipping > 0, "the barrier or the stick state never acted: the check is empty"
         if dat:
             print(f"  DAT: up to {dat_stats['truncated']} vertices truncated, contacts re-detected in iterations "
-                  f"(frame, iteration) {dat_stats['redetected']}; inference against itself {dat_stats['repeat']:.2e}")
-            assert dat_stats["truncated"] > 0 and dat_stats["redetected"], "DAT never acted: the check is empty"
+                  f"(frame, iteration) {dat_stats['redetected']} and on the walk to the start of frames "
+                  f"{dat_stats['walked']}; inference against itself {dat_stats['repeat']:.2e}")
+            assert dat_stats["truncated"] > 0 and dat_stats["redetected"] and dat_stats["walked"], \
+                "DAT never acted: the check is empty"
 
 
 def test_static_path_moves_as_inference():
