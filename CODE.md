@@ -615,7 +615,8 @@ DAT on fewer iterations (EXPERIMENT `solver.dat_every` / `dat_last`, default off
 full DAT only on scheduled iterations, from the last DAT-checked position (anchor); the rest only ball-clipped, a
 would-be refresh forces the full DAT. DAT cuts rarely (`bench/dat_audit.py`: crumple never; sphere 1.6 % of
 steps, almost only iterations 0–2; garment 2–4 % at every iteration). Crossings stay 0, but the garment's
-one-step error is ×1.1–1.2 with every 2nd / 3rd, ×1.2–1.5 and stacks ×1.1–1.3 last-only: not adopted.
+one-step error is ×1.1–1.2 with every 2nd / 3rd, ×1.2–1.5 and stacks ×1.1–1.3 last-only; and step time only
+−0–2 % (sphere, crumple, trampoline; the pair kernels are skipped, their launches are not): not adopted.
 
 Early exit (`solver.tolerance` [m], default 0 = off; plain solver, graph path): a step stops once the largest update
 is below it, unless a gradient jumped. 2e-7: a resting drape runs ~5 iterations (2× faster), rests at 0.03 vs
