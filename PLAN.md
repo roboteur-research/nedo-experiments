@@ -26,8 +26,12 @@ Where things stand:
   seeds 3–4 (stall rate); soft-recipe two-level on the real solver (`train_coarse_1m_solver.yaml`: is the stiff
   recipe needed?); 8-edge coarse nodes (`train_coarse8_stiff_1m_solver.yaml`: cheaper coarse graph). In scenes
   (CODE.md "Stiffer fabric in scenes") it makes tri_ke 100 good at K = 15 and 300 usable, where the released network
-  gains energy, over-stretches or tears; step times of those scenes pending (GPU 1). Then retest
-  the extrapolated start with it (its stalled rigid modes are what a coarse level should converge).
+  gains energy, over-stretches or tears; step times of those scenes pending (GPU 1). In the example scenes the full
+  stack (soft-recipe two-level + extrapolated start + raise) is as good and 1.1–2.2× faster in 9 of 19 (CODE.md "The
+  full stack in the scenes"); their YAMLs are a separate commit, needing the network shipped to `checkpoints/`.
+  Open before more scenes: sphere's stacked layer that does not rest, rigid-trampoline's energy gain through the
+  MuJoCo coupling with the soft network, squishy-ball's flicker with the extrapolated start; the K = 5 scenes gain
+  only accuracy.
 - [ ] **First step after rest**: the cause is the controller's +1 per iteration (3–5 of a step's iterations spent
   climbing), fixed engine-side by the opt-in secant raise `solver.scale_raise: 6` (CODE.md "Step scale after
   rest"): kick rows ×0.3–0.9 for all three networks (two-level soft kick ×0.05–0.12 at K ≥ 15), "all" ×0.73–0.94,

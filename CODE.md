@@ -31,6 +31,7 @@ Reports named `out/...` are not in git: they live in the main checkout (`/home/x
   `model_solids_contact.py`, `model_cloth_statics.py`, `solver_defects.py`, `stiffness_limits.py`, `bending_resolution.py` (physics vs theory,
   reports in `out/model/`); `run_standalone.py` (whole runs + renders, not for timing), `shape_report.py`,
   `mixed_report.py`; `stiff_scenes.py` (scenes at tri_ke 30–300 × networks × K against a converged reference);
+  `stack_scenes.py` (every plain-solver scene: today's setting vs the stack vs K = 60; side-by-side videos);
   `bench_newton.py`, `newton_sphere_layers.py` (newton-neural comparison only).
 - `.venv/` (gitignored) — built by `./setup_env.sh` from `requirements.lock` (torch 2.14.1+cu126, warp 1.18.0,
   triton 3.8.0, viser 1.1.1, mujoco-core 4.2.0, …) on a uv-managed CPython 3.14.8 in `.python/` (Triton needs the
@@ -526,7 +527,8 @@ raise. Not tested: BDF2, viewer grab.
 - Gain: "all" ×0.53–0.62 (1M network); slide 0.997 and swing clean from K = 8. Cost +17–38 µs per step.
 - **Not the default**: energy gain on modes the solve barely moves (free motion in frictional contact): the released
   `can` accelerates along the ground (to 0.8–1.2 m/s at K = 30; scaling the extrapolation does not help), cup and
-  crumple settle ~10× slower. Adaptive keeps velocity, extrapolated keeps acceleration.
+  crumple settle ~10× slower. Adaptive keeps velocity, extrapolated keeps acceleration. With the two-level networks
+  it is the other way round for can and cup ("The full stack in the scenes"), but squishy-ball's tentacles flicker.
 - Per scene (released network): only `beam-mass-ratio` qualifies (K 15 → 12, set in its YAML; 0.706 → 0.592 ms).
   Not: sphere, trampoline, rigid-trampoline, jelly, squishy-ball, teapot-random (NaN), beam-stiffness-ratio, twist.
 - Tried, dropped: per-vertex guards (clamps, force gates, contact skips); a step-scale reset on the first step after
@@ -696,6 +698,24 @@ Verdict: released usable only to tri_ke ~30 where cloth moves freely (over-dampe
 candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. `swing-stiff`: released → candidate 0.75 → 0.81 ms at K = 8 (4.1× real time), 1.23 → 1.33 ms at
 K = 15 (2.5×).
 
+### The full stack in the scenes (`bench/stack_scenes.py`; `out/eval/stack-scenes-report.md`, videos `out/stack/`)
+
+Stack = soft-recipe two-level network (`outputs/train-coarse-1m-solver`) + extrapolated start + scale raise 6. The 19
+plain-solver scenes, today's setting vs the stack at K = 8 / 10 / 12 vs released K = 60, 4–12 runs a cell; step time
+alone on a GPU (3 pairs). Faster and as good or better: can 30 → 10 (2.2×), cup 25 → 8 (1.9×), beam-stiffness-ratio
+15 → 8 (1.7×, settles where today's keeps swinging), beam-mass-ratio 12 → 8 (1.4×), jelly 15 → 8 (1.4×), swing-stiff
+15 → 10 (1.3×; period 1.32 s vs 1.28 converged, today 1.53), crumple 15 → 10 (1.2×), trampoline 15 → 10 (1.16×),
+twist 10 → 8 (1.1×). On K = 15 cloth scenes K = 10 buys only 1.16–1.27× and K = 12 nothing (fixed per-step costs,
+coarse level).
+Not: sphere (a layer keeps sliding at 7–13 mm/s at the end in 2 of 4 runs at every K), rigid-trampoline (defects),
+squishy-ball (the extrapolated start keeps its 5897 tentacles flickering, end KE 50 mJ vs 3, and it runs slower),
+teapot-random (diverges at K ≤ 12 with any network and start), and the K = 5 scenes (dancers, franka, teapot-flat): the
+stack at K = 5 is 1.05–1.22× slower, though 2–5× closer to K = 60 (jump, rumba, two-layers, teapot-flat).
+- **With the two-level networks the extrapolated start keeps the can and cup still**, the opposite of the released
+  network: K = 10, 8 runs each, can > 30 mm/s / cup flying off at 2.3–3.7 m/s with the adaptive start (soft 1/8 / 4/8,
+  stiff 3/8 / 0) and with the raise alone (soft 3/8 / 2/8, stiff 2/8 / 0); extrapolated alone 0 of 32, both 1 can of 32
+  (stiff, 57 mm/s).
+
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
 `bench/step_time.py`: ms per step per scene and phase alone on GPU 1 (lock per A/B pair, foreign-process check),
@@ -773,7 +793,14 @@ newton-neural PR (reference only): matched 5-layer sphere 4.8–7.1 ms/step vs 2
 ## Known open defects
 
 - The released `can` runs away along the ground: with the extrapolated start; with the candidate two-level network
-  at K = 15–30 (seed 1 up to 1.2 m/s, seed 2 marginal) and at K = 5 in every run.
+  at K = 15–30 (seed 1 up to 1.2 m/s, seed 2 marginal) and at K = 5 in every run. Two-level networks with the
+  adaptive start at K = 10: the can and the cup take off ("The full stack in the scenes").
+- `rigid-trampoline` with the soft-recipe two-level network: MuJoCo bodies rebound above their drop height in 1–3 of
+  8 runs with any start / raise; with the stack a capsule was launched 0.84 m, MuJoCo diverged (2 of 20). Not seen
+  with the released network nor the stiff-recipe one (4 runs). Energy through the one-step-late coupling; unexplained.
+- Stack (two-level + extrapolated) on `sphere`: a sheet of the 5-layer stack does not come to rest (2 of 4 runs);
+  on `squishy-ball` the tentacles never settle (extrapolated start). `teapot-random` diverges at K ≤ 12 for any
+  network and start.
 - Stiff pinned cloth gains energy (step scale climbs to its DAT bound): the stiff swing fails for every network to
   K = 60; worse under BDF2. tri_ke 1000 is out of reach at K ≤ 15 for any oracle short of Newton.
 - Step-scale stall at the floor for depth-2 networks (also trained with the barrier).
