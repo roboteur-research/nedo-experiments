@@ -13,7 +13,6 @@ physics:
 solver:
   iterations: 5
   query_radius: 0.008
-  filter_rings: 1
   grid_row_reserve: [256, 512]
   graph_pair_reserve: [262144, 524288]
 save_stride: 10

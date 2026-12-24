@@ -26,9 +26,9 @@ Reports named `out/...` are not in git: they live in the main checkout (`/home/x
 - `tests/test_*.py` — 15 plain-python files (no pytest installed; pytest-compatible); `tests/run.py` runs them, a
   process per file, timed. `test_integrator` / `test_crossings` import `bench/model_dynamics.py` / `bench/crossings.py`.
 - `bench/` — `step_time.py` (timing, "Measurements"); `eval_network.py`, `eval_states.py` (score, "Network
-  evaluation"); `residual_anatomy.py` ("What limits convergence"); `crossings.py ROLLOUT_DIR...` (edges through
-  triangles per frame); `model_dynamics.py` (`INTEGRATOR=bdf2`, `KS=15,30,60`), `model_solids_contact.py`,
-  `model_cloth_statics.py`, `solver_defects.py`, `stiffness_limits.py`, `bending_resolution.py` (physics vs theory,
+  evaluation"); `residual_anatomy.py` ("What limits convergence"); `crossings.py ROLLOUT_DIR... [--body N]` (edges
+  through triangles per frame, "Self-contact"); `model_dynamics.py` (`INTEGRATOR=bdf2`, `KS=15,30,60`),
+  `model_solids_contact.py`, `model_cloth_statics.py`, `solver_defects.py`, `stiffness_limits.py`, `bending_resolution.py` (physics vs theory,
   reports in `out/model/`); `run_standalone.py` (whole runs + renders, not for timing), `shape_report.py`,
   `mixed_report.py`; `stiff_scenes.py` (scenes at tri_ke 30–300 × networks × K against a converged reference);
   `bench_newton.py`, `newton_sphere_layers.py` (newton-neural comparison only).
@@ -123,14 +123,32 @@ sphere +3.1 %, crumple +7.4 %, trampoline +2.6 %, rigid-trampoline +3.2 % (a9aaa
 
 ## Self-contact between near neighbours (`solver.filter_rings`, `rest_exclusion_radius`)
 
-Cloth–cloth contact and DAT see only the pairs detection lists: `filter_rings: 2` (base config, training) leaves out
-pairs one ring apart, `1` only pairs sharing a vertex. **DAT's guarantee holds for listed pairs only.**
-- `sphere` on rings 2 crossed one ring apart in 95 % of frames (creases one cell wide, up to 16 mm deep); now
-  `filter_rings: 1`: 0 crossings in 17 runs, no cost.
-- Rings 1 puts pairs touching in the rest shape into contact for good (garment slivers): `rest_exclusion_radius`
-  (any detector) leaves them out. `ballet`: rings 1 + 0.002, crossings gone in 12 of 17 runs, 2–3 % slower.
-- Base config and training stay on 2 (cells near the contact radius, e.g. `can`, also need the exclusion; the
-  eval state set is frozen on 2).
+Cloth–cloth contact and DAT see only the pairs detection lists: `filter_rings: 1` (base config) leaves out pairs
+sharing a vertex, `2` (upstream; training, `kick`, `squishy-ball`) also pairs one ring apart. **DAT's guarantee
+holds for listed pairs only.** The filter merges stitched vertices, so a seam's two sides are never detected.
+`bench/crossings.py` counts rings and parts through stitches (a seam's own overlap, ≤ 3 mm in rumba, 8 in kick, is
+left out) and with `--body N` collider crossings.
+- Survey, every scene to its end, 3 runs, configs before the switch: one ring apart in nearly every frame on
+  rings 2 — breakdancing ≤ 565 per frame, basketball ≤ 322, kick ≤ 1144 (mostly through seams), twist 83–85 % of
+  frames ≤ 616, 10–19 mm deep; squishy-ball ≤ 66 in 2 frames at impact; crumple ≤ 2 in one run. Nothing further
+  apart, between parts or in a first frame, but in teapot-random (DAT off: its scrambled start untangles in
+  0.1 s). Elsewhere no crossing has all five of its pairs detectable: no DAT hole, nothing missing from detection.
+  rumba's / kick's "between components" were the old tool counting a seam's two sides and panels sewn to
+  themselves (it also called pairs > 6 rings apart "between": dijkstra's limit).
+- Collider crossings (per-vertex contact limits, "Collider barrier"): ballet 67–100 % of the frames looked at
+  (≤ 208), franka 33 %, two-layers ≤ 8 %, rigid-trampoline every frame (the 12-triangle box's corners, ≤ 4 mm).
+- Base on 1 (breakdancing, basketball, twist, can, crumple, cup, trampoline, jelly, rigid-trampoline; 3 runs each,
+  can 7): no crossings left, all complete, largest stretch lower (breakdancing 3.2 vs 3.5–4.0, basketball 2.0–2.1
+  vs 2.3) or in the spread (twist 2.88–2.94 vs 2.81–2.87), end speeds in the spread. Pairs rings 1 adds within
+  the contact radius at rest and in the first frame: none in the grid and tet scenes. Step time not measured
+  (GPU 1 busy); wall time on a shared GPU up to 1.3× (breakdancing: 2.4 cm query radius).
+- `kick` stays on 2: on 1 a few seam edges stretch to 6× and stay at 3.1–3.8 (2: peak 3.6, end 1.8); presumably
+  contact one ring across a seam against the stitches.
+- `rest_exclusion_radius` drops every pair close at rest, at any mesh distance: holes where a garment's rest
+  has parts close (breakdancing crossed 2+ rings apart, ≤ 12 mm; kick 26–33K per run); under co-sim it would also
+  drop cloth–body pairs. Only for slivers, after looking: `ballet` 0.002 (crossings gone in 12 of 17 runs).
+- Training stays on 2 (`train.yaml`; every network so far), the eval state set is frozen on 2. For a network,
+  rings 1 adds contact gradient terms in creases tighter than the contact radius; no effect seen at K = 5–40.
 
 ## Cloth + tets in one scene (ours)
 
@@ -353,10 +371,16 @@ widened by its spread. Released network:
 | can, COM speed at 5.3–6.3 s [mm/s] | released can speeding up | < 30 | 18–28 | 19–41 | 6–14 | 11–14 | 6 |
 | trampoline, share of the ball's fall recovered | too little bounce | 0.93–0.96 | 0.69–0.71 | 0.73–0.75 | 0.84–0.86 | 0.92 | 0.945–0.947 |
 | stall: share of iterations at the floor with Q > 1e4 (slide, slide tri_ke 300, swing, swing tri_ke 100; eager) | a controller that stops the solver | ≤ 0.001 | 0 | 0 | 0 | 0 | |
+| crossings after a fold, from the state set's impact states on rings 1: one sheet on the sphere (60 steps), 5 sheets (45), `jump` garment (60) | cloth through itself | 0 | 0 | 0 | 0 | 0 | |
 | largest edge stretch / collider depth [mm] | blow-ups, tunnelling | < 3.2 / < 1 | 2.7–2.8 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 | 2.9 / 0 |
 
 The released network at K = 15 fails slide, cup and trampoline, and the stiff swing to K = 60 (clean from 120).
-The crumple check is weak (40× between runs). A stall's onset is chaotic: read it as pass/fail.
+The crumple check is weak (40× between runs). A stall's onset is chaotic: read it as pass/fail. The cup at K = 5
+leaves at 1.6–7.5 m/s in 7 of 15 runs (engines before and after 11c3c31 alike; the 3.4–22 above saw none).
+Crossings: 0 in all 3 runs of `2026-12-08-crossings` (the checks re-scored with these rows, engine 1a04cb7-…) and
+in 4 runs before; controls at K = 5 / 15 (drape / stack / garment), `--set solver.filter_rings=2` 8–34 / 31–40 /
+7–8, `solver.dat=false` 69–120 / ~1e4 / 3–17. Cost 2.5–5.8 s per K, 1.5–4 % of the checks (counted on a thread
+while the next case runs).
 
 **How much to believe a difference**:
 - Scoring noise (1 σ of one run): "all" 0.2–2 %, ke100 / ke300 0.1–1.4 % to K = 15; ke10 up to 7 % (soft cloth at
@@ -558,8 +582,8 @@ invocation.
 
 At the scenes' own K: ballet 1.43 ms (K = 5), rumba 1.07 (5), jump 0.87 (5), two-layers 1.39 (5), franka 0.82 (5),
 basketball 7.33 (20), kick 19.4 (40), teapot-random 1.28 (30), beam-mass-ratio 0.59 (12, extrapolated; its row
-above needs `--set solver.initialization=adaptive` to re-measure). Since this table: `filter_rings: 1` on sphere
-(no cost) and ballet (2–3 % slower whole run, not by `step_time.py`). The two-level network: not measured.
+above needs `--set solver.initialization=adaptive` to re-measure). Since this table: `filter_rings: 1` in the base config
+(sphere no cost; ballet 2–3 % slower whole run; the rest not measured, "Self-contact"). The two-level network: not measured.
 
 K = 8 (a9aaa29): sphere 1.32 ms, crumple 0.93, trampoline 0.93, rigid-trampoline 2.14. Per iteration: sphere 107 µs,
 trampoline 97, crumple 80, rigid-trampoline ~70; the rest of a step (walk, detections, collider query, host) is
@@ -599,8 +623,8 @@ newton-neural PR (reference only): matched 5-layer sphere 4.8–7.1 ms/step vs 2
 - Step-scale stall at the floor for depth-2 networks (also trained with the barrier).
 - First step after rest is under-solved (the scale must climb back); two-level is worse there.
 - Barrier gaps: collider edges/corners between cloth vertices, concave single meshes, open meshes.
-- Crossings one ring apart in co-sim scenes (breakdancing, basketball, kick; own detector); rumba and kick also
-  between components (not looked into).
+- `kick` (on rings 2) crosses one ring apart through its seams; on 1 seam edges stay stretched. `rest_exclusion_radius`
+  opens holes wherever a rest shape has parts close together.
 - Rest: turntable creep, deep stacks at K = 15, a sheet on a fully pinned sheet, balls rolling on the trampoline /
   off jelly's slab; the stick table does not grow when full.
 - Walk-ahead tears breakdancing under `DeformableBody` (unexplained; disabled there).

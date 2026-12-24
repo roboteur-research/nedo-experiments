@@ -37,8 +37,9 @@ Where things stand:
 - [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges/corners between cloth vertices
   (dancers' hands still catch skirts for 0.1–0.6 s; 1 kg plate through the trampoline), concave single-mesh
   colliders, open meshes. Candidates: collider primitives in DAT as `JointBody` has, or a second plane per component.
-  Barrier cost (one of its two per-iteration kernels could move into DAT's first). Crossings one ring apart in the
-  co-sim scenes; rumba / kick between components; base config and training still on `filter_rings: 2`.
+  Barrier cost (one of its two per-iteration kernels could move into DAT's first). Self-crossings: base config on
+  `filter_rings: 1` (the eval's crossings check guards it); open: kick (on 2), step time of the switch alone on
+  GPU 1, `rest_exclusion_radius` limited to near neighbours, training on 1 (not tried).
 - [ ] **Model validity**: realistic (10–1000× stiffer) fabric needs a network trained for it (the candidate covers
   tri_ke ≤ 300 at K = 15; if it becomes the default, stiffen the example scenes; `swing-stiff` exists); stiff bending and
   plates; per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; unstructured meshes

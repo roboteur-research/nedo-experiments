@@ -27,6 +27,7 @@ Parts (default: step,checks):
 baseline with repeats (3-5) once.
 """
 import argparse, json, math, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +36,8 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
-from infer import compute_metrics  # noqa: E402
+from crossings import crossings, mesh_edges  # noqa: E402
+from infer import Simulation, compute_metrics  # noqa: E402
 from nedo.nn.network import MIN_LOG_SCALE  # noqa: E402
 import eval_states as es  # noqa: E402
 from eval_states import MAIN, RELEASED, cleanup, free_speed, geomean, git_head, restore, sha256  # noqa: E402
@@ -281,6 +283,37 @@ def check_stall(weights, K, worst):
     return out
 
 
+# The cases of the crossings check: (scene, overrides of its recorded build, saved state (file, case), steps).
+# Each starts from the state set's state at the impact (no crossing in it) and runs on `solver.filter_rings: 1`.
+CROSSING_CASES = {"folded drape": ("sphere", es.DRAPE, ("drape-10", "impact"), 60),
+                  "stack": ("sphere", [], ("stack-10", "impact"), 45),
+                  "garment": ("jump", [], ("jump", "jumping"), 60)}
+CROSSING_STATES = {}  # saved states, loaded once
+
+
+def check_crossings(weights, K, worst):
+    """Edges through triangles of the cloth (bench/crossings.py) at the end of a few steps of folding: one sheet
+    landing on the sphere, 5 sheets landing on each other on it, the dancer's garment while she jumps. Counted
+    on another thread while the next case runs."""
+    counts = {}
+    with ThreadPoolExecutor(1) as counter:
+        for name, (config, overrides, (stem, case), steps) in CROSSING_CASES.items():
+            if stem not in CROSSING_STATES:
+                CROSSING_STATES[stem] = {c["name"]: c["steps"][0] for c in
+                                         torch.load(es.STATES_DIR / f"{stem}.pt", weights_only=True)}
+            plan, cfg, scene = STATES.load(config, [*overrides, "solver.filter_rings=1"], K)
+            sim = STATES.check(Simulation(plan, cfg, scene, weights), " ".join([config, *overrides]),
+                               exempt=["solver.filter_rings"])
+            es.restore(sim, CROSSING_STATES[stem][case])
+            advance(sim, steps, worst)
+            faces = sim.model.faces.cpu().numpy()
+            counts[name] = counter.submit(lambda x, f: len(crossings(x, f, mesh_edges(f))[0]),
+                                          sim.state.positions.cpu().numpy(), faces)
+            del sim
+            cleanup()
+        return {name: count.result() for name, count in counts.items()}
+
+
 # check: (function, {value: (label, lowest and highest value that pass, "log" | "lin": how its noise is taken)}).
 # The bands are around what the engine gives converged, in the comments (released network at K = 60, 2 runs; the
 # stiff swing: K = 120 and 240, either network), wide enough for the run-to-run spread at K = 30.
@@ -302,6 +335,10 @@ CHECKS = {
     # released: 0 at every K (0.001: 3 iterations of the slide at K = 15)
     "stall": (check_stall, {name: (f"stall: share of iterations at the floor, {name}", 0, 0.001, "lin")
                             for name in STALL_CASES}),
+    # released network, 4 runs at K = 5 / 8 / 15 / 30: 0 in all. Controls at K = 5 and 15: rings 2 (`--set
+    # solver.filter_rings=2`) drape 8-34, stack 31-40, garment 7-8; DAT off drape 69-120, stack 1e4, garment 3-17
+    "crossings": (check_crossings, {name: (f"crossings: {name}, edges through triangles", 0, 0, "lin")
+                                    for name in CROSSING_CASES}),
 }
 WORST = {"stretch": ("largest edge stretch in the checks", 0, 3.2, "lin"),  # 2.87 (the cup under its punch)
          "depth_mm": ("largest collider depth in the checks [mm]", 0, 1.0, "lin")}  # 0

@@ -7,6 +7,7 @@ solver:
   ee_buffer_size: 512
   reuse_contacts: false
   initialization: inertial
+  filter_rings: 2  # what every network so far was trained with (inference: 1, config.yaml)
 
 data:
   smpl_root: ext/datasets/SMPL_python_v.1.1.0
