@@ -62,6 +62,10 @@ class TrainConfig:
     barrier: bool = False
     stick: bool = False
     damping: bool = False
+    # DAT (solver.query_radius, dat_gamma): every proposal truncated as the inference solver does it, the step scale
+    # capped at log(DAT ball), contacts re-detected when the ball is left, and the frame's start guess reached by
+    # inference's walk (detection at the frame start, re-detections ahead). `solver.dat` stays off in training.
+    dat: bool = False
     max_edge_ratio: float = 4.0
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100
