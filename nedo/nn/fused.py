@@ -25,7 +25,7 @@ import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 from ..state import History
-from .network import RAISE_GATE, RAISE_LEVEL
+from .network import RAISE_GATE, RAISE_LIVE
 
 WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
@@ -330,7 +330,7 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
 def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, PEAK, TILES, N, PROLONG_NODE,
                  PROLONG_WEIGHT, PROLONG_DEGREE, CDIRECTION, SENTINEL, PADDED, STAT, PART_GROUP, ROWS: tl.constexpr,
                  ONE_GROUP: tl.constexpr, PROLONG: tl.constexpr, PARTS: tl.constexpr, RAISE: tl.constexpr,
-                 GATE: tl.constexpr, LEVEL: tl.constexpr):
+                 GATE: tl.constexpr, LIVE: tl.constexpr):
     """With PROLONG, DIRECTION is the fine head's output before the tanh, and the coarse one's (CDIRECTION)
     is added through the prolongation table first. With RAISE > 0 the controller's raise of the step scale is
     replaced by the secant's (`network.secant_raise`), from the sums fused_reduce left in STAT."""
@@ -351,9 +351,11 @@ def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, PEAK, TI
         change = tl.sum(tl.load(STAT + 4 * PARTS + part, mine, 0.0), 0)
         measured = (slope < 0) & (change > 0)
         secant = tl.minimum(tl.log(tl.where(measured, -slope / change, 1.0)), RAISE)
-        raised = (controller >= GATE) & (secant > controller) & (col < 3)
-        top = tl.max(tl.where(raised, previous, -1.0e30), 0)
-        log_scale = tl.where(raised, tl.maximum(previous, top - LEVEL) + secant, log_scale)
+        asks = tl.min(tl.where(col < 3, controller, 1.0e30), 0) >= GATE
+        raised = asks & (secant > controller) & (col < 3)
+        lowest = tl.min(tl.where(raised & (previous >= LIVE), previous, 1.0e30), 0)
+        base = tl.where((previous < LIVE) & (lowest < 1.0e29), lowest, previous)
+        log_scale = tl.where(raised, base + secant, log_scale)
     log_scale = tl.maximum(log_scale, MIN_LOG_SCALE)
     if first != 0:
         tl.store(LS_NEW + 3 * group + col, log_scale, col < 3)
@@ -579,5 +581,5 @@ class FusedOptimizer:
             self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
             update, log_scale, self.update_peak, self.chunks, n, self.prolong_node, self.prolong_weight,
             self.prolong_degree, self.cdirection, self.cpadded, self.padded, self.stat, self.part_group, 512, one,
-            coarse, self.parts_padded, self.scale_raise, RAISE_GATE, RAISE_LEVEL, num_warps=4)
+            coarse, self.parts_padded, self.scale_raise, RAISE_GATE, RAISE_LIVE, num_warps=4)
         return update, History(raw, update, log_scale)

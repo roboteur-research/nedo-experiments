@@ -102,9 +102,10 @@ class SolverConfig:
     query_radius: float = 0.02
     dat_gamma: float = 0.85
     initialization: str = "adaptive"
-    # > 0: where the network's step-scale controller asks for all it can raise per iteration (+1 e-fold), the
-    # raise is what the secant along the last move measures, up to this many e-folds (`nn.network.secant_raise`):
-    # the first step after rest no longer spends its iterations climbing. 0 = the network's own +1.
+    # > 0: when the network's step-scale controller asks for all it can raise per iteration (+1 e-fold, on every
+    # axis), the raise is what the secant along the last move measures, up to this many e-folds
+    # (`nn.network.secant_raise`): the first step after rest no longer spends its iterations climbing.
+    # 0 = the network's own +1.
     scale_raise: float = 6.0
     rest_exclusion_radius: float = 0.0
     filter_rings: int = 2

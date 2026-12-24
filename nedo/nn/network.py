@@ -7,8 +7,8 @@ from torch import nn
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
-RAISE_GATE = 0.9  # `secant_raise` acts where the scale controller asks for at least this much of its +1
-RAISE_LEVEL = 1.0  # and leaves no axis it acts on more than this many e-folds below the highest of them
+RAISE_GATE = 0.9  # `secant_raise` acts when the scale controller asks for at least this much of its +1 on every axis
+RAISE_LIVE = -16.0  # log scale below which an axis' moves are float32 rounding of positions (spacing 1.2e-7 m at 1 m)
 
 
 def soft_clip(value: torch.Tensor) -> torch.Tensor:
@@ -49,22 +49,25 @@ def secant_raise(log_scale, controller, raw_gradient, history, mask, cap):
     per iteration, so after rest a new load costs an iteration per e-fold the scale has sunk. The last move u
     (the network's update as the solver accepted it) took the energy's slope along itself from s = g_last . u to
     g . u, both known here; for a quadratic the minimum along u is at s / (s - g . u) times the move, i.e. the
-    scale was that factor too small. On the axes where the controller asks for at least RAISE_GATE and the log of
-    that factor (at most `cap`) is more than it asks for, the raise is that log, from no lower than RAISE_LEVEL
-    below the highest of those axes: what an axis sank to at rest says nothing about the new load, and one left
-    at the floor otherwise stays e-folds behind the others (the controller sees pooled features, not which axis
-    lags). The controller's vote is what keeps rest alone: there the slopes are float noise and it does not ask
-    for its +1. Across a step boundary the two gradients belong to different steps; the new step's is then far
-    larger (no raise) or, at rest, as much noise as within a step."""
+    scale was that factor too small. When the controller asks for at least RAISE_GATE on every axis (the factor is
+    of the whole move, so it is no measure for one axis alone) and the log of that factor (at most `cap`) is more
+    than it asks for, the raise is that log. An axis below RAISE_LIVE then starts from the lowest axis that is
+    not: its moves were rounding, so its scale says nothing, and left alone it stays e-folds behind the others
+    (the controller sees pooled features, not which axis lags). The controller's vote is what keeps rest alone:
+    there the slopes are float noise and it does not ask for its +1. Across a step boundary the two gradients
+    belong to different steps; the new step's is then far larger (no raise) or, at rest, as much noise as within
+    a step."""
     move = history.last_update.masked_fill(mask, 0)
     last = history.last_gradient.masked_fill(mask, 0)
     slope = (last * move).sum(dim=(1, 2), keepdim=True)
     change = ((raw_gradient - last) * move).sum(dim=(1, 2), keepdim=True)
     measured = (slope < 0) & (change > 0)
     secant = torch.where(measured, -slope / change, 1.0).log().clamp_max(cap).to(log_scale.dtype)
-    raised = (controller >= RAISE_GATE) & (secant > controller)
-    top = history.log_scale.masked_fill(~raised, -torch.inf).amax(dim=-1, keepdim=True)
-    return torch.where(raised, history.log_scale.clamp_min(top - RAISE_LEVEL) + secant, log_scale)
+    before = history.log_scale
+    raised = (controller >= RAISE_GATE).all(dim=-1, keepdim=True) & (secant > controller)
+    lowest = before.masked_fill(~raised | (before < RAISE_LIVE), torch.inf).amin(dim=-1, keepdim=True)
+    start = torch.where((before < RAISE_LIVE) & lowest.isfinite(), lowest, before)
+    return torch.where(raised, start + secant, log_scale)
 
 
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
