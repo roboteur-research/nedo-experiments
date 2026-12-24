@@ -1,0 +1,6 @@
+# train_coarse_stiff_1m_solver.yaml with coarse nodes 8 mesh edges apart instead of 4 (53-76 vertices per node
+# instead of 15-21): in fine-tunes 8 matched 4 on stiff cloth, and a 4x smaller coarse graph is cheaper to run.
+base_config: train_coarse_stiff_1m_solver.yaml
+
+network:
+  coarse: 8
