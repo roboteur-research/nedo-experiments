@@ -645,6 +645,9 @@ How the options run (default off = upstream's training, bit for bit but for the 
     the stick commit sees the same pairs in contact).
   - Pins: the candidate keeps where DAT left a pin (the walk can stop it short of its target, as in inference);
     training used to overwrite the candidate's pins with their targets, which without DAT is a no-op.
+  - Still differs from inference as run (base config): that reuses the last step's contacts at a step's start
+    (`reuse_contacts: true`; the ball the iterations start in, so where they re-detect, differs, not what DAT
+    allows); the training network is the FP32 PyTorch one; the backward through DAT is training's own choice.
 - Not saved in a checkpoint: barrier loads, stick state, DAT's deferred work (a resumed frame starts them empty and
   detects at its candidate).
 - The batch module now compiles with the inference modules' Warp options. Upstream had `fuse_fp` off there; the
