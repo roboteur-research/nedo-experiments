@@ -1,0 +1,7 @@
+# train_coarse_stiff_1m_solver_dat.yaml with the contact ring filter of inference (config.yaml: filter_rings 1;
+# train.yaml pins 2, which every network so far was trained with): the candidate trained on everything the solver
+# we run does, including contact between triangles one ring apart.
+base_config: train_coarse_stiff_1m_solver_dat.yaml
+
+solver:
+  filter_rings: 1

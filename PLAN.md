@@ -30,7 +30,8 @@ Where things stand:
 - [ ] **What the network still gets wrong**, any architecture: the first step after rest (two-level worse there);
   the stiff swing (energy gain to K = 60); K = 5 (can, slide); tri_ke 1000 (needs a fine level that smooths at κ of
   thousands, or more levels); stiff folds at rest plateau at ~1 vertex weight. Depth 2 stalls at the step-scale
-  floor even trained with the barrier: dropped unless that is fixed.
+  floor even trained with the barrier, and also when trained from scratch with a straight-through floor and
+  episodes started at the floor (`train-1m-d2-floorfix*`, slide still zero at K ≥ 8): dropped.
   DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
   (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
   Not built: plasticity and tets in training. Training data of our own.
