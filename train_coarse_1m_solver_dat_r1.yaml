@@ -1,0 +1,6 @@
+# train_coarse_1m_solver_dat.yaml (two-level, soft recipe, full real solver) with inference's contact ring filter
+# (config.yaml: filter_rings 1; train.yaml pins 2): the soft-cloth network trained on exactly what the scenes run.
+base_config: train_coarse_1m_solver_dat.yaml
+
+solver:
+  filter_rings: 1

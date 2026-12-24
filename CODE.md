@@ -26,7 +26,7 @@ Reports named `out/...` are not in git: they live in the main checkout (`/home/x
 - `tests/test_*.py` — 16 plain-python files (no pytest installed; pytest-compatible); `tests/run.py` runs them, a
   process per file, timed. `test_integrator` / `test_crossings` import `bench/model_dynamics.py` / `bench/crossings.py`.
 - `bench/` — `step_time.py` (timing, "Measurements"); `eval_network.py`, `eval_states.py` (score, "Network
-  evaluation"); `residual_anatomy.py` ("What limits convergence"); `crossings.py ROLLOUT_DIR... [--body N]` (edges
+  evaluation"); `residual_anatomy.py` ("What limits convergence"); `dat_audit.py` (how often DAT cuts); `crossings.py ROLLOUT_DIR... [--body N]` (edges
   through triangles per frame, "Self-contact"); `model_dynamics.py` (`INTEGRATOR=bdf2`, `KS=15,30,60`),
   `model_solids_contact.py`, `model_cloth_statics.py`, `solver_defects.py`, `stiffness_limits.py`, `bending_resolution.py` (physics vs theory,
   reports in `out/model/`); `run_standalone.py` (whole runs + renders, not for timing), `shape_report.py`,
@@ -209,8 +209,9 @@ left out) and with `--body N` collider crossings.
 - Base on 1 (breakdancing, basketball, twist, can, crumple, cup, trampoline, jelly, rigid-trampoline; 3 runs each,
   can 7): no crossings left, all complete, largest stretch lower (breakdancing 3.2 vs 3.5–4.0, basketball 2.0–2.1
   vs 2.3) or in the spread (twist 2.88–2.94 vs 2.81–2.87), end speeds in the spread. Pairs rings 1 adds within
-  the contact radius at rest and in the first frame: none in the grid and tet scenes. Step time not measured
-  (GPU 1 busy); wall time on a shared GPU up to 1.3× (breakdancing: 2.4 cm query radius).
+  the contact radius at rest and in the first frame: none in the grid and tet scenes. Step time, rings 1 / rings 2
+  (`out/eval/timing-report.md`): sphere 1.01, trampoline 1.01, jelly 1.015, crumple 1.04, ballet 1.04,
+  two-layers 1.08, breakdancing 1.10, basketball 1.14.
 - `kick` stays on 2: on 1 a few seam edges stretch to 6× and stay at 3.1–3.8 (2: peak 3.6, end 1.8); presumably
   contact one ring across a seam against the stitches.
 - `rest_exclusion_radius` drops every pair close at rest, at any mesh distance: holes where a garment's rest
@@ -502,6 +503,17 @@ with one ingredient made ideal. Experiments `states`, `anatomy`, `curves`, `reac
   **no one-level first-order method has headroom**. Extrapolated start 1.9–4× in smooth motion; coarse and
   extrapolated multiply. At tri_ke 1000 the coarse correction destabilises K = 8 (the fine level does not smooth).
 - Not covered: cloth self-contact (stiff folds at rest plateau at ~1.1 vertex weights for any K), tets, plasticity.
+- `once` (report `out/ext/ac9-experiments.md`): ONE Galerkin correction per step before the iterations, closed
+  loop, tri_ke 10–300. Keeps 70–100+ % of the every-iteration gain; nodes that move and turn (6 dofs) at 8 h ≈
+  moves-only at 4 h with half the unknowns; a 1-step-old coarse matrix keeps ≥ 70 %; rest-shape matrix or
+  per-node blocks without coupling do not (≈ plain / ~40 %). R8 over plain: residual ×2–3.6, error ×2.5–4
+  (free swing ×5–10 / ×5–25), contact onset nothing. Once per step the plain bilinear basis beats the smoothed one.
+- `probe` / `once ...-probe`: the same coarse matrix from the engine's float32 gradient (finite differences
+  along coloured basis columns, no Hessian): 66–90 gradient evaluations per rebuild on sphere / crumple /
+  two-layers (cloth + tets: ~500), probe step 1e-6–1e-5 m (1e-7 float32 noise, ≥ 1e-4 m contact nonlinearity);
+  reproduces the exact gain, also in contact. On the two-level candidate it adds only ×1.3–2.5 (residual): plain
+  K = 15's error at K ≈ 12–14 in contact, 6–10 on free cloth; with ~8 ms per rebuild (sphere) and ~0.2 ms per
+  step it does not pay: not built.
 
 ## Extrapolated start guess (`solver.initialization: extrapolated`, ours, opt-in)
 
@@ -655,8 +667,9 @@ Results (1M steps from scratch; `out/eval/arch-report.md`, `arch-report-2.md`, `
 - Fused path (scored in the c1b4b9d worktree, `out/eval/fused2/` there, not in the main checkout): "all" 1.00 / 1.00
   / 0.997 / 1.02 of the PyTorch-path score; cloth + tet (trampoline) ×0.71 / 0.66 / 0.54 / 0.46 of `train-1m`.
 - Equal accuracy: the plain K = 15 error is reached at K ≈ 12.6 ("all"; ke100 11.2, ke300 11.7, ke10 14.8).
-  Estimated, not measured: at equal error 0.91–0.95× the step time ("all"), 1.03–1.10× on soft cloth.
-  **Not measured yet: step times alone on the GPU** (`step_time.py --set solver.iterations=K --b-set weights=…`).
+  Measured alone on a GPU (`out/eval/timing-report.md`): two-level / plain step time 1.03–1.07 (sphere, crumple),
+  1.11–1.12 (trampoline) at K = 8–15. At equal error against plain K = 15: 0.93–0.96× the step time ("all"),
+  0.85–0.88× (ke100), 0.88–0.91× (ke300), 1.04–1.10× (ke10: slower on soft cloth).
 - Dropped on the coarse level: per-vertex gate, pooled |feature| inputs, zeroing near collider contact, acting on
   the first iterations only. One node per part: half the gain. 8 h nodes matched 4 h in fine-tunes
   (`train_coarse8_stiff_1m_solver.yaml` asks from scratch).
@@ -680,7 +693,8 @@ and candidate at K = 8 / 15, 3 runs each. Reference: candidate K = 60; the stiff
   rests worse (0.12 mm/s, one run jittering, vs 0.025).
 - All runs complete; self-crossings only for the released swing at tri_ke 300 (≤ 3 in ≤ 4 % of frames).
 Verdict: released usable only to tri_ke ~30 where cloth moves freely (over-damped already there at K = 15); the
-candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. Step times of these scenes: pending.
+candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. `swing-stiff`: released → candidate 0.75 → 0.81 ms at K = 8 (4.1× real time), 1.23 → 1.33 ms at
+K = 15 (2.5×).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
@@ -721,7 +735,8 @@ invocation.
 At the scenes' own K: ballet 1.43 ms (K = 5), rumba 1.07 (5), jump 0.87 (5), two-layers 1.39 (5), franka 0.82 (5),
 basketball 7.33 (20), kick 19.4 (40), teapot-random 1.28 (30), beam-mass-ratio 0.59 (12, extrapolated; its row
 above needs `--set solver.initialization=adaptive` to re-measure). Since this table: `filter_rings: 1` in the base config
-(sphere no cost; ballet 2–3 % slower whole run; the rest not measured, "Self-contact"). The two-level network: not measured.
+(+0–4 % on plain-solver scenes, +8–14 % on two-layers / breakdancing / basketball, "Self-contact"); the two-level
+network +3–7 % (+11–12 % with tets, "Two-level network"); `solver.scale_raise` 6 against 0: +0–1.2 %.
 
 K = 8 (a9aaa29): sphere 1.32 ms, crumple 0.93, trampoline 0.93, rigid-trampoline 2.14. Per iteration: sphere 107 µs,
 trampoline 97, crumple 80, rigid-trampoline ~70; the rest of a step (walk, detections, collider query, host) is
@@ -743,6 +758,9 @@ Where the time goes:
   Unexplained (re-detecting at the vertices after the walk still tore 3 of 4). So `DeformableBody` detects at the
   vertices: ~5 % slower on breakdancing, ~10 % on basketball.
 - Rigid coupling ~+0.8 ms per step, mostly from one step per call. Peak VRAM ≤ 5 GB (older measurements).
+
+DAT on every 2nd / 3rd / last iteration (tried, removed): no crossings, but garments ×1.1–1.5 worse and ≤ 2 %
+faster; how often DAT cuts: `bench/dat_audit.py`; see `out/ext/ac9-experiments.md`.
 
 Early exit (`solver.tolerance` [m], default 0 = off; plain solver, graph path): a step stops once the largest update
 is below it, unless a gradient jumped. 2e-7: a resting drape runs ~5 iterations (2× faster), rests at 0.03 vs

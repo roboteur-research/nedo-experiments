@@ -360,7 +360,7 @@ def eval_checks(weights, K):
             out[name] = {"error": f"{type(error).__name__}: {str(error)[:160]}"}
             failures.append(name)
         out[name]["seconds"] = round(time.monotonic() - started, 1)
-        print(f"K={K} {name}: {out[name]}", flush=True)
+        print(f"K={K} {name}: {out[name]}, worst so far {worst}", flush=True)
         cleanup()
     return {**out, **worst, "failures": failures}
 
