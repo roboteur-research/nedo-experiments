@@ -24,7 +24,9 @@ solver:
   iterations: 30
   dat: true
   query_radius: 0.02
-  filter_rings: 2
+  # contact between triangles one ring apart too: left out (2, upstream) they get no penalty and no DAT, and tight
+  # creases pass through themselves (CODE.md "Self-contact between near neighbours")
+  filter_rings: 1
   edge_eps: 0.00001
   reuse_contacts: true
   initialization: adaptive

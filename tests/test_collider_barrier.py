@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 
-from crossings import collider_crossings
+from crossings import collider_crossings, mesh_edges
 from examples.scenes import _cuboid_tets, _soft_ball
 from infer import Simulation, load_plan_and_scene
 from nedo.collision import BodyContactQuery
@@ -47,11 +47,10 @@ def _box(extents, centre, rotation=None):
 
 
 def _cuts(sim):
-    """(edges of the deformable surface through collider triangles, collider edges through its triangles) now."""
-    through_collider, through_surface = collider_crossings(
-        sim.state.positions.cpu().numpy(), sim.model.faces.cpu().numpy(),
-        sim.body.cpu().numpy(), sim.solver.body_query.faces.cpu().numpy())
-    return len(through_collider[0]), len(through_surface[0])
+    """Edges of the deformable surface through collider triangles plus collider edges through its triangles, now."""
+    faces, body_faces = sim.model.faces.cpu().numpy(), sim.solver.body_query.faces.cpu().numpy()
+    return collider_crossings(sim.state.positions.cpu().numpy(), faces, mesh_edges(faces),
+                              sim.body.cpu().numpy(), body_faces, mesh_edges(body_faces))
 
 
 def _tet_sim(vertices, tets, plate, iterations, overrides=()):
@@ -154,7 +153,7 @@ def test_rigid_plate_is_caught_by_a_sheet():
             assert float(local[under, 1].max()) < -0.0025, float(local[under, 1].max())  # below its bottom face
             heights.append(float(plate[1]))
             if step % 3 == 0 and heights[-1] < 0.27:
-                cut = max(cut, sum(_cuts(sim)))
+                cut = max(cut, _cuts(sim))
         assert min(heights) > lowest, (mass, min(heights))
         peaks = [heights[i] for i in range(1, len(heights) - 1) if heights[i - 1] <= heights[i] > heights[i + 1]]
         assert len(peaks) >= 2 and 0.3 < peaks[0] < 0.45 and peaks[1] < peaks[0], (mass, peaks)
@@ -207,7 +206,7 @@ def test_sheet_hangs_on_a_thin_rod():
         sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices))
         for step in range(150):
             sim.advance(1)
-            assert _cuts(sim) == (0, 0), (iterations, speed, step)
+            assert _cuts(sim) == 0, (iterations, speed, step)
         height = sim.state.positions[:, 1]
         assert float(height.max()) > 0.0 and float(height.min()) > -0.11, (iterations, speed)  # hangs over the rod
 
@@ -222,7 +221,7 @@ def test_thin_blade_lifts_the_sheet():
                          collider=(faces, lambda t: vertices + vertices.new_tensor([0.0, top(t), 0.0])))
         for step in range(1, round(0.1 / speed / DT) + 60):
             sim.advance(1)
-            assert _cuts(sim) == (0, 0), (iterations, speed, step)
+            assert _cuts(sim) == 0, (iterations, speed, step)
             if top(step * DT) > 0.035:  # once it has reached the sheet
                 assert float(sim.state.positions[:, 1].max()) > top(step * DT), (iterations, speed, step)
 
@@ -237,7 +236,7 @@ def test_cube_corner_does_not_pierce_a_sheet():
         sim = _sheet_sim(iterations, height=0.03, velocity=(0.0, -speed, 0.0), collider=(faces, lambda _t: vertices))
         for step in range(150):
             sim.advance(1)
-            assert _cuts(sim) == (0, 0), (iterations, speed, step)
+            assert _cuts(sim) == 0, (iterations, speed, step)
         assert -0.001 < float(sim.state.positions[:, 1].max()) < 0.004, (iterations, speed)  # resting on the corner
 
 

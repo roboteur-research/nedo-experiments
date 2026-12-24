@@ -13,6 +13,5 @@ physics:
 solver:
   iterations: 5
   query_radius: 0.01
-  filter_rings: 1
 save_stride: 10
 check_stride: 30

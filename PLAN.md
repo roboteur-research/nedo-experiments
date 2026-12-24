@@ -23,7 +23,9 @@ Where things stand:
 - [ ] **Decide the default network.** Measure the candidate's step time alone on GPU 1 at the K that matches the
   plain K = 15 error (estimated 0.91–0.95× on "all", slower on soft cloth). Open: the can at K = 15–30 (seed 1);
   seeds 3–4 (stall rate); soft-recipe two-level on the real solver (`train_coarse_1m_solver.yaml`: is the stiff
-  recipe needed?); 8-edge coarse nodes (`train_coarse8_stiff_1m_solver.yaml`: cheaper coarse graph). Then retest
+  recipe needed?); 8-edge coarse nodes (`train_coarse8_stiff_1m_solver.yaml`: cheaper coarse graph). In scenes
+  (CODE.md "Stiffer fabric in scenes") it makes tri_ke 100 good at K = 15 and 300 usable, where the released network
+  gains energy, over-stretches or tears; step times of those scenes pending (GPU 1). Then retest
   the extrapolated start with it (its stalled rigid modes are what a coarse level should converge).
 - [ ] **What the network still gets wrong**, any architecture: the first step after rest (two-level worse there);
   the stiff swing (energy gain to K = 60); K = 5 (can, slide); tri_ke 1000 (needs a fine level that smooths at κ of
@@ -35,9 +37,11 @@ Where things stand:
 - [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges/corners between cloth vertices
   (dancers' hands still catch skirts for 0.1–0.6 s; 1 kg plate through the trampoline), concave single-mesh
   colliders, open meshes. Candidates: collider primitives in DAT as `JointBody` has, or a second plane per component.
-  Barrier cost (one of its two per-iteration kernels could move into DAT's first). Crossings one ring apart in the
-  co-sim scenes; rumba / kick between components; base config and training still on `filter_rings: 2`.
-- [ ] **Model validity**: realistic (10–1000× stiffer) fabric needs a network trained for it; stiff bending and
+  Barrier cost (one of its two per-iteration kernels could move into DAT's first). Self-crossings: base config on
+  `filter_rings: 1` (the eval's crossings check guards it); open: kick (on 2), step time of the switch alone on
+  GPU 1, `rest_exclusion_radius` limited to near neighbours, training on 1 (not tried).
+- [ ] **Model validity**: realistic (10–1000× stiffer) fabric needs a network trained for it (the candidate covers
+  tri_ke ≤ 300 at K = 15; if it becomes the default, stiffen the example scenes; `swing-stiff` exists); stiff bending and
   plates; per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; unstructured meshes
   for isotropic bending.
 - [ ] **Rest**: collider contact under rotation (turntable creep); deep stacks at K = 15; a sheet on a fully pinned
