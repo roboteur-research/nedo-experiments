@@ -728,6 +728,13 @@ and candidate at K = 8 / 15, 3 runs each. Reference: candidate K = 60; the stiff
 Verdict: released usable only to tri_ke ~30 where cloth moves freely (over-damped already there at K = 15); the
 candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. `swing-stiff`: released → candidate 0.75 → 0.81 ms at K = 8 (4.1× real time), 1.23 → 1.33 ms at
 K = 15 (2.5×).
+Beyond that (`out/eval/stiffer-report.md`; usable = swing period within 10 % of the K = 240 reference, no energy
+gain, jump 3/3 without tearing): tri_ke 1000 only at K = 30, with the two-level networks trained with DAT (≤ 300:
+period +10 %, sway −25 %; trained to 1000: +7 %, −33 %); released fails at any K (tears even at 240), the no-DAT
+candidate at +18 %. tri_ke 3000: nothing is usable; every jump run tears from ~4.0 s for every network up to
+K = 240, the swing is ≥ 27 % slow. Training to tri_ke 1000 buys little over ≤ 300. Real-fabric stiffness needs
+more than this design (CODE.md "What limits convergence": conditioning at every scale).
+`bench/stiff_scenes.py`'s own crossings count no longer matches `bench/crossings.py` (stitched seams): unfixed.
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
