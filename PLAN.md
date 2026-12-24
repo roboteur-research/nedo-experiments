@@ -56,11 +56,10 @@ Where things stand:
   sheet at K = 15; stick table growth; stick in the co-sim solvers; vertex-aligned stacks tunnel while landing.
 - [ ] **Extrapolated start as default**: needs a start that keeps the velocity of modes the solve barely moves
   (or a network trained with it); then co-sim solvers. Per scene today only `beam-mass-ratio` uses it.
-- [ ] **Coarse pre-step (ac9 idea 2, oracle says yes; `out/ext/ac9-experiments.md`)**: once per step before the
-  iterations, x += P A⁻¹ Pᵀ(−g) with move + turn dofs per ~8-edge cluster, A = PᵀHP rebuilt every 1–5 steps,
-  dense Cholesky, energy backtracking. Oracle: residual ×2–3.6, error ×2.5–4 in closed loop at tri_ke 10–300.
-  Needs the coupled A without a Hessian: try gradient probing (54–96 gradient evaluations per rebuild) on the
-  engine's float32 gradient in a bench script first; then the engine, then with the two-level network.
+- [x] Coarse pre-step (ac9 idea 2): a probed move + turn coarse correction once per step works (×2–4 over the 1M
+  network) but adds only ×1.3–2.5 to the two-level candidate and saves 1–3 iterations in contact, less than its
+  rebuild and per-step cost: not built (out/ext/ac9-experiments.md). Revisit only with cheap Hessian blocks and
+  for free stiff cloth.
 - [x] DAT on every 2nd / 3rd / last iteration: no crossings, but garments ×1.1–1.5 worse and ≤ 2 % faster; see
   out/ext/ac9-experiments.md.
 - [ ] **Speed**: time on an actual 3080; per-scene dt / K budgets (lower K with the default start not looked at per

@@ -1,7 +1,7 @@
 """What limits the learned solver's convergence within a time step? Measurements without training.
 
     residual_anatomy.py states                      # once: saved states (1M network, K = 30, graph path)
-    residual_anatomy.py anatomy|curves|reach|folds|oracles|loop|once [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
+    residual_anatomy.py anatomy|curves|reach|folds|oracles|loop|once|probe [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
 
 Scenes: `drape` (a 51x51 sheet falling onto the sphere), `cap` (a small sheet on top of the sphere: contact and
 friction, no folds) and `swing` (a sheet pinned at two corners: no contact), at tri_ke 10 / 100 / 1000 with
@@ -19,7 +19,10 @@ test (the network's own history), and then taken apart:
            start, other start guesses.
   loop     the coarse correction and the extrapolated start kept on over consecutive steps.
   once     closed loop as `loop` with ONE coarse correction per step (before the first iteration): moves only or
-           moves and turns per node, 4 / 8 / 16 h, from the current, a one step old or the rest Hessian.
+           moves and turns per node, 4 / 8 / 16 h, from the current, a one step old or the rest Hessian, or probed
+           from the engine's float32 gradient (`-probe`, no Hessian).
+  probe    the probed coarse matrix against the exact one by probe step; gradient evaluations per rebuild, also
+           on example scenes (--scenes).
 
 x* and all residuals come from `Mirror`, a float64 copy of the step's incremental potential built from the
 engine's own tensors and checked against the engine's float32 gradient at every measured step (the difference is
@@ -900,16 +903,27 @@ def coarse_basis(sim, factor, x, rotations):
 
 class CoarseStep:
     """One Galerkin coarse correction d = P A^-1 P^T (-g) with A = P^T H P, from a Hessian H at some x (current,
-    lagged, rest) and the basis P built there (smoothed once with block Jacobi on that H). `blocks`: A kept only
-    within each node (no coupling between nodes; per-cluster solves)."""
+    lagged, rest) and the basis P built there (smoothed once with block Jacobi on that H, unless `smooth` is off).
+    `blocks`: A kept only within each node (no coupling between nodes; per-cluster solves). Or from a given
+    (P, A): `CoarseStep.of`."""
 
-    def __init__(self, sim, H, x, factor, rotations, blocks=False):
+    def __init__(self, sim, H, x, factor, rotations, blocks=False, smooth=True):
         P = coarse_basis(sim, factor, x, rotations)
-        self.P = P - 2 / 3 * block_jacobi(H)(H @ P)
-        A = self.P.T @ H @ self.P
+        P = P - 2 / 3 * block_jacobi(H)(H @ P) if smooth else P
+        A = P.T @ H @ P
         if blocks:
             node = torch.arange(A.shape[0], device=DEV) // 3 % (A.shape[0] // (6 if rotations else 3))
             A = A * (node[:, None] == node[None, :])
+        self._set(P, A)
+
+    @classmethod
+    def of(cls, P, A):
+        step = cls.__new__(cls)
+        step._set(P, A)
+        return step
+
+    def _set(self, P, A):
+        self.P, self.A = P, A
         values, vectors = torch.linalg.eigh(0.5 * (A + A.T))
         keep = values > 1e-12 * values.max()  # a turn of a node with all its vertices in one line is no dof
         self.inverse = (vectors[:, keep] / values[keep]) @ vectors[:, keep].T
@@ -921,10 +935,80 @@ class CoarseStep:
         return mirror.search(x, step, load, g) * step
 
 
-# variant: (spacing, rotations, Hessian: current | lagged | lag5 | rest, blocks); "plain" and "every4" (the `oracles`
-# correction before every iteration) apart.
+def element_adjacency(n, cells):
+    """(N, N) sparse float: 1 where two vertices share a cell (triangle, hinge), and on the diagonal: what the
+    Hessian couples (without cloth self-contact)."""
+    rows, cols = [], []
+    for cell in cells:
+        k = cell.shape[1]
+        rows.append(cell[:, :, None].expand(-1, k, k).flatten())
+        cols.append(cell[:, None, :].expand(-1, k, k).flatten())
+    diagonal = torch.arange(n, device=DEV)
+    index = torch.stack((torch.cat((*rows, diagonal)), torch.cat((*cols, diagonal))))
+    return torch.sparse_coo_tensor(index, torch.ones(index.shape[1], device=DEV), (n, n)).coalesce()
+
+
+def probe_colours(support, adjacency):
+    """`support` (N, m) bool: the vertices of each coarse node's basis functions. Greedy colouring of the nodes so
+    that no node meets (through the Hessian's reach, `adjacency`) two nodes of one colour: then H applied to the sum
+    of one colour's basis columns of one dof separates into its nodes, and one gradient difference per colour and
+    dof gives every coarse entry. Returns (colour (m,), interact (m, m) bool)."""
+    S = support.float()
+    interact = (S.T @ torch.sparse.mm(adjacency, S)) > 0
+    two = ((interact.float() @ interact.float()) > 0).tolist()
+    colour = [-1] * len(two)
+    for j, row in enumerate(two):
+        used = {colour[i] for i, near in enumerate(row) if near}
+        colour[j] = next(c for c in range(len(two)) if c not in used)
+    return torch.tensor(colour, device=DEV), interact
+
+
+def engine_gradient(sim, state, x):
+    """The engine's float32 gradient at x (N, 3) for the prepared step, as the network sees it (float64 copy)."""
+    return sim.solver.network_inputs(state, x.float().contiguous())["gradient"][0].double()
+
+
+def probed_step(sim, state, x, factor, rotations, eps, adjacency, smooth=None):
+    """A CoarseStep whose A = P^T H P comes from finite differences of the engine's float32 gradient along the
+    bilinear basis P at x, (g(x + eps u) - g(x)) / eps, u = the sum of one colour's columns of one dof
+    (`probe_colours`); no Hessian. `smooth`: a Hessian H to smooth P with first (then P's supports are wider; the
+    test of whether smoothing matters, not an engine option). Returns (step, gradient evaluations)."""
+    P = coarse_basis(sim, factor, x, rotations)
+    if smooth is not None:
+        P = P - 2 / 3 * block_jacobi(smooth)(smooth @ P)
+    n, columns = len(x), P.shape[1]
+    dofs = 6 if rotations else 3
+    nodes = columns // dofs
+    node = torch.arange(columns, device=DEV) // 3 % nodes  # node of each column
+    dof = torch.arange(columns, device=DEV) % 3 + 3 * (torch.arange(columns, device=DEV) >= 3 * nodes)
+    reach = P.view(n, 3, columns).abs().sum(1) > 0
+    support = torch.zeros(n, nodes, device=DEV).index_add_(1, node, reach.float()) > 0
+    colour, interact = probe_colours(support, adjacency)
+    partner = torch.full((nodes, int(colour.max()) + 1), -1, dtype=torch.long, device=DEV)
+    i, j = interact.nonzero().unbind(1)
+    partner[i, colour[j]] = j
+    column_of = torch.full((nodes, dofs), -1, dtype=torch.long, device=DEV)
+    column_of[node, dof] = torch.arange(columns, device=DEV)
+    g0 = engine_gradient(sim, state, x)
+    A = torch.zeros(columns, columns, dtype=torch.float64, device=DEV)
+    for c in range(partner.shape[1]):
+        for a in range(dofs):
+            u = P[:, column_of[colour == c, a]].sum(1).view(n, 3)
+            response = (engine_gradient(sim, state, x + eps * u) - g0).flatten() / eps
+            target = partner[node, c]
+            rows = (target >= 0).nonzero().flatten()
+            A[rows, column_of[target[rows], a]] = P[:, rows].T @ response
+    engine_gradient(sim, state, x)  # the barrier's load (`release_held`) back to that at x
+    return CoarseStep.of(P, A), partner.shape[1] * dofs
+
+
+PROBE_EPS = 1e-4  # [m] probe step of `probed_step` in `once` (--probe-eps)
+# variant: (spacing, rotations, Hessian: current | lagged | lag5 | rest | bilinear (current, P not smoothed) |
+# probe (bilinear, A probed from the engine's gradient) | probe5 (the same, rebuilt every 5th step), blocks);
+# "plain" and "every4" (the `oracles` correction before every iteration) apart.
 ONCE = {f"{'R' if r else 'T'}{f}{'' if h == 'current' else '-' + h}{'-blocks' if b else ''}": (f, r, h, b)
-        for h in ("current", "lagged", "lag5", "rest") for f in (4, 8, 16) for r in (False, True) for b in (False, True)}
+        for h in ("current", "lagged", "lag5", "rest", "bilinear", "probe", "probe5") for f in (4, 8, 16)
+        for r in (False, True) for b in (False, True)}
 
 
 def run_once(args):
@@ -939,12 +1023,13 @@ def run_once(args):
         if name.endswith(("rest", "kick")):
             continue
         rest = sim.model.rest.double()
+        adjacency = element_adjacency(len(rest), (sim.model.faces, sim.model.bending_indices))
         for K in args.ks:
             row = {"case": name, "K": K}
             for label in args.variants:
                 ev.restore(sim, snap)
                 sim.solver.config = replace(sim.solver.config, iterations=K)
-                residuals, previous, fixed, unknowns = [], None, None, None
+                residuals, previous, fixed, unknowns, probes = [], None, None, None, None
                 try:
                     for _ in range(BURN_IN + 1):
                         state, control = sim.state, next_control(sim)
@@ -961,11 +1046,14 @@ def run_once(args):
                                 if fixed is None:
                                     fixed = CoarseStep(sim, elastic_hessian(mirror, rest), rest, factor, rotations, blocks)
                                 step = fixed
-                            elif source == "lag5" and previous is not None and len(residuals) % 5:
+                            elif source in ("lag5", "probe5") and previous is not None and len(residuals) % 5:
                                 step = previous
                             else:
-                                now = CoarseStep(sim, mirror.hessian(x0, mirror.load(x0), project=True), x0, factor,
-                                                 rotations, blocks)
+                                if source.startswith("probe"):
+                                    now, probes = probed_step(sim, state, x0, factor, rotations, PROBE_EPS, adjacency)
+                                else:
+                                    now = CoarseStep(sim, mirror.hessian(x0, mirror.load(x0), project=True), x0,
+                                                     factor, rotations, blocks, smooth=source != "bilinear")
                                 step = previous if source == "lagged" and previous is not None else now
                                 previous = now
                             unknowns = step.unknowns
@@ -981,7 +1069,7 @@ def run_once(args):
                     continue
                 error = lambda x: float(error_um(mirror, modes, x, star).square().sum().sqrt())
                 row[label] = {"res": residuals, "err_start_um": error(xs[0]), "err_um": error(xs[-1]),
-                              "unknowns": unknowns}
+                              "unknowns": unknowns, "probes": probes}
             rows.append(row)
             print(f"{name} K={K}, last step residual ; error um: " + ", ".join(
                 f"{label} {v['res'][-1]:.3g} ; {v['err_um']:.3g}" for label, v in row.items()
@@ -989,10 +1077,87 @@ def run_once(args):
     return rows
 
 
+PROBE_EPSILONS = (1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)  # [m]
+
+
+def scene_probes(names, spacing=8):
+    """Gradient evaluations per rebuild of a probed move + turn coarse matrix on example scenes (any mesh): nodes =
+    the network's `clusters` at `spacing` edges, each node's basis on its cluster plus one ring (a smoothed
+    partition of unity), colours by `probe_colours`. {scene: (vertices, nodes, colours, probes)}."""
+    from nedo.nn.network import clusters
+    out = {}
+    for name in names:
+        plan, cfg, scene = load_plan_and_scene(ROOT / "examples/configs" / f"{name}.yaml", DEV, ["solver.cuda_graph=false"])
+        model = Simulation(plan, cfg, scene, WEIGHTS).model
+        n = len(model.rest)
+        loops = torch.arange(n, device=DEV).expand(2, -1)
+        edges = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1)
+        owner, _ = clusters(edges, n, spacing)
+        member = torch.zeros(n, int(owner.max()) + 1, device=DEV)
+        member[torch.arange(n, device=DEV), owner] = 1.0
+        ring = torch.sparse_coo_tensor(edges, torch.ones(edges.shape[1], device=DEV), (n, n)).coalesce()
+        support = torch.sparse.mm(ring, member) > 0
+        cells = [model.faces] + ([model.bending_indices] if model.bending_indices is not None else [])
+        if getattr(model, "tets", None) is not None:
+            cells.append(model.tets)
+        colour, _ = probe_colours(support, element_adjacency(n, cells))
+        out[name] = (n, member.shape[1], int(colour.max()) + 1, 6 * (int(colour.max()) + 1))
+        print(f"{name}: {n} vertices, {member.shape[1]} nodes at {spacing} edges, {out[name][2]} colours, "
+              f"{out[name][3]} gradient evaluations per rebuild (moves and turns)", flush=True)
+        del model
+        ev.cleanup()
+    return out
+
+
+def run_probe(args):
+    """The probed coarse matrix (`probed_step`) against the exact one, one step per motion case after a burn-in at
+    K = 8: relative error of A (against the true and the projected Hessian's), and how much of the exact
+    correction's energy drop the probed correction gets (no line search), per probe step eps; colours and
+    gradient evaluations per rebuild for T4 / R8 / R16, bilinear and smoothed; then the same counts on example
+    scenes (`scene_probes`)."""
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        if name.endswith(("rest", "kick")):
+            continue
+        base, control = open_step(sim, snap, 8)
+        state = begin(sim, base, control)
+        mirror = Mirror(sim, state)
+        try:
+            check_mirror(sim, state, mirror)
+        except SelfContact as found:
+            print(f"{name}: skipped, {found}", flush=True)
+            continue
+        adjacency = element_adjacency(len(sim.model.rest), (sim.model.faces, sim.model.bending_indices))
+        x0 = state.candidate.double()
+        load, g = mirror.load(x0), mirror.gradient(x0)
+        e0 = mirror.energy(x0, load)
+        row = {"case": name, "counts": {}, "eps": {}}
+        H, Hp = mirror.hessian(x0, load), mirror.hessian(x0, load, project=True)
+        for label, (factor, rotations) in {"T4": (4, False), "R8": (8, True), "R16": (16, True)}.items():
+            for smooth in (None, Hp):
+                _, probes = probed_step(sim, state, x0, factor, rotations, PROBE_EPS, adjacency, smooth)
+                row["counts"][label + ("-smoothed" if smooth is not None else "")] = probes
+        exact = CoarseStep(sim, Hp, x0, 8, True, smooth=False)
+        P = exact.P
+        A_true, A_proj = P.T @ H @ P, P.T @ Hp @ P
+        drop = lambda step: float(e0 - mirror.energy(x0 + (step.P @ (step.inverse @ (step.P.T @ -g.flatten()))).view(-1, 3), load))
+        best = drop(exact)
+        for eps in PROBE_EPSILONS:
+            probed, _ = probed_step(sim, state, x0, 8, True, eps, adjacency)
+            error = lambda B: float((probed.A - B).norm() / B.norm())
+            row["eps"][str(eps)] = {"drop": drop(probed) / best, "err_true": error(A_true), "err_projected": error(A_proj)}
+        rows.append(row)
+        print(f"{name}: probes per rebuild {row['counts']}; probed R8 by eps: energy drop / exact, |A - A_true| / "
+              "|A_true| " + "  ".join(f"{e}: {v['drop']:.3f} {v['err_true']:.2g}" for e, v in row["eps"].items()),
+              flush=True)
+    return {"cases": rows, "scenes": scene_probes(args.scenes)}
+
+
 def main():
-    global STIFFNESS
+    global STIFFNESS, PROBE_EPS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop", "once"])
+    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop", "once",
+                                          "probe"])
     p.add_argument("--weights", type=Path, default=WEIGHTS)
     p.add_argument("--cases", type=lambda s: tuple(s.split(",")),
                    help="case names or their beginnings, e.g. swing,cap-100- (cap-100 also selects cap-1000-...)")
@@ -1001,10 +1166,13 @@ def main():
                    help="of `loop` (default plain,coarse4,extrapolated,both) and `once` (default plain,every4, "
                         "T4,R4,T8,R8,T16,R16 and their -lagged)")
     p.add_argument("--ks", type=lambda s: tuple(int(k) for k in s.split(",")), default=(5, 8, 15), help="of `once`")
+    p.add_argument("--probe-eps", type=float, default=PROBE_EPS, help="[m] probe step of `once`'s -probe variants")
+    p.add_argument("--scenes", type=lambda s: s.split(","), default=["sphere", "crumple", "trampoline", "two-layers"],
+                   help="of `probe`: example scenes to count gradient evaluations per rebuild on")
     p.add_argument("--stiffness", type=lambda s: tuple(int(ke) for ke in s.split(",")), default=STIFFNESS,
                    help="tri_ke values of the states and cases")
     args = p.parse_args()
-    STIFFNESS = args.stiffness
+    STIFFNESS, PROBE_EPS = args.stiffness, args.probe_eps
     if args.variants is None:
         args.variants = (["plain", "coarse4", "extrapolated", "both"] if args.experiment == "loop" else
                          ["plain", "every4", *(f"{t}{f}{h}" for h in ("", "-lagged") for f in (4, 8, 16) for t in "TR")])
@@ -1015,7 +1183,7 @@ def main():
         make_states(args.weights)
         return
     rows = {"anatomy": run_anatomy, "curves": run_curves, "folds": run_folds, "reach": run_reach,
-            "oracles": run_oracles, "loop": run_loop, "once": run_once}[args.experiment](args)
+            "oracles": run_oracles, "loop": run_loop, "once": run_once, "probe": run_probe}[args.experiment](args)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.experiment}{args.tag}.json").write_text(json.dumps(
         {"weights": str(args.weights), "code": ev.git_head(), "rows": rows}, indent=1))

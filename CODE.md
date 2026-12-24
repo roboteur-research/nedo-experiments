@@ -436,7 +436,13 @@ with one ingredient made ideal. Experiments `states`, `anatomy`, `curves`, `reac
   loop, tri_ke 10–300. Keeps 70–100+ % of the every-iteration gain; nodes that move and turn (6 dofs) at 8 h ≈
   moves-only at 4 h with half the unknowns; a 1-step-old coarse matrix keeps ≥ 70 %; rest-shape matrix or
   per-node blocks without coupling do not (≈ plain / ~40 %). R8 over plain: residual ×2–3.6, error ×2.5–4
-  (free swing ×5–10 / ×5–25), contact onset nothing. Engine version needs the coupled PᵀHP (gradient probing).
+  (free swing ×5–10 / ×5–25), contact onset nothing. Once per step the plain bilinear basis beats the smoothed one.
+- `probe` / `once ...-probe`: the same coarse matrix from the engine's float32 gradient (finite differences
+  along coloured basis columns, no Hessian): 66–90 gradient evaluations per rebuild on sphere / crumple /
+  two-layers (cloth + tets: ~500), probe step 1e-6–1e-5 m (1e-7 float32 noise, ≥ 1e-4 m contact nonlinearity);
+  reproduces the exact gain, also in contact. On the two-level candidate it adds only ×1.3–2.5 (residual): plain
+  K = 15's error at K ≈ 12–14 in contact, 6–10 on free cloth; with ~8 ms per rebuild (sphere) and ~0.2 ms per
+  step it does not pay: not built.
 
 ## Extrapolated start guess (`solver.initialization: extrapolated`, ours, opt-in)
 
