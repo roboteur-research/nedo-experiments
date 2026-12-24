@@ -34,9 +34,13 @@ Where things stand:
   DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
   (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
   Not built: plasticity and tets in training. Training data of our own.
-- [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges/corners between cloth vertices
-  (dancers' hands still catch skirts for 0.1–0.6 s; 1 kg plate through the trampoline), concave single-mesh
-  colliders, open meshes. Candidates: collider primitives in DAT as `JointBody` has, or a second plane per component.
+- [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges and corners are now held
+  (pairs laid per hold; thin rod, blade, cube corner, 1 kg plate pass), but cloth stretched beyond 2× is still let
+  go, so dancers' hands still cut through skirts for moments (the cloth around a fast hand does not follow at
+  K = 5: a solver limit, not a contact one). Open, in order: `franka` stretches more with pairs (cause unknown:
+  look at the grasp, pairs against two fingers at once); energy gain of the plate without friction; step time
+  alone on a GPU; the eval's `jump` / `franka` states need a rebuilt set; then concave single-mesh colliders, open
+  meshes, pairs in the co-sim solvers, a proof for pairs (collider edges in DAT as `JointBody` has).
   Barrier cost (one of its two per-iteration kernels could move into DAT's first). Self-crossings: base config on
   `filter_rings: 1` (the eval's crossings check guards it); open: kick (on 2), step time of the switch alone on
   GPU 1, `rest_exclusion_radius` limited to near neighbours, training on 1 (not tried).

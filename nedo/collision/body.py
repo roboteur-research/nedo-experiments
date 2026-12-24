@@ -675,9 +675,14 @@ def mark_let_go(positions: wp.array[wp.vec3], edges: wp.array2d[wp.int64], rest_
         exempt[b] = wp.uint8(1)
 
 
-PAIR_SLOTS = 8 # edge and corner pairs a vertex can be held by (`edge_planes`)
+PAIR_SLOTS = 8  # edge and corner pairs a vertex can be held by (`edge_planes`)
 PAIR_MARGIN = 0.5  # how far beside a collider edge or corner an edge or face still counts as on it, in contact radii
-PAIR_REACH = 1.0  # an edge or corner pair is listed for a step from this distance, in contact radii
+# An edge or corner pair is listed for a step from this distance, in contact radii. A trade: cloth that the solve
+# moves farther than this past its start guess in one step is cut for that step and put back at the next (0.2 kg
+# plate dropped on a sheet: 12 crossings for a few frames in 1 run of 4). Listed from one edge length instead
+# (2-5 radii) that plate never cut, but fast thin parts hooked cloth they otherwise pass (`ballet`: 4 runs of 8
+# ended caught instead of 1; `franka`: edges left beyond 2 rest lengths in the grasp in 4 runs of 6, one torn).
+PAIR_REACH = 1.0
 # Which collider edges and corners count (`collider_frames`): edges whose faces meet at more than 20 degrees (the
 # cosine of the angle between their normals), corners whose faces fall away from the outward direction by more than
 # 15 degrees. A cloth edge of length L, its ends held off the faces, dips at most L / 2 sin(10 degrees) = 0.09 L
@@ -1280,9 +1285,9 @@ def edge_planes(
       other side of a thin collider is not taken for cloth on this side;
     - those the collider's faces at the edge, or its edges at the corner, cut at the start: they are put back;
     - and of both only those where the start, or the start guess `target` (as the planes per component leave it),
-      is held or behind already against the collider at `next`, or within `reach` of it. The solve can end
-      farther from the guess than that (cloth let go by a rising plate moved 12 mm in a step): such a pair is
-      cut for a step and listed, as cut, at the next.
+      is held or behind already against the collider at `next`, or within `reach` of it (`PAIR_REACH`). Should
+      the solve end farther from the guess than that (cloth let go by a rising plate moved 12 mm in a step), the
+      pair is cut for a step and listed, as cut, at the next.
     Only sharp collider edges and pointed corners count (`collider_frames`): on a dancer's body that is hands,
     feet and face, and the search skips the rest at one read each.
     `margin`: how far beside a collider edge or corner an edge or face still counts as across or over it.
@@ -1364,8 +1369,9 @@ def _in_front(j: int, source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
 def hold_outside_planes(source: wp.array[wp.vec3], exempt: wp.array[wp.uint8],
                         points: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], gap: float, margin: float,
                         pairs: PairPlanes, positions: wp.array[wp.vec3]):
-    """The collider barrier: `positions` = `source` held outside the collider. A vertex (not `exempt`: pinned)
-    closer than `gap` to one of its planes, or behind it, is moved out to that gap along the plane's normal.
+    """The collider barrier: `positions` = `source` held outside the collider. A vertex (not `exempt`: pinned, or
+    let go by `mark_let_go`) closer than `gap` to one of its planes, or behind it, is moved out to that gap along
+    the plane's normal.
     Its planes:
     - one per collider component (`points`, `normals`), for the step: the half-space is convex and DAT only
       shortens the move from a position that was in it, so a step ends in front of every such plane;
