@@ -451,7 +451,7 @@ class _Barrier:
         contacts = [episode.state.body_contact for episode in group]
         self.points = torch.cat([contact.collision_points for contact in contacts])
         self.normals = torch.cat([contact.collision_normals for contact in contacts])
-        self.exempt = torch.cat([episode.solver._pinned_u8 for episode in group])
+        self.exempt = torch.cat([episode.solver._exempt for episode in group])
         self.loads = [episode.solver.base_energy.barrier_load for episode in group]
         self.sizes = [len(item) for item in self.loads]
         self.episode_pairs = [episode.solver.pair_plane_tensors for episode in group]

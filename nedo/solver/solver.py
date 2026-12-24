@@ -5,7 +5,8 @@ import torch
 import warp as wp
 
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
-from ..collision.body import (BARRIER_GAP, PAIR_MARGIN, allocate_pair_planes, edge_planes, hold_outside_planes,
+from ..collision.body import (BARRIER_GAP, BARRIER_YIELD, PAIR_MARGIN, PAIR_POINTED, PAIR_REACH, PAIR_SHARP,
+                              allocate_pair_planes, collider_frames, edge_planes, hold_outside_planes, mark_let_go,
                               release_held, surface_rings)
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
@@ -152,6 +153,9 @@ class Solver:
         # JointBody / DeformableBody, whose colliders take part in DAT.
         self.barrier = self.body_query is not None and (not network.training if barrier is None else barrier)
         self._pinned_u8 = model.pinned.view(torch.uint8)  # the barrier leaves pins alone
+        self._exempt = self._pinned_u8.clone()  # vertices the barrier leaves alone this step (`hold_start`)
+        self._cloth_u8 = torch.zeros_like(self._pinned_u8)
+        self._cloth_u8[model.faces[:base_energy.cloth_faces].flatten()] = 1
         # The barrier's planes against collider edges and corners (`edge_planes`), their loads included; the energy
         # reads them for friction and the wrench.
         self.pair_planes, self.pair_plane_tensors = allocate_pair_planes(
@@ -226,23 +230,35 @@ class Solver:
         return result
 
     def hold_start(self, positions, target, planes, control):
-        """Collider barrier, at the start of a step from `positions`: lists the step's pairs of edges with collider
-        edges and of faces with collider corners (`edge_planes`, into `self.pair_planes`) and returns the start
-        guess `target` held outside the collider (`hold_outside`).
+        """Collider barrier, at the start of a step from `positions`: marks the vertices it leaves alone during the
+        step (pins, and the ends of cloth edges stretched beyond `BARRIER_YIELD`: `mark_let_go`), lists the step's
+        pairs of edges with collider edges and of faces with collider corners (`edge_planes`, into
+        `self.pair_planes`) and returns the start guess `target` held outside the collider (`hold_outside`).
         After the body query of the step (`planes`; the collider's mesh is at `control.body_next`)."""
         if not self.barrier:
             return target
         radius = self.model.config.body_contact_radius
         query = self.body_query
+        self._exempt.copy_(self._pinned_u8)
+        with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(mark_let_go, len(self.model.edges), [
+                (positions, wp.vec3), self.model.edges, self.model.rest_edge_length, self._cloth_u8,
+                BARRIER_YIELD, self._exempt])
+        features, count, mesh = query.features(control.body_next)
+        if mesh is None:  # a collider without sharp edges or corners
+            return self.hold_outside(target, planes)
         guess = self.hold_outside(target, planes, pairs=self._no_pair_planes)  # as the planes per component leave it
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
+            self._launcher.launch(collider_frames, count, [
+                (control.body_next, wp.vec3), features, PAIR_SHARP, PAIR_POINTED])
             self._launcher.launch(edge_planes, len(positions), [
-                (positions, wp.vec3), (guess, wp.vec3), self._pinned_u8,
-                (control.body_current, wp.vec3), (control.body_next, wp.vec3), wp.uint64(query.mesh.id),
-                query.features(control.body_next), self._rings[0],
+                (positions, wp.vec3), (guess, wp.vec3), self._exempt,
+                (control.body_current, wp.vec3), (control.body_next, wp.vec3), wp.uint64(mesh.id),
+                features, self._rings[0],
                 (planes.collision_points, wp.vec3), (planes.collision_displacement, wp.vec3),
                 (planes.collision_normals, wp.vec3),
-                float(BARRIER_GAP * radius), float(PAIR_MARGIN * radius), self.pair_planes])
+                float(BARRIER_GAP * radius), float(PAIR_MARGIN * radius), float(PAIR_REACH * radius),
+                self.pair_planes])
         return self.hold_outside(target, planes)
 
     def hold_outside(self, positions, planes, *, pairs=None):
@@ -255,7 +271,7 @@ class Solver:
         radius = self.model.config.body_contact_radius
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(hold_outside_planes, len(positions), [
-                (positions, wp.vec3), self._pinned_u8,
+                (positions, wp.vec3), self._exempt,
                 (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
                 float(BARRIER_GAP * radius), float(PAIR_MARGIN * radius),
                 self.pair_planes if pairs is None else pairs, (held, wp.vec3)])
@@ -268,7 +284,7 @@ class Solver:
             return
         with wp.ScopedStream(warp_stream(positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(release_held, len(positions), [
-                (positions, wp.vec3), self._pinned_u8,
+                (positions, wp.vec3), self._exempt,
                 (planes.collision_points, wp.vec3), (planes.collision_normals, wp.vec3),
                 float(1.01 * BARRIER_GAP * self.model.config.body_contact_radius),
                 (gradient, wp.vec3), self.base_energy.barrier_load, self.pair_planes])

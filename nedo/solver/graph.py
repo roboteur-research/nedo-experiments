@@ -510,8 +510,8 @@ class IterationGraph:
 
     def refit_body(self):
         body_query = self.solver.body_query
-        if body_query is not None:  # the barrier's `edge_planes` queries the whole collider as one mesh
-            body_query.refit(self.control.body_next, merged=len(body_query.components) == 1 or self.solver.barrier)
+        if body_query is not None:
+            body_query.refit(self.control.body_next, merged=len(body_query.components) == 1)
 
     def prepare(self):
         state = self.state
