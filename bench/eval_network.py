@@ -4,6 +4,11 @@
                     [--set solver.initialization=extrapolated ...]   # a solver option on top
     eval_network.py --compare BASELINE_DIR DIR [DIR ...]     # ratios to the baseline, marked against its noise
     eval_network.py --make-states                            # once per physics: the state set (eval_states.py)
+    eval_network.py --make-rings1                            # x* of the set's steps on filter_rings 1 (R1_DIR)
+
+`--set solver.filter_rings=1` scores on the contact physics the example scenes run (the set is frozen on rings 2
+but jump and franka): every scene on rings 1, against the x* of the same states re-solved on rings 1
+(ext/eval_states_v3_r1). Without it the set's own physics and x*, as always. Reports say which.
 
 Writes DIR/eval.json (every run, per case) and DIR/eval.md. Run with the repo .venv, CUDA_VISIBLE_DEVICES and
 TRITON_CACHE_DIR set (see CODE.md). It scores the code it is run from (any worktree); weights, the state set and
@@ -60,7 +65,7 @@ def eval_step(weights, Ks, manifest):
             continue
         sim = es.build_scene(STATES, scene, int(ke) if ke else None, weights, Ks[0], eager=True)
         smooth = es.smoother(sim)
-        for case in es.load_cases(stem):
+        for case in es.load_cases(stem, manifest):
             name, steps = f"{stem} {case['name']}", case["steps"][-len(case["stars"]):]
             if not manifest["cases"][name]["certified"]:
                 continue
@@ -528,10 +533,18 @@ def table(header, Ks, rows):
     return "\n".join(lines + [f"| {label} | " + " | ".join(cells) + " |" for label, cells in rows.items()])
 
 
+def physics(overrides):
+    """Which contact physics a scoring with these --set overrides ran and was compared with."""
+    if es.RINGS1 in overrides:
+        return f"physics: filter_rings 1 in every scene, x* from {es.R1_DIR.name}"
+    return f"physics: the set's as frozen (filter_rings 2; jump, franka 1), x* from {es.STATES_DIR.name}"
+
+
 def report(result, manifest):
     """eval.md of a scoring: the first run's numbers."""
     Ks, run = result["iterations"], result["runs"][0]
-    text = [f"`{Path(result['weights']).name}` (sha256 {result['weights_sha256']}), code {result['code']}, engine "
+    text = [f"**{physics(result['set'])}**",
+            f"`{Path(result['weights']).name}` (sha256 {result['weights_sha256']}), code {result['code']}, engine "
             f"{result['engine']}"
             f"{'' if result['engine'] == manifest['engine'] else ' (the states were built on ' + manifest['engine'] + ')'}"
             f"{''.join(f', --set {s}' for s in result['set'])}; {len(result['runs'])} run(s), the first shown; "
@@ -575,9 +588,9 @@ def compare(directories):
     """Every scoring against the first: ratio (log rows) or `baseline -> value` (lin rows) per row and K, from the
     means over each one's runs; `*` = beyond the baseline's run-to-run noise at 99 % (it needs >= 2 runs; the
     checks, one number per run, need 5 or more to resolve much). Step rows are taken over the cases both scored."""
-    manifest = json.loads((es.STATES_DIR / "manifest.json").read_text())
     results = [json.loads((Path(d) / "eval.json").read_text()) for d in directories]
     base = results[0]
+    manifest = es.load_manifest(base["set"])
     transform = lambda value, kind: math.log(value) if kind == "log" else value
     g = lambda v: f"{v:.3g}"
 
@@ -601,7 +614,7 @@ def compare(directories):
         return out
 
     print(f"baseline: {directories[0]} ({base['weights']}, code {base['code']}{''.join(' --set ' + s for s in base['set'])}), "
-          f"{len(base['runs'])} runs")
+          f"{len(base['runs'])} runs; {physics(base['set'])}")
     if len(base["runs"]) > 1:
         rows = {}
         for K in base["iterations"]:
@@ -632,7 +645,9 @@ def compare(directories):
         rows = {label: cells for label, cells in rows.items() if len(cells) == len(Ks)}
         print(f"\n{directory} ({result['weights']}, code {result['code']}{''.join(' --set ' + s for s in result['set'])}), "
               f"{len(result['runs'])} runs" + ("" if result["engine"] == base["engine"] else
-                                                f"; engine {result['engine']}, NOT the baseline's {base['engine']}"))
+                                                f"; engine {result['engine']}, NOT the baseline's {base['engine']}")
+              + ("" if es.answers(result["set"]) == es.answers(base["set"]) else
+                 f"; {physics(result['set'])}, NOT the baseline's: step rows compare different x*"))
         print(table("ratio to the baseline (step, bank, speeds) or baseline → value; * = beyond its noise", Ks, rows))
 
 
@@ -646,6 +661,12 @@ def make_states():
         STATES.build(name, [], RELEASED, 15)
         cleanup()
     (es.STATES_DIR / "manifest.json").write_text(json.dumps(manifest, indent=1))
+
+
+def make_rings1():
+    es.R1_DIR.mkdir()  # fails if it exists: delete it to rebuild (then every rings-1 baseline must be re-scored)
+    manifest = es.make_rings1(STATES)
+    (es.R1_DIR / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
 
 def main():
@@ -662,25 +683,29 @@ def main():
     p.add_argument("--compare", nargs="+", type=Path, metavar="DIR", help="with one DIR: its eval.md again, from "
                    "its eval.json (after a change of the tables or the pass bands)")
     p.add_argument("--make-states", action="store_true")
+    p.add_argument("--make-rings1", action="store_true", help=f"x* of the set's steps on rings 1, into {es.R1_DIR}")
     a = p.parse_args()
     torch.set_grad_enabled(False)
     if a.compare and len(a.compare) == 1:
         result = json.loads((a.compare[0] / "eval.json").read_text())
-        text = report(result, json.loads((es.STATES_DIR / "manifest.json").read_text()))
+        text = report(result, es.load_manifest(result["set"]))
         (a.compare[0] / "eval.md").write_text(text + "\n")
         return print(text)
     if a.compare:
         return compare(a.compare)
     if a.make_states:
         return make_states()
+    if a.make_rings1:
+        return make_rings1()
     es.SET.extend(a.set)
+    print(physics(es.SET), flush=True)
     WITHOUT.extend(a.without.split(","))
     weights = a.weights.resolve()
     Ks = [int(k) for k in a.iterations.split(",")]
     parts = a.parts.split(",")
     out = a.out or MAIN / "out/eval" / weights.stem
     out.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads((es.STATES_DIR / "manifest.json").read_text())
+    manifest = es.load_manifest(es.SET)
     result = {"weights": str(weights), "weights_sha256": sha256(weights), "code": git_head(), "engine": es.engine(),
               "set": es.SET, "without": WITHOUT, "iterations": Ks, "states_engine": manifest["engine"], "runs": []}
     for _ in range(a.repeats):

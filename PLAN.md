@@ -11,7 +11,8 @@ Where things stand:
 - Engine: plasticity, cloth + tets, MuJoCo coupling, static friction and damping, collider barrier, self-contact
   rings, opt-in BDF2, opt-in extrapolated start, viewer. Most of it is plain-solver only (not the co-sim solvers).
 - Tools: `bench/step_time.py` (timing alone on the GPU, ±1–2 %), `bench/eval_network.py` (one-step accuracy against
-  converged steps + behaviour checks + stall check, compared against measured noise). See CODE.md.
+  converged steps + behaviour checks + stall check, compared against measured noise; frozen rings 2 by default,
+  the scenes' rings 1 on request). See CODE.md.
 - Network: the default is still the released 2026-12-08. The candidate is the two-level network trained on the
   stiff recipe and on the solver we run (`train_coarse_stiff_1m_solver.yaml`): ×0.67–0.69 of the plain 1M error at
   K = 15, no step-scale stall in 2 seeds. What decides it: step time at equal accuracy (not measured), the can
@@ -51,8 +52,10 @@ Where things stand:
   alone on a GPU; then rebuild the eval's states. After that: concave single-mesh colliders, open meshes, pairs in
   the co-sim solvers, a proof for pairs (collider edges in DAT as `JointBody` has).
   Barrier cost (one of its two per-iteration kernels could move into DAT's first). Self-crossings: base config on
-  `filter_rings: 1` (the eval's crossings check guards it); open: kick (on 2), step time of the switch alone on
-  GPU 1, `rest_exclusion_radius` limited to near neighbours, training on 1 (not tried).
+  `filter_rings: 1` (the eval's crossings check guards it; the step score runs on 1 with
+  `--set solver.filter_rings=1`, rankings as on the frozen rings 2); open: kick (on 2), step time of the switch
+  alone on GPU 1, `rest_exclusion_radius` limited to near neighbours. Training on 1
+  (`train_coarse_stiff_1m_solver_dat_r1.yaml`) is worse than its rings-2 twin also scored on 1: keep training on 2.
 - [ ] **Model validity**: realistic (10–1000× stiffer) fabric needs a network trained for it (the candidate covers
   tri_ke ≤ 300 at K = 15; if it becomes the default, stiffen the example scenes; `swing-stiff` exists); stiff bending and
   plates; per-vertex contact penalty; `lame_shift: false` scenes; float32 absolute positions; unstructured meshes

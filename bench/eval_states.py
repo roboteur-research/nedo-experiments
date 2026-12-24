@@ -49,6 +49,10 @@ def git(*args):
 # The main checkout: weights, the state set and the baselines live there, also when this file is in a worktree.
 MAIN = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent
 STATES_DIR = MAIN / "ext/eval_states_v3"
+# x* of the same states' steps on `solver.filter_rings: 1` (the base config's since the set was frozen on 2), used
+# by a scoring with --set RINGS1; built by `eval_network.py --make-rings1` (`make_rings1`)
+R1_DIR = MAIN / "ext/eval_states_v3_r1"
+RINGS1 = "solver.filter_rings=1"
 RELEASED = MAIN / "checkpoints/2026-12-08.pt"
 GENERATOR, GENERATOR_K = MAIN / "outputs/train-1m/weights_1000000.pt", 60  # the run the states are taken from
 REFEREES = (GENERATOR, RELEASED)
@@ -476,7 +480,114 @@ def make_states(frozen):
     return manifest
 
 
-def load_cases(stem):
-    """The cases of one scene file, x* on the GPU."""
+def answers(overrides):
+    """The directory of the x* (and manifest) a scoring with these --set overrides is compared with: the set's own,
+    on each scene's frozen physics (filter_rings 2; jump, franka 1), or with RINGS1 R1_DIR's."""
+    return R1_DIR if RINGS1 in overrides else STATES_DIR
+
+
+def load_manifest(overrides):
+    return json.loads((answers(overrides) / "manifest.json").read_text())
+
+
+def load_cases(stem, manifest):
+    """The cases of one scene file, x* on the GPU: the set's or, for the stems `manifest` (R1_DIR's) lists as
+    `rebuilt`, R1_DIR's x* (and states, where regenerated)."""
     cases = torch.load(STATES_DIR / f"{stem}.pt", weights_only=True)
+    if stem in manifest.get("rebuilt", ()):
+        rebuilt = torch.load(R1_DIR / f"{stem}.pt", weights_only=True)
+        assert [c["name"] for c in cases] == [c["name"] for c in rebuilt], stem
+        cases = [{**case, **new} for case, new in zip(cases, rebuilt)]
     return [{**case, "stars": [{**star, "x": star["x"].to(DEV)} for star in case["stars"]]} for case in cases]
+
+
+def frozen_rings(frozen, scene):
+    """`solver.filter_rings` of a scene of the set as frozen."""
+    config = "sphere" if SCENES[scene]["config"] == "incline" else SCENES[scene]["config"]
+    plan = yaml.safe_load((frozen.dir / "configs" / f"{config}.yaml").read_text())
+    base = yaml.safe_load((frozen.dir / "configs" / plan["base_config"]).read_text())
+    return plan.get("solver", {}).get("filter_rings", base["solver"]["filter_rings"])
+
+
+def make_rings1(frozen):
+    """R1_DIR: the set's cases on `solver.filter_rings: 1`, for every scene file frozen on rings 2 (`rebuilt`; those
+    frozen on rings 1, jump and franka, stay the set's: `kept`). A case whose states hold no crossing keeps its
+    states, with x* re-solved on rings 1 (`reference`, same referees). A case whose states hold crossings (edges
+    through triangles sharing no vertex: creases rings 2 let cross, which rings 1 would not have made) is
+    `regenerated`: made anew by the generator's run on rings 1, with its x* (a kick after it too).
+    `<stem>.pt`: per case {name, stars}, regenerated ones also {steps, history, measured}. The manifest's case
+    entries are what scoring reads, plus `crossings` [(all, one ring apart)] per scored state and `on_v3_states`:
+    on the set's own states, the rings-1 x*'s distance from the set's (`v3_um`, largest; `v3_share` = over the
+    rings-1 `need_um`, geomean), the set's x* in the rings-1 residual (`res_v3`) and the crossings in the states,
+    at the set's x* and at the rings-1 x*. Returns the manifest."""
+    from concurrent.futures import ThreadPoolExecutor
+    from crossings import Topology, crossings, mesh_edges
+
+    v3 = json.loads((STATES_DIR / "manifest.json").read_text())
+    manifest = {"rings": 1, "states": str(STATES_DIR), "states_engine": v3["engine"], "generator": v3["generator"],
+                "K": GENERATOR_K, "referees": v3["referees"], "reference_iterations": REFERENCE_ITERATIONS,
+                "code": git_head(), "engine": engine(), "rebuilt": [], "kept": [], "cases": {}}
+    SET.append(RINGS1)
+    pool = ThreadPoolExecutor(4)
+    for stem in dict.fromkeys(info["file"][:-3] for info in v3["cases"].values()):
+        scene, _, ke = stem.partition("-")
+        ke = int(ke) if ke else None
+        if frozen_rings(frozen, scene) == 1:
+            manifest["kept"].append(stem)
+            manifest["cases"].update({n: info for n, info in v3["cases"].items() if info["file"] == f"{stem}.pt"})
+            continue
+        referees = lambda: {w.stem: build_scene(frozen, scene, ke, w, 15, True) for w in REFEREES}
+        sims = referees()
+        sim = next(iter(sims.values()))
+        assert sim.config.solver.filter_rings == 1
+        faces = sim.model.faces.cpu().numpy()
+        edges = mesh_edges(faces)
+        topology = Topology(faces, edges, len(sim.model.rest))
+
+        def count(positions):  # [(all, one ring apart)] crossings at each of the positions
+            hops = [topology.rings(*found[:2]) for found in
+                    pool.map(lambda x: crossings(x.cpu().numpy(), faces, edges), positions)]
+            return [(int(len(h)), int((h == 1).sum())) for h in hops]
+
+        cases = torch.load(STATES_DIR / f"{stem}.pt", weights_only=True)
+        states = {case["name"]: count([snap["positions"] for snap in case["steps"]]) for case in cases}
+        crossed = {case["name"] for case in cases if any(n for n, _ in states[case["name"]])}
+        crossed |= {case["name"] for before, case in zip(cases, cases[1:]) if case["name"] == "kick" and before["name"] in crossed}
+        fresh = {}
+        if crossed:
+            del sims, sim
+            cleanup()
+            generator = build_scene(frozen, scene, ke, GENERATOR, GENERATOR_K, False, generating=True)
+            fresh = {case["name"]: case for case in make_cases(generator, SCENES[scene]) if case["name"] in crossed}
+            del generator
+            cleanup()
+            sims = referees()
+            sim = next(iter(sims.values()))
+        out = []
+        for case in cases:
+            name, measured = f"{stem} {case['name']}", case["steps"][-case["measured"]:]
+            stars = [reference(sims, snap) for snap in measured]
+            v3_um = [distance_um(sim, star["x"].to(DEV), old["x"].to(DEV)) for star, old in zip(stars, case["stars"])]
+            res_v3 = [residual_at_star(sim, snap, old["x"].to(DEV)) for snap, old in zip(measured, case["stars"])]
+            good = [i for i, star in enumerate(stars) if certified(star)] or range(len(stars))
+            on_v3 = {"need_um": geomean([stars[i]["need_um"] for i in good]), "v3_um": max(v3_um[i] for i in good),
+                     "v3_share": geomean([v3_um[i] / stars[i]["need_um"] for i in good]),
+                     "res_v3": max(res_v3[i] for i in good), "crossings": states[case["name"]],
+                     "crossings_x_v3": count([old["x"] for old in case["stars"]]),
+                     "crossings_x_r1": count([star["x"] for star in stars])}
+            entry, info = {"name": case["name"], "stars": stars}, {"crossings": states[case["name"]]}
+            if case["name"] in fresh:
+                new = fresh[case["name"]]
+                entry.update(steps=new["steps"], history=new["history"], measured=new["measured"],
+                             stars=[reference(sims, snap) for snap in new["steps"][-new["measured"]:]])
+                info = {"v_rms_mm_s": new["v_rms_mm_s"], "edge_max": new["edge_max"],
+                        "crossings": count([snap["positions"] for snap in new["steps"]])}
+            out.append(entry)
+            manifest["cases"][name] = {**v3["cases"][name], **info, **summary(entry["stars"]),
+                                       "regenerated": case["name"] in fresh, "on_v3_states": on_v3}
+            print(json.dumps({name: {k: v for k, v in manifest["cases"][name].items() if k != "file"}}), flush=True)
+        torch.save(out, R1_DIR / f"{stem}.pt")
+        manifest["rebuilt"].append(stem)
+        del sims, sim
+        cleanup()
+    return manifest

@@ -217,8 +217,8 @@ left out) and with `--body N` collider crossings.
 - `rest_exclusion_radius` drops every pair close at rest, at any mesh distance: holes where a garment's rest
   has parts close (breakdancing crossed 2+ rings apart, ≤ 12 mm; kick 26–33K per run); under co-sim it would also
   drop cloth–body pairs. Only for slivers, after looking: `ballet` 0.002 (crossings gone in 12 of 17 runs).
-- Training stays on 2 (`train.yaml`; every network so far), the eval state set is frozen on 2. For a network,
-  rings 1 adds contact gradient terms in creases tighter than the contact radius; no effect seen at K = 5–40.
+- Training stays on 2 (`train.yaml`; every network but the `*_r1` recipes). The eval state set is frozen on 2
+  (but jump, franka); `--set solver.filter_rings=1` scores on 1 ("Network evaluation", rings-1 answers).
 
 ## Cloth + tets in one scene (ours)
 
@@ -407,6 +407,8 @@ bench/eval_network.py --weights CKPT --out DIR [--repeats N] [--iterations 5,8,1
 bench/eval_network.py --compare out/eval/v3/train-1m DIR [DIR ...]   # ratios; * = beyond the baseline's noise
 bench/eval_network.py --compare DIR                                  # DIR/eval.md again, from its eval.json
 bench/eval_network.py --make-states                                  # the state set, once per change of physics
+bench/eval_network.py --weights CKPT --out DIR --set solver.filter_rings=1   # on the scenes' contact physics
+bench/eval_network.py --make-rings1                                  # its answers, ext/eval_states_v3_r1 (~25 min)
 ```
 `--compare` reads only JSON (CPU is fine; relative paths resolve against the cwd, so run it inside `out/eval/v3`
 or pass absolute paths). Alone on a GPU, K = 5, 8, 15, 30: `step` ~50 s (2–3× on the PyTorch path), `checks` ~3 min.
@@ -426,6 +428,29 @@ converges to: the share of the start guess's distance left ("51 %" = half the co
 - History matters as much as the network: a candidate first solves the 3 states before the 4 measured ones at its
   own K, carrying only its history. Eager path. Residual (the old score: 54–90 % short-wave) and long-wave share
   are reported too. Energy gain, drift, rest and low-K trajectories are the checks' job.
+
+**Rings-1 answers** (`ext/eval_states_v3_r1/`, `es.make_rings1`): the set is frozen on `filter_rings: 2` (jump,
+franka on 1), the scenes run on 1. `--set solver.filter_rings=1` scores every scene on 1 against these answers;
+without it nothing changes (same code path; re-scored within noise). Reports and `--compare` say which physics
+(`--compare` flags a scoring against the other's answers). Scorings: `out/eval/v3/<name>-rings1/`.
+- Measured (`on_v3_states` in its manifest): each measured step of the set re-solved on rings 1 from the same
+  state. At the reference floor (≤ 1–2× `ref_um`): free, closing, kick, swing, hang, cap, slope, trampoline,
+  can, stack touch / impact. Different: every state that already holds crossed creases — edges through triangles
+  one ring apart (2–110 per state), made by rings-2 physics in the generator's run: drape slide and rest at tri_ke
+  100 / 300, drape rest at 10, stack draping / turning / hold at every stiffness: rings-1 x* 29–100 % of the
+  step's correction away (rest steps are no longer at rest: 33–72 µm). Without crossings only drape-10 slide
+  (15 %, 24 µm) and crumple compact (37 %) / pressed (2 µm at rest).
+- So: those 14 cases are **regenerated** (the generator's own run on rings 1, same times; none of their states
+  crosses), the other 55 cases of rings-2 scenes keep their states with rings-1 x*, jump and franka keep the set's.
+  Same rows; comparable to the v3 scoring only row by row as "the same question on the other physics".
+- Scored on rings 1 (step, 2 runs; released, `train-1m`, `train-coarse-1m-solver`, `train-coarse-stiff-1m-solver`,
+  `-dat`, `-dat-r1`) against the same six on v3, same engine 238fe82: ratios to `train-1m` move ≤ 0.03 on all /
+  ke100 / ke300 and every headline ranking holds; **v3 remains a fine proxy for ranking**. Moves beyond that:
+  ke10 at K = 30 (float floor), plastic rest (two-level ×0.86–0.89 → 0.63–0.71 of `train-1m` at K = 15–30: the
+  crushed ball on rings 1), soft stacks.
+- Trained on rings 1 (`-dat-r1`) against its rings-2 twin (`-dat`), "all" at K = 5 / 8 / 15 / 30: v3 1.01 / 1.06 /
+  1.24 / 1.34, rings 1 1.00 / 1.07 / 1.21 / 1.34; ke100 / ke300 ×1.2–1.7 from K = 15 in both, ke10 level, stiff
+  rest ×0.77–0.89 in both. The deficit is the network's, not the mismatch.
 
 **Behaviour checks** (`checks`), closed loop on the graph path. Band = around the converged engine (K = 60),
 widened by its spread. Released network:
@@ -477,7 +502,7 @@ K = 5 / 8 / 15 / 30:
 | `train-coarse-stiff-1m-solver-seed2` (same) | 42.3 / 21.7 / 5.58 / 0.81 | 26.4 / 8.61 / 1.48 / 0.128 | 46.6 / 25.8 / 6.27 / 0.81 | 66.4 / 48.5 / 18.6 / 3.96 |
 
 The two-level rows are the PyTorch path without trampoline (the fused path scores the same, "Two-level network").
-Also in `out/eval/v3/`: `*-stall` (stall-check re-runs), `*-nt` (without trampoline, to compare with two-level
+Also in `out/eval/v3/`: `*-rings1` (step on rings 1, above), `*-stall` (stall-check re-runs), `*-nt` (without trampoline, to compare with two-level
 scorings), `ft2-*`, `ft3-*` (fine-tunes), `bank/`. Contradicted by this score: "the 1M network is 8 % behind the
 release at K = 5" (a residual effect; on the error it is level). Retired: `--quick`, `--make-bank`, `--eager`, the
 K = 10 column, the 20° hold and free-fall checks (tests hold them), routine whole-scene runs (`--parts scenes`).
