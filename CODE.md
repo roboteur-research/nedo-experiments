@@ -476,8 +476,8 @@ without a raise.
 - Rest is left alone by the controller's vote (no +1 on noise) and because a move at the floor changes no gradient:
   no raise in the rest cases looked at (sheet on the sphere, hanging sheet; three networks) nor in the test's 100
   steps, rest rows of the step score unchanged; `test_bending`, `test_integrator` pass with it on.
-- Step score, raise 6 against 0 (2 runs each; `.cache/scratch/kick/eval2/` in the main checkout), error ratio at
-  K = 5 / 8 / 15 / 30:
+- Step score, raise 6 against 0 on the same engine (2 runs each; scorings in the main checkout's
+  `.cache/scratch/kick/eval*/`, scratch), error ratio at K = 5 / 8 / 15 / 30:
 
   | row | released | `train-1m` | two-level |
   |---|---|---|---|
