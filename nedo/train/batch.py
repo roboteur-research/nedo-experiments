@@ -394,10 +394,10 @@ def _pack_episode_inputs(group, sizes):
             pin_indices.append(episode.solver.pin_indices + offset)
             pin_targets.append(episode.control.pin_targets)
         offset += size
+    # The candidates' pins are not set to their targets: they are there already but for DAT's truncation (as in
+    # inference, where DAT moves pins like any vertex).
     pins = torch.cat(pin_indices) if pin_indices else None
     targets = torch.cat(pin_targets) if pin_targets else None
-    if pins is not None:
-        candidate[pins] = targets
     return states, candidate, inertial, current, pins, targets
 
 
@@ -481,6 +481,93 @@ class _HeldOutside(torch.autograd.Function):
         grad = grad.clone()
         ctx.barrier.backward(grad, held)
         return grad, None
+
+
+class _Dat:
+    """`train.dat` over a batch: each episode's `DAT.project` of its proposal from its candidate (as
+    `Solver._truncate`) into one tensor, with a refresh flag per episode; after their host read, the contacts of the
+    flagged episodes re-detected at their projected positions (`refresh`)."""
+
+    def __init__(self, group, sizes, candidate):
+        self.group = group
+        self.candidate = candidate
+        self.nodes = [slice(start, start + size) for start, size in
+                      zip(itertools.accumulate(sizes, initial=0), sizes)]
+        self.flags = torch.empty(len(group), dtype=torch.int32, device=candidate.device)
+        self.max_log_scale = group[0].solver.max_log_scale
+
+    def project(self, proposal):
+        """The projected positions, and per vertex the share of the move they keep: DAT moves every vertex along its
+        proposed move, by its truncation times its share of the ball (`projected - candidate = scale (proposal -
+        candidate)`). The backward takes the loss gradient times that scale, the scale held constant."""
+        projected = torch.empty_like(proposal)
+        for row, (episode, nodes) in enumerate(zip(self.group, self.nodes)):
+            episode.solver.dat.project(episode.state.collision_snapshot, proposal[nodes], self.candidate[nodes],
+                                       positions_out=projected[nodes], refresh_out=self.flags[row:row + 1])
+        move = proposal - self.candidate
+        squared = (move * move).sum(-1)
+        scale = torch.where(squared > 0, ((projected - self.candidate) * move).sum(-1) / squared, 1.0)
+        return projected, scale[:, None]
+
+    def refresh(self, flags, projected):
+        """As `Solver._truncate`: contacts detected anew at the projected positions of the episodes whose projection
+        asked for it (left the ball, or truncated at its border), but not at the end of a frame (the next frame
+        detects anew; the step's stick commit sees the same pairs in contact either way). Their trajectories are
+        rebuilt and their cached gradients dropped. One host read of the pair counts."""
+        rows = [row for row, (flag, episode) in enumerate(zip(flags, self.group))
+                if flag and episode.state.iteration + 1 < episode.solver.config.iterations]
+        if not rows:
+            return
+        episodes = [self.group[row] for row in rows]
+        references = [projected[self.nodes[row]].clone() for row in rows]
+        pairs = detect_batch([episode.solver.detector for episode in episodes], references,
+                             episodes[0].solver.config.query_radius)()
+        for episode, reference, found in zip(episodes, references, pairs):
+            episode.state.collision_snapshot = ContactSnapshot(reference, found)
+            cache_episode_trajectory(episode)
+
+
+class _Truncated(torch.autograd.Function):
+    """A batch's proposal projected by DAT (`_Dat.project`), with its backward; the dynamic path's form of what
+    `iterate_and_backward` does by hand."""
+
+    @staticmethod
+    def forward(ctx, proposal, dat):
+        projected, scale = dat.project(proposal.detach())
+        ctx.save_for_backward(scale)
+        return projected
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        scale, = ctx.saved_tensors
+        return grad * scale, None
+
+
+def _walk(group, snapshots, start, target):
+    """`Solver.prepare`'s walk with DAT for a garment's episodes (rows of `start`, `target`): from the frame's
+    positions towards the start guesses through DAT, contacts re-detected ahead (`DAT.walk_reference`) for the
+    episodes whose projection asks for it, at most 8 rounds. `snapshots` (per row) is updated in place. Returns the
+    candidates. A host read per round, and one more per round with re-detections."""
+    candidate = start
+    flags = torch.empty(len(group), dtype=torch.int32, device=start.device)
+    rows = range(len(group))
+    for _ in range(8):
+        projected = candidate.clone()
+        for row in rows:
+            group[row].solver.dat.project(snapshots[row], target[row], candidate[row],
+                                          positions_out=projected[row], refresh_out=flags[row:row + 1])
+        candidate = projected
+        refresh = flags.tolist()
+        rows = [row for row in rows if refresh[row]]
+        if not rows:
+            break
+        references = [group[row].solver.dat.walk_reference(candidate[row], target[row]) for row in rows]
+        pairs = detect_batch([group[row].solver.detector for row in rows], references,
+                             group[0].solver.config.query_radius)()
+        for row, reference, found in zip(rows, references, pairs):
+            snapshots[row] = ContactSnapshot(reference, found)
+    return candidate
 
 
 def _finalize_results(selected, group, sizes, keys, proposal, raw_gradients, updates,
@@ -764,33 +851,43 @@ class TrainingBatch:
         proposal = candidate + updates_slice
         if pins is not None:
             proposal[pins] = targets
-        if barrier:  # as `Solver.evaluate_update`; the loss is taken at the held proposal
+        if barrier:  # as `Solver.evaluate_update`, then DAT; the loss is taken at the result
             barrier.hold(proposal)
-        after, proposal_grad = energy.total_and_gradient(proposal, inertial, current)
+        moved = proposal
+        dat = _Dat(group, sizes, candidate) if group[0].solver.dat is not None else None
+        if dat:
+            moved, scale = dat.project(proposal)
+            log_scales_slice = log_scales_slice.clamp_max(dat.max_log_scale)  # the history's, as `evaluate_update`
+        after, proposal_grad = energy.total_and_gradient(moved, inertial, current)
         upstream = proposal_grad  # also the next iteration's gradient (cached), so a copy is changed
+        if dat or barrier:
+            upstream = proposal_grad * scale if dat else proposal_grad.clone()
         if barrier:
-            upstream = proposal_grad.clone()
             barrier.backward(upstream, proposal)
         bucket.backward(upstream, n_verts, has_pins=pins is not None)
 
-        episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & bucket.scales_valid
-        checks = read_later(torch.cat((episode_ok, bucket.grads_finite)))
-        updates_out = (proposal - candidate) if pins is not None or barrier is not None else updates_slice.clone()
+        episode_ok = torch.isfinite(after) & _finite_proposals(moved, lengths) & bucket.scales_valid
+        checks = read_later(torch.cat((episode_ok, bucket.grads_finite, *(() if dat is None else (dat.flags,)))))
+        changed = pins is not None or barrier is not None or dat is not None
+        updates_out = (moved - candidate) if changed else updates_slice.clone()
         completed = _finalize_results(
-            selected, group, sizes, keys, proposal, bucket.raw_gradient[:n_verts].clone(),
+            selected, group, sizes, keys, moved, bucket.raw_gradient[:n_verts].clone(),
             updates_out, log_scales_slice.clone(), after, proposal_grad)
         # Host work on these results that does not depend on the checks, done while the GPU still runs the step.
         # Its GPU work runs behind the checks, which are read without waiting for it.
         finish_ahead = ahead(completed) if ahead is not None else None
         checks = checks()
-        if not all(checks[:-1]):
+        batch_size = len(selected)
+        if not all(checks[:batch_size]):
             # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads. The results change,
             # so the work done ahead is dropped.
-            valid_selected = [idx for idx, ok in zip(selected, checks[:-1]) if ok]
+            valid_selected = [idx for idx, ok in zip(selected, checks[:batch_size]) if ok]
             return *self._dynamic_iterate_and_backward(
                 episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
                 static_grads=static_grads), None
-        return completed, after.detach(), bool(checks[-1]), None if finish_ahead is None else finish_ahead()
+        if dat:
+            dat.refresh(checks[batch_size + 1:], moved)
+        return completed, after.detach(), bool(checks[batch_size]), None if finish_ahead is None else finish_ahead()
 
     def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         if not selected:
@@ -823,15 +920,21 @@ class TrainingBatch:
             proposal[pins] = targets
         if barrier:
             proposal = _HeldOutside.apply(proposal, barrier)
+        dat = _Dat(group, sizes, candidate) if group[0].solver.dat is not None else None
+        if dat:
+            proposal = _Truncated.apply(proposal, dat)
+            log_scales = log_scales.clamp_max(dat.max_log_scale)
 
         after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales)
-        flags = episode_ok.cpu().tolist()
-        if not all(flags):
+        flags = torch.cat((episode_ok, *(() if dat is None else (dat.flags,)))).tolist()
+        if not all(flags[:len(selected)]):
             # Re-run only the finite subset as a clean batch; zeroing weights does not isolate NaN grads.
             valid_selected = [index for index, ok in zip(selected, flags) if ok]
             return self.iterate(episodes, valid_selected,
                                 body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
+        if dat:
+            dat.refresh(flags[len(selected):], proposal.detach())
 
         return _finalize_results(
             selected, group, sizes, keys, proposal, raw_gradient, proposal - candidate,
@@ -895,21 +998,23 @@ def prepare_batch(episodes):
             for row, episode in enumerate(group):
                 episode.solver.mark_exempt(positions[row], contacts[row])
                 episode.solver.hold_outside(target[row], contacts[row])
-        reference = target.clone()
+        # With DAT as `Solver.prepare` (contacts not reused): detected at the frame start, then the walk (`finish`).
+        reference = positions if solver.dat is not None else target.clone()
         detected = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
         if not solver.barrier:  # the body query (independent of the cloth contacts) is queued while the GPU detects
             contacts = body_contacts()
-        launched.append((group, inertial, target, reference, contacts, detected))
+        launched.append((group, positions, inertial, target, reference, contacts, detected))
 
     def finish():
-        for group, inertial, target, reference, contacts, detected in launched:
-            pairs = detected()
+        for group, positions, inertial, target, reference, contacts, detected in launched:
+            snapshots = [ContactSnapshot(reference[row], pairs) for row, pairs in enumerate(detected())]
+            candidate = target if group[0].solver.dat is None else _walk(group, snapshots, positions, target)
             for row, episode in enumerate(group):
                 state = episode.state
                 state.body_contact = contacts[row]
                 state.inertial = inertial[row]
-                state.candidate = target[row]
-                state.collision_snapshot = ContactSnapshot(reference[row], pairs[row])
+                state.candidate = candidate[row]
+                state.collision_snapshot = snapshots[row]
                 state.iteration = 0
                 if state.history is None:
                     state.history = episode.solver.network.initial_history(state.positions[None])
