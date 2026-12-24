@@ -6,6 +6,10 @@ material:
 solver:
   iterations: 40
   query_radius: 0.02
+  # 1 removes its crossings, but ~10 edges near a seam, 2.8-3.2x their rest length from the first frame, then stay
+  # stretched (peak 6.0-6.3x, 3.1-3.8x at the end, vs 3.6-3.7 and 1.8 on 2; CODE.md "Self-contact between near
+  # neighbours")
+  filter_rings: 2
 stitch_stiffness: 1000.0
 attachment_stiffness: 1000
 deformable_body:

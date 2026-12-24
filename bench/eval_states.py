@@ -120,7 +120,8 @@ class Frozen:
         plan, cfg, scene = self.load(config, overrides, K, eager)
         return self.check(Simulation(plan, cfg, scene, weights), " ".join([config, *overrides])), cfg
 
-    def check(self, sim, key):
+    def check(self, sim, key, exempt=()):
+        """`exempt`: parameters (section.key) the caller set on purpose, as --set ones."""
         m = sim.model
         tensors = [m.rest, m.faces] + ([m.tets] if getattr(m, "tets", None) is not None else [])
         mesh = hashlib.sha256(b"".join(t.detach().cpu().numpy().tobytes() for t in tensors)).hexdigest()[:16]
@@ -132,7 +133,7 @@ class Frozen:
             return sim
         ref = self.fingerprints[key]
         diffs = ["mesh"] if found["mesh"] != ref["mesh"] else []
-        exempt = {entry.split("=", 1)[0] for entry in SET}
+        exempt = {entry.split("=", 1)[0] for entry in SET} | set(exempt)
         diffs += [f"{s}.{k}: {ref['params'][s][k]} -> {v}" for s, d in found["params"].items() for k, v in d.items()
                   if k in ref["params"][s] and ref["params"][s][k] != v and f"{s}.{k}" not in exempt]
         for s, d in found["params"].items():  # parameters the code added since: fine if their default is the old physics
