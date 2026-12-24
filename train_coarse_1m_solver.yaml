@@ -1,0 +1,11 @@
+# train_coarse_1m.yaml (two-level, soft recipe) trained on the solver we run: whether the candidate needs the
+# stiff recipe (train_coarse_stiff_1m_solver.yaml) or the real-solver training alone is what makes it robust.
+base_config: train_coarse_1m.yaml
+
+solver:
+  initialization: adaptive
+
+train:
+  barrier: true
+  stick: true
+  damping: true
