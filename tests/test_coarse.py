@@ -1,9 +1,11 @@
-"""The network's coarse level: clusters of any mesh, the training batch against single meshes, growing a checkpoint.
+"""The network's coarse level: clusters of any mesh, the training batch against single meshes, growing a checkpoint,
+the fused kernels against the PyTorch network (groups included) and in a captured cloth + tet scene.
 
 Run: CUDA_VISIBLE_DEVICES=3 .venv/bin/python tests/test_coarse.py  (also pytest-compatible)
 """
 from dataclasses import asdict
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +13,11 @@ import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
 from examples.scenes import _sheet
-from nedo.config import NetworkConfig
+from nedo.config import NetworkConfig, load_checkpoint
+from nedo.nn.fused import FusedOptimizer
 from nedo.nn.network import LearnedOptimizer, MeshGraph
 from nedo.state import History
 from nedo.train.batch import TrainingBatch
@@ -105,6 +109,102 @@ def test_grown_network_starts_as_the_checkpoint():
     except ValueError:
         return
     raise AssertionError("a coarse level that changes the function was accepted")
+
+
+def _grown_released():
+    """The released network with a coarse level whose output is not zero: a realistic fine level, a coarse one
+    that matters (16-62 % of the largest update)."""
+    torch.manual_seed(0)
+    network = LearnedOptimizer(**asdict(NetworkConfig(coarse=4))).to(DEV).eval()
+    load_grown(network, load_checkpoint(ROOT / "checkpoints/2026-12-08.pt"))
+    torch.nn.init.normal_(network.coarse_level.direction_head[-1].weight, std=0.1)
+    return network
+
+
+def test_fused_two_level():
+    """The fused kernels with a coarse level give the PyTorch network's update, per optimizer group, to FP16
+    rounding; the coarse level's own part of it too; groups stay independent."""
+    from test_mixed import mixed_model
+    network = _grown_released()
+    model, _, _, _, cloth = mixed_model()
+    sheet_edges, sheet = _sheet_edges(40)
+    tet_edges = model.graph_edges[model.graph_edges[:, 0] >= cloth] - cloth
+    loops = torch.arange(len(model.rest) - cloth, device=DEV).expand(2, -1)
+    tet_edges = torch.cat((tet_edges.T, tet_edges.T.flip(0), loops), dim=1)
+    # One group (a sheet), and two (that sheet and a soft ball, as one scene).
+    meshes = [(sheet_edges, sheet), (tet_edges, len(model.rest) - cloth)]
+    graphs = [MeshGraph.build(edges, vertices, 4) for edges, vertices in meshes]
+    random = torch.Generator().manual_seed(1)
+    head = network.coarse_level.direction_head[-1].weight.detach().clone()
+    for count in (1, 2):
+        sizes = [vertices for _, vertices in meshes[:count]]
+        bounds = [(sum(sizes[:i]), sum(sizes[:i + 1])) for i in range(count)]
+        total = bounds[-1][1]
+        noise = [torch.randn(1, total, 3, generator=random).to(DEV) for _ in range(3)]
+        gradient = noise[0]
+        gradient[:, sheet:] *= 100.0
+        history = History(noise[1], 1e-4 * noise[2], torch.full((1, count, 3), -9.0, device=DEV))
+        pinned = torch.arange(total, device=DEV) < 40
+
+        def updates(head):
+            with torch.no_grad():
+                network.coarse_level.direction_head[-1].weight.copy_(head)
+                fused, after = FusedOptimizer(network, graphs[:count], bounds)(
+                    gradient=gradient, history=history, pinned=pinned, graph=None)
+                alone = [network(gradient=gradient[:, a:b], pinned=pinned[a:b], graph=graph, history=History(
+                    history.last_gradient[:, a:b], history.last_update[:, a:b], history.log_scale[:, i:i + 1]))
+                    for i, ((a, b), graph) in enumerate(zip(bounds, graphs))]
+            return fused, after, alone
+
+        fused, after, alone = updates(head)
+        fused_off, _, alone_off = updates(torch.zeros_like(head))
+        for i, (a, b) in enumerate(bounds):
+            update, log_scale = alone[i][0][0], alone[i][1].log_scale[0, 0]
+            # Measured 2.5-3.2e-3 (trained two-level network: 6-9e-3; plain networks 2-6e-3): FP16 hidden features.
+            error = float((fused[0, a:b] - update).abs().max() / update.abs().max())
+            assert error < 2e-2, (count, i, error)
+            assert float((after.log_scale[0, i] - log_scale).abs().max()) < 1e-2
+            # The coarse level's part of the update (FP16 rounding of the fine level cancels): measured 1-2e-3.
+            effect, expected = fused[0, a:b] - fused_off[0, a:b], update - alone_off[i][0][0]
+            assert float((expected.abs().max() / update.abs().max())) > 0.05  # it matters
+            error = float((effect - expected).abs().max() / expected.abs().max())
+            assert error < 2e-2, (count, i, error)
+    # Groups stay independent: a louder ball leaves the sheet's update as it was, bit for bit.
+    gradient[:, sheet:] *= 1000.0
+    with torch.no_grad():
+        network.coarse_level.direction_head[-1].weight.copy_(head)
+        louder, louder_after = FusedOptimizer(network, graphs, bounds)(
+            gradient=gradient, history=history, pinned=pinned, graph=None)
+    assert torch.equal(louder[:, :sheet], fused[:, :sheet])
+    assert torch.equal(louder_after.log_scale[:, 0], after.log_scale[:, 0])
+
+
+def test_two_level_scene_in_the_step_graph():
+    """A cloth + tet scene (optimizer groups, each with its coarse level) runs with a two-level network through the
+    captured step graph. With the coarse head at zero it is the released network (its update the same bit for bit),
+    so the scene must move as with that one."""
+    from infer import Simulation, load_plan_and_scene
+    network = _grown_released()
+    with torch.no_grad():
+        network.coarse_level.direction_head[-1].weight.zero_()
+    ball = "[{radius: 0.06, cells: 8, centre: [0.0, 0.62, 0.0]}]"
+    plan, config, scene = load_plan_and_scene(
+        ROOT / "examples/configs/jelly.yaml", DEV,
+        ["scene.pin=two_corners", "scene.sheet_height=0.5", "scene.resolution=31", f"scene.balls={ball}"])
+    positions = []
+    with tempfile.TemporaryDirectory() as folder:
+        weights = Path(folder) / "two-level.pt"
+        torch.save({"network": network.state_dict(), "config": {"network": asdict(NetworkConfig(coarse=4))}}, weights)
+        for path in (weights, ROOT / "checkpoints/2026-12-08.pt"):
+            sim = Simulation(plan, config, scene, path)
+            sim.advance(90)  # the ball lands on the sheet at ~0.1 s
+            positions.append(sim.state.positions.clone())
+            if path == weights:
+                solver = sim.solver
+                assert len(solver.group_bounds) == 2 and solver.iteration_graph is not None
+                assert solver.iteration_graph.network.coarse
+    # Two identical runs differ by ~0.3 mm here (test_mixed): the solve is not bitwise deterministic.
+    assert float((positions[0] - positions[1]).norm(dim=1).square().mean().sqrt()) < 2e-3
 
 
 if __name__ == "__main__":
