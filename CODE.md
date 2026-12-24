@@ -28,7 +28,7 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
   `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
-  train_bounds, train_physics, graph_streams, collider_barrier, coarse, eval_states, crossings) — plain-python tests (no
+  train_bounds, train_physics, graph_streams, collider_barrier, coarse, eval_states, crossings, scale_raise) — plain-python tests (no
   pytest installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64
   reference), `test_crossings` `bench/crossings.py`.
   `tests/run.py` runs them, a process per file, and prints the time of each file and test.
@@ -75,7 +75,7 @@ $PY view.py --config examples/configs/crumple.yaml --probe 0.04   # then open ht
 Timings only count alone on the GPU: `bench/step_time.py` holds our GPU lock and checks for other processes.
 `infer.py` refuses to overwrite an output dir (the bench runner deletes it first).
 `infer.py --set section.key=value` overrides scene YAML entries.
-Test suite: 15 files, ~2.5 min alone on the GPU (3.6 min on a shared one; per file 4–24 s, of which ~2 s
+Test suite: 16 files, ~2.5 min alone on the GPU (3.6 min on a shared one; per file 4–24 s, of which ~2 s
 imports and ~1 s process start and exit; slowest tests: bending's resolution sweep 11 s, train_physics' bucket
 path 12 s (compiles), integrator's BDF2 checks 5–6 s each, train_bounds' 40 recaptures 7 s). Cheap enough to run
 whole; no fast subset.
@@ -86,7 +86,9 @@ Per step: inertial prediction → K fixed iterations of {analytic energy gradien
 width 96, 113,574 params, FP16 fused Triton) → `exp(log_scale)·direction` update → DAT truncation
 (penetration-free)} → `v=(x_new-x)/dt`. No line search, no Hessian. The net sees only gradients and its own last
 update, so new energies work zero-shot. Contact = cubic penalty + smoothed Coulomb friction
-(with a static regime, ours, see "Coming to rest").
+(with a static regime, ours, see "Coming to rest"). The network sets its own step scale, raising it by at most one
+e-fold per iteration; where it asks for all of that, the raise is what a secant along the last move measures
+(ours, `solver.scale_raise`, see "Step scale after rest").
 
 Inference runs as one CUDA graph per step (`nedo/solver/graph.py`), GPU-resident across steps. Consequence:
 anything that must happen every step has to be a kernel captured in that graph — host-side per-step code does not
@@ -1074,10 +1076,73 @@ than K = 15 default, checks no worse; ≥ 4 runs per setting, `--set` on the sce
   start 0.57–0.58 at 15, 0.65 at 12, 0.78 at 10): it gains energy on stiff pinned cloth; trampoline 0.69–0.86
   (default 15 0.84–0.86).
 
-Step-scale reset after rest (tried, dropped): raising the network's log step scale to log(initial_scale) = −9.2
-on the first step after rest (kick cases, adaptive start), after its first iteration (what a gradient-jump test in
-`_accept` could do): kick-step error cap-10 2.2× / 1.3× lower at K = 8 / 15, cap-100 3× / 1.5×, swing-10 1.2× /
-1.4×, but swing-100 1.3× / 1.4× higher, and the next steps mixed. Before the first iteration (an oracle): similar.
+## Step scale after rest: the secant raise (`solver.scale_raise`, ours, default 6)
+
+The network steers its own step size: a log step scale per optimizer group and axis, carried across steps, changed
+per iteration by the controller head's answer in (−3, +1), floor −20. What happens on the first step after rest
+(`kick` cases of the state set: a 0.5 m/s bump on a sheet at rest; tri_ke 10 / 100 / 300; released, `train-1m` and
+two-level `train-coarse-stiff-1m-solver`; per iteration against an exact line search on the float64 `Mirror` and
+against x*; scratch scripts, not in git):
+- At rest the scale sits at −14…−15, within an e-fold of L = dt² rms(g / m), the float noise of the gradient as a
+  length; an axis nothing pulls on sinks further (two-level, hanging sheet: x at the floor). How long the cloth
+  rested does not matter (1 to 1000 steps: ±0.3).
+- The kicked step needs −9.5…−10.5. The gap at its start is 3.4–5.7 e-folds (10 for an axis at the floor) for
+  every network, stiffness and K, and the same for a bump at the centre, at one corner, or a uniform kick; a line
+  search per axis asks for the same factor as one for all (±0.5). The controller answers +1.00 on all axes for
+  3–5 iterations: that many of the step's 8–15 move the cloth by < 10 % of what is missing.
+- The direction is usable meanwhile: cosine to x* − x 0.62–0.70 at tri_ke 10, 0.42–0.56 at 100, 0.3–0.5 at 300
+  (0.75–0.98 with ideal per-vertex lengths), 0.85–0.95 once the scale is there (soft). So it is the climb rate,
+  not one scale per body: the controller knows (it saturates), its +1 bound is the limit.
+- What one scale per body does cost comes after the climb, and stays: after a corner bump the controller holds
+  or lowers the scale (pooled features: a sheet mostly at rest) while the line search asks 2.7–4× more for 6
+  iterations (that case ends where it did, 1.5 → 1.6 µm at K = 15). And an axis left far below the others at
+  rest stays e-folds behind (two-level, hanging sheet at tri_ke 10: x climbs from −20 to −12 in 30 iterations
+  with its line search asking +2…+3.6 all along; its 9.6 µm at K = 30 against the plain network's 0.08 is that).
+- L does not predict the scale: log scale − log L at the first iteration of ordinary moving steps is −6…−1.5
+  (−10 franka), at rest −2…+2, on kicks −5…−8 where −0.7 (tri_ke 10) … −3 (100) would be right.
+
+The change (`nn.network.secant_raise`; fused kernels and PyTorch path, so every solver: eager, captured graph,
+`DeformableBody`, `JointBody`; training untouched): every network call already has the last move u, the gradient
+before it and the gradient now, so the energy's slope along u before and after; for a quadratic the minimum along
+u is at slope / (slope − slope after) times the move. On the axes where the controller answers ≥ 0.9
+(`RAISE_GATE`) and the log of that factor (at most `scale_raise`) is more than its answer, the raise is that log,
+taken from no lower than 1 e-fold (`RAISE_LEVEL`) below the highest of those axes. `fused_reduce` leaves the two
+sums per statistics part (only with the option; without it the kernels compile to what they were),
+`fused_finish` applies them; no flag for "first iteration of a step": across a step boundary the new gradient
+is far larger (factor ≪ 1, no raise) or, at rest, as much noise as within a step. On the kicked step the second
+iteration raises by 3.4–4.9 and the line search then asks for −0.5…+0.1: one iteration lost instead of 3–5.
+`tests/test_scale_raise.py`: the kicked step (error ×0.35–0.45 at K = 15), both network paths give the same raise,
+and 100 rest steps without one.
+- Why it leaves rest alone: at rest the controller does not answer ≥ 0.9 while the slopes are noise, and at the
+  floor the move changes no gradient (no curvature measured, no raise). No raise above +1 in any rest case of the
+  state set, nor in 100 steps of the test; `test_bending` (the cantilever rests, its measured stiffness is
+  unchanged) and `test_integrator` (K = 60 swings, BDF2's order) pass with it on. It also acts in ordinary motion
+  (the controller at +1 in a step's first iterations: 15 of 350 calls on a sheet landing and sliding) and
+  helps there a little.
+EVAL-TABLE
+- Tried and dropped on the way (plain `train-1m`, kick error [µm] at K = 8 / 15 / 30; cap = sheet on the sphere,
+  hang = sheet pinned at two corners):
+  - Scale at the step's first iteration bounded below by log L − 2: acts on 16–21 of 21 ordinary steps (harmless
+    there: ±15 %, the controller cuts back); kick cap-100 108 / 12.5 / 0.9 → 37 / 9.1 / 1.0, hang-10 38 / 5.6 /
+    0.074 → 13 / 1.9 / 0.037, cap-10 no change, hang-100 133 / 87 / 42 → 293 / 222 / 105 (farther than the start
+    guess: the stiff pinned sheet again, as with the fixed reset to −9.2 tried before). Only when L jumped ×e²
+    since the previous step, or with the network seeing the raised scale: the same. log L − 4: cap-10 1.3–1.7×
+    worse.
+  - A blind larger raise where the controller saturates (+2 / +3 / +5 instead of +1): the kick gets what the
+    number happens to match (cap-10 +5: 4.9 / 0.17, +3: 6.7 / 0.51; hang-100 +3: 163 / 87 / 49, worse), ordinary
+    steps pay (cap-10 impact at K = 15 0.77 → 1.4 / 0.66 / 5.1, slide 0.36 → 0.52 / 0.52 / 2.1). The amount has
+    to be measured.
+  - The secant per axis instead of one for the group: an axis whose move is e-folds smaller than the others'
+    measures their cross-talk (two-level hang-10: x gets +1 where y, z get +3.5 and then stays at −17…−19,
+    14.5 µm at K = 30, worse than without). With the gate at 0.2 that axis recovers (0.44 µm) but the rule then
+    acts at rest (a raise of 2.5 e-folds within 100 rest steps of the test). The common level does it without
+    (0.023 µm; level 0 / 1 / 2 e-folds: 0.023 / 0.023 / 0.045 on that case, 3.6 / 3.0 / 2.6 µm at K = 15 on the
+    plain network's, so 1).
+- Not tried: the scale estimate as a network input (the controller already asks for all it can; an input cannot
+  lift the bound, and a wider bound means retraining the controller); a per-vertex or per-cluster scale (what
+  it could gain is the corner-bump case above, after the climb; nothing on the climb).
+- Not checked: tri_ke 1000; BDF2 beyond the tests; kicks from colliders that start to move or pins released
+  (only velocity bumps, and the state set's landings); the co-simulated scenes beyond running (EVAL-COSIM).
 
 ## Step-scale floor: networks that stall there (open; no engine guard, and the training fixes tried do not repair it)
 
