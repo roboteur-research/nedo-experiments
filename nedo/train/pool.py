@@ -126,10 +126,9 @@ class EpisodePool:
             self._builder_cache[key] = builder
         model = builder.build(material, replace(self.config.physics, dt=sequence.dt),
                               filter_rings=self.config.solver.filter_rings)
-        if iterations is None:
-            solver_config = self.config.solver
-        else:
-            solver_config = replace(self.config.solver, iterations=iterations)
+        solver_config = replace(self.config.solver, dat=self.config.train.dat)
+        if iterations is not None:
+            solver_config = replace(solver_config, iterations=iterations)
 
         body_query = None
         if replacing is not None:
@@ -167,7 +166,8 @@ class EpisodePool:
             state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current,
                                                          swept=solver.barrier)
             solver.hold_start(state.positions, state.inertial, state.body_contact, control)
-            state.collision_snapshot = solver.detect(state.inertial)
+            # With DAT the candidate must lie in the ball around the reference: detected there.
+            state.collision_snapshot = solver.detect(state.inertial if solver.dat is None else state.candidate)
             cache_episode_trajectory(episode)
         return episode
 

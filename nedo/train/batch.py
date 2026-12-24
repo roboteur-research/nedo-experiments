@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import itertools
 import math
+from types import SimpleNamespace
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -9,11 +10,12 @@ import warp as wp
 from ..collision.body import (BARRIER_GAP, PAIR_MARGIN, BodyShape, allocate_contact_outputs, contact_point,
                               held_backward, hold_outside_planes, pair_plane_struct, query_components, release_held,
                               swept_plane)
+from ..collision.dat import DAT
 from ..energy.kernels import EnergyTrajectory, trajectory_energy, trajectory_gradient, trajectory_total_energy
 from ..energy.physical import EnergyTerms, set_trajectory_state
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..solver.solver import StepResult
-from ..state import BodyContact, ContactSnapshot, History
+from ..state import BodyContact, ContactPairs, ContactSnapshot, History
 from ..warp_utils import KernelLauncher, exclusive_stream, from_torch, no_gc, warp_stream
 
 
@@ -37,6 +39,11 @@ class EpisodeCache:
     grad: torch.Tensor | None = None
     grad_key: tuple[float, float] | None = None
     pending_grad: tuple[tuple[float, float], torch.Tensor] | None = None
+    # `train.dat`: contact work queued on the GPU whose host side waits for the episode's next iteration (`settle`):
+    # ("contacts", row, reference, collect) a re-detection (`_Dat.refresh`), or ("walk", row, reference, collect,
+    # flags, target) a walk to the start guess after its first projection and the detection ahead of it (`_walk`);
+    # `collect` is `detect_batch`'s, `flags` the projection's refresh flags (`read_later`).
+    pending: tuple | None = None
 
     def commit_gradient(self):
         if self.pending_grad is not None:
@@ -201,18 +208,23 @@ def query_body_batch(queries, candidate, body_next, body_current, *, swept=False
 
 @torch.no_grad()
 def detect_batch(detectors, positions, radius):
-    """Contact pairs of each detector's episode at `positions`. Returns a function that waits for the pair counts
-    (a host sync) and collects the pairs; the caller can queue other GPU work before calling it."""
+    """Contact pairs of each detector's episode at `positions`. Returns a function of rows (default all) that waits
+    for the pair counts (one host read) and collects those rows' pairs; the caller can queue other GPU work before
+    calling it. A row's pairs are collected once (its detector's buffers are not used again before)."""
     if len(set(detectors)) != len(detectors):
         pairs = [detector.detect(x, radius, capture=False) for detector, x in zip(detectors, positions)]
-        return lambda: pairs
+        return lambda rows=None: pairs if rows is None else [pairs[row] for row in rows]
     # Captured: one graph replay per episode instead of ~30 eager launches (the query is deterministic, so the pairs
     # are bitwise those of the eager query). One graph per detector; detectors are pooled per garment.
     queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=True)
                for detector, x in zip(detectors, positions)]
     summaries = read_later(torch.stack([query.run(x) for query, x in zip(queries, positions)]))
-    return lambda: [detector.collect_pairs(query, counts)
-                    for detector, query, counts in zip(detectors, queries, summaries())]
+
+    def collect(rows=None):
+        counts = summaries()
+        return [detectors[row].collect_pairs(queries[row], counts[row])
+                for row in (range(len(detectors)) if rows is None else rows)]
+    return collect
 
 
 class BatchedEnergy:
@@ -395,10 +407,10 @@ def _pack_episode_inputs(group, sizes):
             pin_indices.append(episode.solver.pin_indices + offset)
             pin_targets.append(episode.control.pin_targets)
         offset += size
+    # The candidates' pins are not set to their targets: they are there already but for DAT's truncation (as in
+    # inference, where DAT moves pins like any vertex).
     pins = torch.cat(pin_indices) if pin_indices else None
     targets = torch.cat(pin_targets) if pin_targets else None
-    if pins is not None:
-        candidate[pins] = targets
     return states, candidate, inertial, current, pins, targets
 
 
@@ -444,7 +456,7 @@ class _Barrier:
         self.sizes = [len(item) for item in self.loads]
         self.episode_pairs = [episode.solver.pair_plane_tensors for episode in group]
         self.joined = {name: torch.cat([tensors[name] for tensors in self.episode_pairs])
-                       for name in self.episode_pairs[0] if name not in ("base", "displacement", "component")}
+                       for name in self.episode_pairs[0] if name != "base"}
         starts = torch.tensor([0, *itertools.accumulate(self.sizes)][:-1], dtype=torch.int32)
         self.joined["base"] = torch.repeat_interleave(starts, torch.tensor(self.sizes)).to(self.points.device)
         self.pairs = pair_plane_struct(self.joined)
@@ -498,6 +510,181 @@ class _HeldOutside(torch.autograd.Function):
         grad = grad.clone()
         ctx.barrier.backward(grad, held)
         return grad, None
+
+
+class _BatchedDat:
+    """DAT for a batch of episodes in one `DAT.project`: their meshes back to back (`DAT.bind`), their contact pairs
+    renumbered to match, a refresh flag per episode (`DAT.project(rows=)`). Per vertex the arithmetic of the
+    episode's own projection (the truncation is a min over its pairs). A projection per episode costs ~0.3 ms of host
+    time (7 launches, all with new arrays) for ~30 us of GPU work."""
+
+    def __init__(self):
+        self.dat = None
+        self.capacity = None  # vertices, faces, edges
+        self.zeros = None
+
+    def project(self, episodes, snapshots, proposal, current):
+        """`proposal`, `current`: the episodes' vertices back to back. Returns the projected positions and the
+        refresh flags (int32 per episode, on the GPU)."""
+        solvers = [episode.solver for episode in episodes]
+        dats = [solver.dat for solver in solvers]
+        pairs = [snapshot.contacts for snapshot in snapshots]
+        sizes = [len(solver.model.rest) for solver in solvers]
+        counts = (sizes, [len(dat.faces) for dat in dats], [len(dat.edges) for dat in dats])
+        if (self.dat is None or (self.dat.query_radius, self.dat.gamma) != (dats[0].query_radius, dats[0].gamma)
+                or any(sum(n) > limit for n, limit in zip(counts, self.capacity))):
+            self.capacity = [2 * sum(n) for n in counts]
+            device = current.device
+            model = SimpleNamespace(rest=torch.empty((self.capacity[0], 3), device=device),
+                                    faces=torch.empty((self.capacity[1], 3), dtype=torch.int32, device=device),
+                                    edges=torch.empty((self.capacity[2], 2), dtype=torch.int32, device=device))
+            self.dat = DAT(model, query_radius=dats[0].query_radius, gamma=dats[0].gamma)
+            self.zeros = torch.zeros(self.capacity[0], dtype=torch.int32, device=device)
+        # Every index of the batch in one tensor: faces, edges, the pairs' vertices, faces, edges, each plus its
+        # episode's offset; then every vertex's episode (row).
+        offsets = [list(itertools.accumulate(n, initial=0)) for n in counts]
+        kinds = (([dat.faces.view(-1) for dat in dats], offsets[0]),
+                 ([dat.edges.view(-1) for dat in dats], offsets[0]),
+                 ([p.vertex_ids for p in pairs], offsets[0]), ([p.face_ids for p in pairs], offsets[1]),
+                 ([p.edge_a for p in pairs], offsets[2]), ([p.edge_b for p in pairs], offsets[2]),
+                 ([self.zeros[:size] for size in sizes], range(len(sizes))))
+        pieces = [piece for tensors, _ in kinds for piece in tensors]
+        lengths = [len(piece) for piece in pieces]
+        joined = torch.cat(pieces)
+        shifts, repeats = device_tensor(
+            [shift for tensors, shifts in kinds for shift in shifts[:len(tensors)]] + lengths,
+            self.zeros.new_empty(0, dtype=torch.int64)).split(len(pieces))
+        joined += torch.repeat_interleave(shifts, repeats, output_size=len(joined))
+        faces, edges, vertex_ids, face_ids, edge_a, edge_b, rows = joined.split(
+            [sum(lengths[k * len(dats):(k + 1) * len(dats)]) for k in range(len(kinds))])
+        self.dat.bind(faces.view(-1, 3), edges.view(-1, 2))
+        snapshot = ContactSnapshot(torch.cat([snapshot.reference for snapshot in snapshots]),
+                                   ContactPairs(vertex_ids, face_ids, edge_a, edge_b))
+        flags = torch.zeros(len(episodes), dtype=torch.int32, device=current.device)
+        projection = self.dat.project(snapshot, proposal, current, refresh_out=flags, rows=rows)
+        return projection.positions, flags
+
+
+_BATCHED_DAT = _BatchedDat()
+
+
+class _Dat:
+    """`train.dat` over a batch: the episodes' proposals projected from their candidates (as `Solver._truncate`,
+    `_BatchedDat`), with a refresh flag per episode; after their host read, the contacts of the flagged episodes
+    re-detected at their projected positions (`refresh`)."""
+
+    def __init__(self, group, sizes, candidate):
+        self.group = group
+        self.candidate = candidate
+        self.nodes = [slice(start, start + size) for start, size in
+                      zip(itertools.accumulate(sizes, initial=0), sizes)]
+        self.flags = None
+        self.max_log_scale = group[0].solver.max_log_scale
+
+    def project(self, proposal):
+        """The projected positions, and per vertex the share of the move they keep: DAT moves every vertex along its
+        proposed move, by its truncation times its share of the ball (`projected - candidate = scale (proposal -
+        candidate)`). The backward takes the loss gradient times that scale, the scale held constant."""
+        projected, self.flags = _BATCHED_DAT.project(
+            self.group, [episode.state.collision_snapshot for episode in self.group], proposal, self.candidate)
+        move = proposal - self.candidate
+        squared = (move * move).sum(-1)
+        scale = torch.where(squared > 0, ((projected - self.candidate) * move).sum(-1) / squared, 1.0)
+        return projected, scale[:, None]
+
+    def refresh(self, flags, projected):
+        """As `Solver._truncate`: contacts detected anew at the projected positions of the episodes whose projection
+        asked for it (left the ball, or truncated at its border), but not at the end of a frame (the next frame
+        detects anew; the step's stick commit sees the same pairs in contact either way). The detection is queued
+        now; its pairs are collected, the trajectory rebuilt and the cached gradient dropped at the episode's next
+        iteration (`settle`), when the GPU has long finished it: no host sync here."""
+        rows = [row for row, (flag, episode) in enumerate(zip(flags, self.group))
+                if flag and episode.state.iteration + 1 < episode.solver.config.iterations]
+        if not rows:
+            return
+        references = [projected[self.nodes[row]].clone() for row in rows]
+        collect = detect_batch([self.group[row].solver.detector for row in rows], references,
+                               self.group[0].solver.config.query_radius)
+        for index, (row, reference) in enumerate(zip(rows, references)):
+            self.group[row]._cache.pending = ("contacts", index, reference, collect)
+
+
+class _Truncated(torch.autograd.Function):
+    """A batch's proposal projected by DAT (`_Dat.project`), with its backward; the dynamic path's form of what
+    `iterate_and_backward` does by hand."""
+
+    @staticmethod
+    def forward(ctx, proposal, dat):
+        projected, scale = dat.project(proposal.detach())
+        ctx.save_for_backward(scale)
+        return projected
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        scale, = ctx.saved_tensors
+        return grad * scale, None
+
+
+def _walk(group, start, target):
+    """`Solver.prepare`'s walk with DAT for a garment's episodes (their states at the frame start, contacts detected
+    at `start`; rows of `start`, `target`): from the frame's positions towards the start guesses through DAT. The
+    first projection is made here, and the detection ahead of it (`DAT.walk_reference`) that the walk needs if the
+    projection asks for a re-detection (most frame starts; wasted at the others). Whether it does is read at the
+    episode's next iteration (`settle`), when the GPU has long finished both."""
+    projected, flags = _BATCHED_DAT.project(group, [episode.state.collision_snapshot for episode in group],
+                                            target.view(-1, 3), start.view(-1, 3))
+    flags = read_later(flags)
+    candidates = projected.view(len(group), -1, 3)
+    references = group[0].solver.dat.walk_reference(projected, target.view(-1, 3)).view(len(group), -1, 3)
+    collect = detect_batch([episode.solver.detector for episode in group], references.unbind(),
+                           group[0].solver.config.query_radius)
+    for row, episode in enumerate(group):
+        episode.state.candidate = candidates[row]
+        episode._cache.pending = ("walk", row, references[row], collect, flags, target[row])
+
+
+def settle(episodes):
+    """The contact work of `train.dat` deferred to the episodes' next iteration (`EpisodeCache.pending`), done
+    before their candidates and contacts are used: a re-detection's pairs collected, trajectory rebuilt (which drops
+    the cached gradient); the walks that go on, as `Solver.prepare` (projections 2-8, each followed by a detection
+    ahead if it asks for one), batched over the episodes: a host read per projection and per detection."""
+    walking = []
+    for episode in episodes:
+        pending, episode._cache.pending = episode._cache.pending, None
+        if pending is None:
+            continue
+        kind, row, reference, collect, *walk = pending
+        if kind == "contacts":
+            episode.state.collision_snapshot = ContactSnapshot(reference, collect([row])[0])
+            cache_episode_trajectory(episode)
+            continue
+        flags, target = walk
+        if flags()[row]:
+            episode.state.collision_snapshot = ContactSnapshot(reference, collect([row])[0])
+            walking.append((episode, target))
+    walked = [episode for episode, _ in walking]
+    for _ in range(7):
+        if not walking:
+            break
+        group, targets = [episode for episode, _ in walking], [target for _, target in walking]
+        sizes = [len(target) for target in targets]
+        projected, flags = _BATCHED_DAT.project(group, [episode.state.collision_snapshot for episode in group],
+                                                torch.cat(targets), torch.cat([e.state.candidate for e in group]))
+        for episode, candidate in zip(group, projected.split(sizes)):
+            episode.state.candidate = candidate
+        walking = [item for item, flag in zip(walking, flags.tolist()) if flag]
+        if walking:
+            group, targets = [episode for episode, _ in walking], [target for _, target in walking]
+            references = group[0].solver.dat.walk_reference(
+                torch.cat([episode.state.candidate for episode in group]), torch.cat(targets))
+            references = references.split([len(target) for target in targets])
+            found = detect_batch([episode.solver.detector for episode in group], references,
+                                 group[0].solver.config.query_radius)()
+            for episode, reference, pairs in zip(group, references, found):
+                episode.state.collision_snapshot = ContactSnapshot(reference, pairs)
+    for episode in walked:
+        cache_episode_trajectory(episode)
 
 
 def _finalize_results(selected, group, sizes, keys, proposal, raw_gradients, updates,
@@ -754,6 +941,7 @@ class TrainingBatch:
             return [], None, True, None
 
         group = [episodes[i] for i in selected]
+        settle(group)
         sizes = [len(e.state.positions) for e in group]
         n_verts = sum(sizes)
         graphs = [e.solver.graph for e in group]
@@ -781,39 +969,50 @@ class TrainingBatch:
         proposal = candidate + updates_slice
         if pins is not None:
             proposal[pins] = targets
-        if barrier:  # as `Solver.evaluate_update`; the loss is taken at the held proposal
+        if barrier:  # as `Solver.evaluate_update`, then DAT; the loss is taken at the result
             proposal = barrier.hold(proposal)
-        after, proposal_grad = energy.total_and_gradient(proposal, inertial, current)
+        moved = proposal
+        dat = _Dat(group, sizes, candidate) if group[0].solver.dat is not None else None
+        if dat:
+            moved, scale = dat.project(proposal)
+            log_scales_slice = log_scales_slice.clamp_max(dat.max_log_scale)  # the history's, as `evaluate_update`
+        after, proposal_grad = energy.total_and_gradient(moved, inertial, current)
         upstream = proposal_grad  # also the next iteration's gradient (cached), so a copy is changed
+        if dat or barrier:
+            upstream = proposal_grad * scale if dat else proposal_grad.clone()
         if barrier:
-            upstream = proposal_grad.clone()
             barrier.backward(upstream, proposal)
         bucket.backward(upstream, n_verts, has_pins=pins is not None)
 
-        episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & bucket.scales_valid
-        checks = read_later(torch.cat((episode_ok, bucket.grads_finite)))
-        updates_out = (proposal - candidate) if pins is not None or barrier is not None else updates_slice.clone()
+        episode_ok = torch.isfinite(after) & _finite_proposals(moved, lengths) & bucket.scales_valid
+        checks = read_later(torch.cat((episode_ok, bucket.grads_finite, *(() if dat is None else (dat.flags,)))))
+        changed = pins is not None or barrier is not None or dat is not None
+        updates_out = (moved - candidate) if changed else updates_slice.clone()
         completed = _finalize_results(
-            selected, group, sizes, keys, proposal, bucket.raw_gradient[:n_verts].clone(),
+            selected, group, sizes, keys, moved, bucket.raw_gradient[:n_verts].clone(),
             updates_out, log_scales_slice.clone(), after, proposal_grad)
         # Host work on these results that does not depend on the checks, done while the GPU still runs the step.
         # Its GPU work runs behind the checks, which are read without waiting for it.
         finish_ahead = ahead(completed) if ahead is not None else None
         checks = checks()
-        if not all(checks[:-1]):
+        batch_size = len(selected)
+        if not all(checks[:batch_size]):
             # Rare NaN fallback: re-run only the finite subset cleanly without poisoning grads. The results change,
             # so the work done ahead is dropped.
-            valid_selected = [idx for idx, ok in zip(selected, checks[:-1]) if ok]
+            valid_selected = [idx for idx, ok in zip(selected, checks[:batch_size]) if ok]
             return *self._dynamic_iterate_and_backward(
                 episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
                 static_grads=static_grads), None
-        return completed, after.detach(), bool(checks[-1]), None if finish_ahead is None else finish_ahead()
+        if dat:
+            dat.refresh(checks[batch_size + 1:], moved)
+        return completed, after.detach(), bool(checks[batch_size]), None if finish_ahead is None else finish_ahead()
 
     def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         if not selected:
             return []
 
         group = [episodes[i] for i in selected]
+        settle(group)
         sizes = [len(e.state.positions) for e in group]
         states, candidate, inertial, current, pins, targets = _pack_episode_inputs(group, sizes)
         pinned = torch.cat([e.solver.model.pinned for e in group])
@@ -840,15 +1039,21 @@ class TrainingBatch:
             proposal[pins] = targets
         if barrier:
             proposal = _HeldOutside.apply(proposal, barrier)
+        dat = _Dat(group, sizes, candidate) if group[0].solver.dat is not None else None
+        if dat:
+            proposal = _Truncated.apply(proposal, dat)
+            log_scales = log_scales.clamp_max(dat.max_log_scale)
 
         after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales)
-        flags = episode_ok.cpu().tolist()
-        if not all(flags):
+        flags = torch.cat((episode_ok, *(() if dat is None else (dat.flags,)))).tolist()
+        if not all(flags[:len(selected)]):
             # Re-run only the finite subset as a clean batch; zeroing weights does not isolate NaN grads.
             valid_selected = [index for index, ok in zip(selected, flags) if ok]
             return self.iterate(episodes, valid_selected,
                                 body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
+        if dat:
+            dat.refresh(flags[len(selected):], proposal.detach())
 
         return _finalize_results(
             selected, group, sizes, keys, proposal, raw_gradient, proposal - candidate,
@@ -911,23 +1116,26 @@ def prepare_batch(episodes):
                 target = inertial.clone()
             for row, episode in enumerate(group):
                 target[row] = episode.solver.hold_start(positions[row], target[row], contacts[row], episode.control)
-        reference = target.clone()
+        # With DAT as `Solver.prepare` (contacts not reused): detected at the frame start, then the walk (`finish`).
+        reference = positions if solver.dat is not None else target.clone()
         detected = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
         if not solver.barrier:  # the body query (independent of the cloth contacts) is queued while the GPU detects
             contacts = body_contacts()
-        launched.append((group, inertial, target, reference, contacts, detected))
+        launched.append((group, positions, inertial, target, reference, contacts, detected))
 
     def finish():
-        for group, inertial, target, reference, contacts, detected in launched:
-            pairs = detected()
-            for row, episode in enumerate(group):
+        for group, positions, inertial, target, reference, contacts, detected in launched:
+            for row, (episode, pairs) in enumerate(zip(group, detected())):
                 state = episode.state
                 state.body_contact = contacts[row]
                 state.inertial = inertial[row]
                 state.candidate = target[row]
-                state.collision_snapshot = ContactSnapshot(reference[row], pairs[row])
+                state.collision_snapshot = ContactSnapshot(reference[row], pairs)
                 state.iteration = 0
                 if state.history is None:
                     state.history = episode.solver.network.initial_history(state.positions[None])
+            if group[0].solver.dat is not None:
+                _walk(group, positions, target)
+            for episode in group:
                 cache_episode_trajectory(episode)
     return finish

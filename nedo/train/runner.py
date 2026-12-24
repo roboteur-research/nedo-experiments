@@ -166,7 +166,7 @@ class GraphedOptimizers:
 
 def train(config, output, *, resume=None, steps=None):
     if config.solver.dat:
-        raise ValueError("DAT is only supported for inference")
+        raise ValueError("solver.dat is inference's switch; DAT in training is train.dat")
     if not 1 <= config.train.batch_size <= config.train.pool_size:
         raise ValueError(f"batch_size ({config.train.batch_size}) must lie in [1, pool_size={config.train.pool_size}]")
 
