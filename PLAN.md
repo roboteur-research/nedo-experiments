@@ -106,6 +106,10 @@ through contact. Newton PR not used.
     ("all"), 11.2–11.7 (ke100, ke300), 14.8 (ke10); estimated 0.84–0.95× the step time, slower on soft cloth.
     Open: measure that (`step_time.py --b-set weights=...`, GPU 1 alone) and decide; the first-step loss; retest
     the extrapolated start with it.
+    In scenes (CODE.md "Stiffer fabric in scenes", `out/stiff/`): with it tri_ke 100 is good at K = 15 (K = 8
+    for garments) and 300 usable at 15, where the released network gains energy, over-stretches, tears the dress
+    (300, K = 8) or is over-damped (30 at K = 15); drapes on colliders show no difference. Scene `swing-stiff`.
+    Open: step times of those scenes; whether to make it the default checkpoint and stiffen the example scenes.
   - tri_ke 1000 needs more than that: a fine level that smooths at κ of thousands (train the two-level
     network on stiff cloth, or more levels). No oracle short of Newton got it under K = 15.
   - Dropped: a step-scale reset after rest (mixed: 1.2–3× better on 3 kick cases, 1.4× worse on swing-100),

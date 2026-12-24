@@ -26,7 +26,8 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
   detector; destroyed only with their detector, which the pool keeps). `tests/test_train_bounds.py`.
 - `view.py` — interactive viewer (viser, in the browser). See below.
 - `examples/scenes.py`, `examples/configs/*.yaml` — scenes. Ours: `cup`, `crumple`, `can` (plasticity),
-  `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies).
+  `jelly`, `trampoline` (cloth + tets), `rigid-trampoline` (+ MuJoCo bodies), `swing-stiff` (a sheet of tri_ke
+  100 swinging from two corners; for the two-level stiff network, "Stiffer fabric in scenes").
 - `tests/test_*.py` (plastic, mixed, rigid, friction, damping, bending, integrator, solver_defects,
   train_bounds, train_physics, graph_streams, collider_barrier, coarse, eval_states, crossings) — plain-python tests (no
   pytest installed), also pytest-compatible. `test_integrator` imports `bench/model_dynamics.py` (float64
@@ -40,6 +41,8 @@ the first commit is pristine upstream, so `git diff 864cf92` = our changes.
     (`--a-root/--b-root`) or overrides (`--b-set`), alternated run by run, ratio with a 95 % interval. Per run
     also the largest edge stretch at the end and, flagged ANOMALY, any seconds at > 3× the run's median step
     time. Every scene runs to its end (jelly to 2.8 of 4 s). See "Measurements".
+  - `stiff_scenes.py` — scenes at tri_ke 30–300 × networks × K, what a viewer would notice against a converged
+    reference (see "Stiffer fabric in scenes").
   - `shape_report.py` — bbox extent and mean |dihedral| over time; the shape-retention metric.
   - `crossings.py ROLLOUT_DIR...` — does anything pass through anything: edges through triangles of the
     deformable mesh per saved frame (float64 signed volumes), between components or within one by rings
@@ -1317,6 +1320,48 @@ at K = 5 | 8 | 15:
     at K = 8).
 - Running: plain, depth 2 and two-level (stiff) trained on the solver we run (`train_*_solver.yaml`): the test of
   whether training with the collider barrier cures the stall.
+
+## Stiffer fabric in scenes (`bench/stiff_scenes.py`; videos in `out/stiff/`)
+
+Does the two-level stiff network (`train-coarse-stiff-1m-solver`, "candidate"; `coarse: 4` comes with the
+checkpoint, `--weights` is all a scene needs) make stiffer fabric usable at K = 8–15? Three plain-solver scenes at
+tri_ke 30 / 100 / 300, tri_ka = 2 tri_ke, density and bending as the scene has them (the scenes' bending is
+already at or above real fabric's while the membrane is 10–1000× too soft; stiffer bending is another
+convergence question): `swing` (jelly's sheet without balls, 0.5 m, 12.5 mm cells, two adjacent corners pinned,
+released flat, 6 s), `sphere` (5-layer drape, turn, hold), `jump` (dress on the dancer, 3 jumps). Released,
+plain `train-1m` and candidate at K = 8 and 15, 3 runs each. Reference: the candidate at K = 60, except the swing
+at tri_ke 100 / 300, which K = 60 does not converge for any network (energy rises, return heights 0.67–0.90);
+there the candidate at K = 120 / 240, which the released network at 240 agrees with (period, amplitude ±1 %).
+`stiff_scenes.py report` gives per cell median (range) of: peak and end p99 edge stretch, swing period / first
+return height / COM sway amplitude in the last 1.2 s, drape time to 90 % of its drop and the cloth's turn with the
+sphere, the dress's height offset to the body against the reference's mean (rms, max), end speeds, rises of
+kinetic + potential energy between saved frames, collider depth, self-crossings (`crossings.py`, every 3rd frame).
+
+What a viewer sees (reference in brackets):
+- Swing, where it shows most (free cloth, long-wave motion). tri_ke 30: released and 1M at K = 8 / 15 swing
+  3–10 % slow and lose 30–37 % of the sway by 5 s (end amplitude 0.17–0.20 m [0.28]), 30–70 frames with an energy
+  rise; candidate K = 8 −2 % period, 0.25 m; K = 15 = reference. tri_ke 100: released K = 8 comes back above its
+  start (return 1.17 [0.79]: energy gain) with 3.6× the reference's p99 strain (1.12 vs 1.033); K = 15 swings 21 %
+  slow and loses 28 % of the sway; candidate K = 8 +5 % period, −30 % sway; K = 15 +6 %, −7 %, return 0.77.
+  tri_ke 300: released at K = 8 / 15 flails (period +60–80 %, returns 1.1–1.3, p99 strain 10 % [1.1 %]);
+  even at K = 60 it loses half the sway; candidate K = 8 +25 % period (sluggish, stretch right), K = 15 +7 %,
+  −29 % sway, return 0.77 [0.78]. The 1M network is no better than the release.
+- Jump (dress offset to the body, rms against the reference mean; the reference's own spread 2–4 mm).
+  tri_ke 30: all within 6 mm. tri_ke 100: released 15 / 6.6 mm at K = 8 / 15, candidate 4.2 / 3.9.
+  tri_ke 300: released K = 8 tears the dress in 1 of 3 runs (edges 100×, at the first jump) and pushes it 21–43
+  mm into the body in the others, K = 15 lags 15 mm (peak 41), p99 strain 1.18 [1.14]; 1M at K = 8 is 60–90 mm
+  inside the body in 2 of 3; candidate K = 8 6.8 mm, K = 15 5.3 mm, stretch near the reference.
+- Sphere drape: no visible difference at any stiffness or K (stretch, drop time 0.30–0.33 s, rest height within
+  1 mm). Only the end speed 2 s after the turn: released K = 8 at tri_ke 300 0.12 mm/s, one run of 3 jittering
+  at 3 mm/s with 0.2 m/s spikes [0.025]; candidate K = 8 0.04.
+- All runs complete; no self-crossings but released at tri_ke 300 on the swing (≤ 3 in ≤ 4 % of frames).
+
+Verdict: with the released network fabric stiffer than ~30 is not usable in real time where cloth moves freely
+(at 30 it is visibly over-damped at K = 15; at 100–300 it gains energy, stretches and tears); drapes resting on
+colliders do not care. The candidate makes tri_ke 100 good at K = 15 (K = 8 for garments) and tri_ke 300 usable at
+K = 15 (sway still damped ~30 %). Cost: +5–12 % per network call (kernels alone, "Two-level network"); step times
+of these scenes on GPU 1 not measured yet. `examples/configs/swing-stiff.yaml` (tri_ke 100, K = 15) is the swing
+variant, for the candidate's weights.
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
