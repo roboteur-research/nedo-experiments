@@ -26,7 +26,7 @@ Reports named `out/...` are not in git: they live in the main checkout (`/home/x
 - `tests/test_*.py` — 15 plain-python files (no pytest installed; pytest-compatible); `tests/run.py` runs them, a
   process per file, timed. `test_integrator` / `test_crossings` import `bench/model_dynamics.py` / `bench/crossings.py`.
 - `bench/` — `step_time.py` (timing, "Measurements"); `eval_network.py`, `eval_states.py` (score, "Network
-  evaluation"); `residual_anatomy.py` ("What limits convergence"); `crossings.py ROLLOUT_DIR... [--body N]` (edges
+  evaluation"); `residual_anatomy.py` ("What limits convergence"); `dat_audit.py` (how often DAT cuts); `crossings.py ROLLOUT_DIR... [--body N]` (edges
   through triangles per frame, "Self-contact"); `model_dynamics.py` (`INTEGRATOR=bdf2`, `KS=15,30,60`),
   `model_solids_contact.py`, `model_cloth_statics.py`, `solver_defects.py`, `stiffness_limits.py`, `bending_resolution.py` (physics vs theory,
   reports in `out/model/`); `run_standalone.py` (whole runs + renders, not for timing), `shape_report.py`,
@@ -431,6 +431,11 @@ with one ingredient made ideal. Experiments `states`, `anatomy`, `curves`, `reac
   **no one-level first-order method has headroom**. Extrapolated start 1.9–4× in smooth motion; coarse and
   extrapolated multiply. At tri_ke 1000 the coarse correction destabilises K = 8 (the fine level does not smooth).
 - Not covered: cloth self-contact (stiff folds at rest plateau at ~1.1 vertex weights for any K), tets, plasticity.
+- `once` (report `out/ext/ac9-experiments.md`): ONE Galerkin correction per step before the iterations, closed
+  loop, tri_ke 10–300. Keeps 70–100+ % of the every-iteration gain; nodes that move and turn (6 dofs) at 8 h ≈
+  moves-only at 4 h with half the unknowns; a 1-step-old coarse matrix keeps ≥ 70 %; rest-shape matrix or
+  per-node blocks without coupling do not (≈ plain / ~40 %). R8 over plain: residual ×2–3.6, error ×2.5–4
+  (free swing ×5–10 / ×5–25), contact onset nothing. Engine version needs the coupled PᵀHP (gradient probing).
 
 ## Extrapolated start guess (`solver.initialization: extrapolated`, ours, opt-in)
 
@@ -605,6 +610,12 @@ Where the time goes:
   Unexplained (re-detecting at the vertices after the walk still tore 3 of 4). So `DeformableBody` detects at the
   vertices: ~5 % slower on breakdancing, ~10 % on basketball.
 - Rigid coupling ~+0.8 ms per step, mostly from one step per call. Peak VRAM ≤ 5 GB (older measurements).
+
+DAT on fewer iterations (EXPERIMENT `solver.dat_every` / `dat_last`, default off; `out/ext/ac9-experiments.md`):
+full DAT only on scheduled iterations, from the last DAT-checked position (anchor); the rest only ball-clipped, a
+would-be refresh forces the full DAT. DAT cuts rarely (`bench/dat_audit.py`: crumple never; sphere 1.6 % of
+steps, almost only iterations 0–2; garment 2–4 % at every iteration). Crossings stay 0, but the garment's
+one-step error is ×1.1–1.2 with every 2nd / 3rd, ×1.2–1.5 and stacks ×1.1–1.3 last-only: not adopted.
 
 Early exit (`solver.tolerance` [m], default 0 = off; plain solver, graph path): a step stops once the largest update
 is below it, unless a gradient jumped. 2e-7: a resting drape runs ~5 iterations (2× faster), rests at 0.03 vs

@@ -48,6 +48,13 @@ Where things stand:
   sheet at K = 15; stick table growth; stick in the co-sim solvers; vertex-aligned stacks tunnel while landing.
 - [ ] **Extrapolated start as default**: needs a start that keeps the velocity of modes the solve barely moves
   (or a network trained with it); then co-sim solvers. Per scene today only `beam-mass-ratio` uses it.
+- [ ] **Coarse pre-step (ac9 idea 2, oracle says yes; `out/ext/ac9-experiments.md`)**: once per step before the
+  iterations, x += P A⁻¹ Pᵀ(−g) with move + turn dofs per ~8-edge cluster, A = PᵀHP rebuilt every 1–5 steps,
+  dense Cholesky, energy backtracking. Oracle: residual ×2–3.6, error ×2.5–4 in closed loop at tri_ke 10–300.
+  Needs the coupled A without a Hessian: try gradient probing (54–96 gradient evaluations per rebuild) on the
+  engine's float32 gradient in a bench script first; then the engine, then with the two-level network.
+- [ ] DAT on fewer iterations (ac9 idea 1): tried as a switch, negative (garment ×1.1–1.2); open only in a
+  form that keeps cuts local (slide, per-pair skip). Its step time alone on GPU 1 was not measured.
 - [ ] **Speed**: time on an actual 3080; per-scene dt / K budgets (lower K with the default start not looked at per
   scene); ~1 detection per step remains while bodies move fast; why the walk-ahead tears breakdancing's garment,
   then `DeformableBody` could have it back (5–10 %); breakdancing has no tuned `query_radius`; MuJoCo coupling

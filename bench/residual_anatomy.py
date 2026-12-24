@@ -1,7 +1,7 @@
 """What limits the learned solver's convergence within a time step? Measurements without training.
 
     residual_anatomy.py states                      # once: saved states (1M network, K = 30, graph path)
-    residual_anatomy.py anatomy|curves|reach|folds|oracles|loop [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
+    residual_anatomy.py anatomy|curves|reach|folds|oracles|loop|once [--cases swing,cap-100-] [--weights CKPT] [--tag=-T]
 
 Scenes: `drape` (a 51x51 sheet falling onto the sphere), `cap` (a small sheet on top of the sphere: contact and
 friction, no folds) and `swing` (a sheet pinned at two corners: no contact), at tri_ke 10 / 100 / 1000 with
@@ -18,6 +18,8 @@ test (the network's own history), and then taken apart:
            update, a Galerkin coarse-grid correction before every network iteration, Newton and PCG from the same
            start, other start guesses.
   loop     the coarse correction and the extrapolated start kept on over consecutive steps.
+  once     closed loop as `loop` with ONE coarse correction per step (before the first iteration): moves only or
+           moves and turns per node, 4 / 8 / 16 h, from the current, a one step old or the rest Hessian.
 
 x* and all residuals come from `Mirror`, a float64 copy of the step's incremental potential built from the
 engine's own tensors and checked against the engine's float32 gradient at every measured step (the difference is
@@ -868,20 +870,144 @@ def run_loop(args):
     return rows
 
 
+# ------------------------------------------------------------------------------------------------ one coarse step
+
+def elastic_hessian(mirror, x):
+    """Projected Hessian of inertia, membrane and bending at x, without contact (for the rest shape)."""
+    body, mirror.body = mirror.body, None
+    try:
+        return mirror.hessian(x, project=True)
+    finally:
+        mirror.body = body
+
+
+def coarse_basis(sim, factor, x, rotations):
+    """(3N, 3m) or, with `rotations`, (3N, 6m): per node of `prolongation` (bilinear weights w, a partition of
+    unity) a move, w_ic e_a, and a turn about the node's centre c (w-weighted mean of x), w_ic e_a x (x_i - c),
+    the turn scaled by 1 / (node spacing). Columns are grouped per node: node(j) = j // 3 (moves) then (turns)."""
+    w = prolongation(sim.model, factor)
+    eye = torch.eye(3, dtype=torch.float64, device=DEV)
+    moves = torch.kron(w, eye)
+    if not rotations:
+        return moves
+    centre = (w.T @ x) / w.sum(0)[:, None]
+    arm = (x[:, None, :] - centre[None]) / (factor * math.sqrt(float(sim.model.face_area.sum()) / len(x)))
+    turns = torch.linalg.cross(eye[None, None, :, :].expand(len(x), len(centre), 3, 3),
+                               arm[:, :, None, :].expand(-1, -1, 3, -1))  # (N, m, axis, xyz)
+    turns = (w[:, :, None, None] * turns).permute(0, 3, 1, 2).reshape(3 * len(x), 3 * len(centre))
+    return torch.cat((moves, turns), dim=1)
+
+
+class CoarseStep:
+    """One Galerkin coarse correction d = P A^-1 P^T (-g) with A = P^T H P, from a Hessian H at some x (current,
+    lagged, rest) and the basis P built there (smoothed once with block Jacobi on that H). `blocks`: A kept only
+    within each node (no coupling between nodes; per-cluster solves)."""
+
+    def __init__(self, sim, H, x, factor, rotations, blocks=False):
+        P = coarse_basis(sim, factor, x, rotations)
+        self.P = P - 2 / 3 * block_jacobi(H)(H @ P)
+        A = self.P.T @ H @ self.P
+        if blocks:
+            node = torch.arange(A.shape[0], device=DEV) // 3 % (A.shape[0] // (6 if rotations else 3))
+            A = A * (node[:, None] == node[None, :])
+        values, vectors = torch.linalg.eigh(0.5 * (A + A.T))
+        keep = values > 1e-12 * values.max()  # a turn of a node with all its vertices in one line is no dof
+        self.inverse = (vectors[:, keep] / values[keep]) @ vectors[:, keep].T
+        self.unknowns = int(keep.sum())
+
+    def __call__(self, mirror, x):
+        load, g = mirror.load(x), mirror.gradient(x)
+        step = (self.P @ (self.inverse @ (self.P.T @ -g.flatten()))).view(-1, 3)
+        return mirror.search(x, step, load, g) * step
+
+
+# variant: (spacing, rotations, Hessian: current | lagged | lag5 | rest, blocks); "plain" and "every4" (the `oracles`
+# correction before every iteration) apart.
+ONCE = {f"{'R' if r else 'T'}{f}{'' if h == 'current' else '-' + h}{'-blocks' if b else ''}": (f, r, h, b)
+        for h in ("current", "lagged", "lag5", "rest") for f in (4, 8, 16) for r in (False, True) for b in (False, True)}
+
+
+def run_once(args):
+    """Closed loop as `loop` (BURN_IN + 1 steps from the saved state, motion cases): ONE coarse correction per step,
+    before the network's first iteration, against plain and the correction before every iteration (`every4`).
+    Variants (--variants): T|R (moves only | moves and turns) x spacing 4 | 8 | 16 h, with -lagged (A and P from
+    the previous step's start), -lag5 (rebuilt every 5th step), -rest (from the rest shape, without contact: fixed
+    for the run), -blocks (A without coupling between nodes). Per variant: every step's residual, the last step's
+    error against its x*, unknowns."""
+    rows = []
+    for name, sim, snap, modes in each_case(args):
+        if name.endswith(("rest", "kick")):
+            continue
+        rest = sim.model.rest.double()
+        for K in args.ks:
+            row = {"case": name, "K": K}
+            for label in args.variants:
+                ev.restore(sim, snap)
+                sim.solver.config = replace(sim.solver.config, iterations=K)
+                residuals, previous, fixed, unknowns = [], None, None, None
+                try:
+                    for _ in range(BURN_IN + 1):
+                        state, control = sim.state, next_control(sim)
+                        sim.solver.prepare(state, control)
+                        mirror = Mirror(sim, state)
+                        check_mirror(sim, state, mirror)
+                        correct, once = None, True
+                        if label == "every4":
+                            correct, once = coarse_correction(sim, mirror, 4), False
+                        elif label != "plain":
+                            factor, rotations, source, blocks = ONCE[label]
+                            x0 = state.candidate.double()
+                            if source == "rest":
+                                if fixed is None:
+                                    fixed = CoarseStep(sim, elastic_hessian(mirror, rest), rest, factor, rotations, blocks)
+                                step = fixed
+                            elif source == "lag5" and previous is not None and len(residuals) % 5:
+                                step = previous
+                            else:
+                                now = CoarseStep(sim, mirror.hessian(x0, mirror.load(x0), project=True), x0, factor,
+                                                 rotations, blocks)
+                                step = previous if source == "lagged" and previous is not None else now
+                                previous = now
+                            unknowns = step.unknowns
+                            correct = lambda state, step=step, mirror=mirror: step(mirror, state.candidate.double())
+                        xs = iterate(sim, state, control, K, correct=correct, correct_once=once)
+                        check_mirror(sim, state, mirror)
+                        residuals.append(mirror.residual(xs[-1]))
+                        sim.solver.finish(state)
+                        sim.body = sim._scheduled_body = control.body_next
+                    star = mirror.newton(xs[-1])
+                except (SelfContact, RuntimeError) as found:
+                    print(f"{name} K={K} {label}: skipped at step {len(residuals) + 1}, {found}", flush=True)
+                    continue
+                error = lambda x: float(error_um(mirror, modes, x, star).square().sum().sqrt())
+                row[label] = {"res": residuals, "err_start_um": error(xs[0]), "err_um": error(xs[-1]),
+                              "unknowns": unknowns}
+            rows.append(row)
+            print(f"{name} K={K}, last step residual ; error um: " + ", ".join(
+                f"{label} {v['res'][-1]:.3g} ; {v['err_um']:.3g}" for label, v in row.items()
+                if isinstance(v, dict)), flush=True)
+    return rows
+
+
 def main():
     global STIFFNESS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop"])
+    p.add_argument("experiment", choices=["states", "anatomy", "curves", "folds", "reach", "oracles", "loop", "once"])
     p.add_argument("--weights", type=Path, default=WEIGHTS)
     p.add_argument("--cases", type=lambda s: tuple(s.split(",")),
                    help="case names or their beginnings, e.g. swing,cap-100- (cap-100 also selects cap-1000-...)")
     p.add_argument("--tag", default="")
-    p.add_argument("--variants", type=lambda s: s.split(","), default=["plain", "coarse4", "extrapolated", "both"],
-                   help="of `loop`")
+    p.add_argument("--variants", type=lambda s: s.split(","),
+                   help="of `loop` (default plain,coarse4,extrapolated,both) and `once` (default plain,every4, "
+                        "T4,R4,T8,R8,T16,R16 and their -lagged)")
+    p.add_argument("--ks", type=lambda s: tuple(int(k) for k in s.split(",")), default=(5, 8, 15), help="of `once`")
     p.add_argument("--stiffness", type=lambda s: tuple(int(ke) for ke in s.split(",")), default=STIFFNESS,
                    help="tri_ke values of the states and cases")
     args = p.parse_args()
     STIFFNESS = args.stiffness
+    if args.variants is None:
+        args.variants = (["plain", "coarse4", "extrapolated", "both"] if args.experiment == "loop" else
+                         ["plain", "every4", *(f"{t}{f}{h}" for h in ("", "-lagged") for f in (4, 8, 16) for t in "TR")])
     gc.disable()  # see eval_network.cleanup
     torch.set_grad_enabled(False)
     started = time.monotonic()
@@ -889,7 +1015,7 @@ def main():
         make_states(args.weights)
         return
     rows = {"anatomy": run_anatomy, "curves": run_curves, "folds": run_folds, "reach": run_reach,
-            "oracles": run_oracles, "loop": run_loop}[args.experiment](args)
+            "oracles": run_oracles, "loop": run_loop, "once": run_once}[args.experiment](args)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.experiment}{args.tag}.json").write_text(json.dumps(
         {"weights": str(args.weights), "code": ev.git_head(), "rows": rows}, indent=1))
