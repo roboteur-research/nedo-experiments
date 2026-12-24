@@ -40,8 +40,8 @@ Where things stand:
   plateau at ~1 vertex weight. Depth 2 stalls at the step-scale floor even trained with the barrier, and also
   when trained from scratch with a straight-through floor and episodes started at the floor
   (`train-1m-d2-floorfix*`, slide still zero at K ≥ 8): dropped.
-  DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
-  (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
+  DAT and the walk in training (`train.dat`) and inference's ring filter in training (`filter_rings: 1`): both
+  tried, both negative (CODE.md) — train with barrier + stick + damping, rings 2, no DAT.
   Not built: plasticity and tets in training. Training data of our own.
 - [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges and corners can be held
   (`solver.barrier_pairs`, opt-in; on in `ballet`, `rigid-trampoline`; thin rod, blade, cube corner, 1 kg plate

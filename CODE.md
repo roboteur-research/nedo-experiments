@@ -388,7 +388,14 @@ energy with inference but not what the plain solver does around the network:
   other options: ~0.88 of steps/s early, ~0.75 late (shared GPU, noisy). Training no longer moves pinned
   vertices to their targets before every iteration (wrong with DAT: the walk can stop them short).
   Recipes `train_1m_solver_dat.yaml`, `train_coarse_stiff_1m_solver_dat.yaml`; in 3-minute smokes no episode
-  ended by over-stretch (2.3–2.6 % without DAT). No trained result yet.
+  ended by over-stretch (2.3–2.6 % without DAT).
+  Trained results (two-level; ratios to `train-1m` at K = 5 / 8 / 15 / 30): with DAT "all" 0.88–0.91 / 0.86–0.88 /
+  0.63–0.64 / 0.43–0.44 (stiff recipe, two seeds; without: 0.87 / 0.83 / 0.69 / 0.55) and a slower can, but
+  stacked soft sheets 1.2–1.4 / 1.8–2.2 / 1.6–2.9 / 1.6–1.8 (without: 0.96 / 1.14 / 1.48 / 1.31); soft recipe
+  the same pattern (stacked 1.28 / 1.6 at K = 15 / 30 against 1.06 / 1.03). Not worth its cost: default training
+  stays without DAT. Training with `filter_rings: 1` on top: ×1.07 / 1.21 / 1.34 worse at K = 8 / 15 / 30 than its
+  rings-2 twin, under either scoring (`--set solver.filter_rings=1` scores on rings 1). Range to tri_ke 1000
+  (`train_coarse_stiffer_1m_solver_dat.yaml`): level with ≤ 300 on the eval's states (which end at 300).
 
 Results (1M steps; `out/eval/v3/<run>/eval.md`; ratios to `train-1m` from `eval_network.py --compare`; engine
 9823a53, which differs from the baseline's only in opt-in training paths):
