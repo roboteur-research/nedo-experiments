@@ -279,7 +279,7 @@ energy with inference but not what the plain solver does around the network:
 | static friction | empty tables | `train.stick` (`Solver.finish` commits per frame) |
 | Kelvin–Voigt damping | not in the trajectory gradient | `train.damping` |
 | start guess `adaptive` / `extrapolated` | `inertial` (train.yaml) | config only / raises |
-| DAT truncation, ball refresh, `max_log_scale` cap, the walk | none (`runner.train` raises) | not built |
+| DAT truncation, ball refresh, `max_log_scale` cap, the walk | none | `train.dat` |
 | plasticity; tets and optimizer groups | elastic; garments only | untested; redesign |
 
 - Barrier in the batch: `prepare_batch` holds the start; per iteration `batch._Barrier` runs `release_held` on the
@@ -288,8 +288,15 @@ energy with inference but not what the plain solver does around the network:
 - The batch module compiles with the inference Warp options (upstream had `fuse_fp` off): rounding-level change.
 - Equivalence (`tests/test_train_physics.py`): with all options + adaptive start the training move equals
   `Solver.iterate`'s (DAT off) to 2.6e-4 of the largest move, the solver's own repeat noise. Cost ~0.88 of steps/s.
-- DAT in training, not built: per-episode project + backward + refresh + walk (synced detections), ~150 lines,
-  est. 20–40 % of throughput. Only if a mismatch shows: DAT passes 94–102 % of the update in folded drapes.
+- DAT in training (`train.dat`): truncation of each move, the step-scale cap and the walk to the start guess with
+  re-detection, in inference's order; one projection per batch. With it the training move equals `Solver.iterate`
+  with DAT on to the solver's repeat noise (2.6e-4; a garment folding onto itself, up to 98 vertices cut).
+  Differences left: training detects contacts fresh at each frame start (inference reuses the previous step's),
+  never re-detects after a frame's last iteration, and a resumed frame does not redo the walk. Cost on top of the
+  other options: ~0.88 of steps/s early, ~0.75 late (shared GPU, noisy). Training no longer moves pinned
+  vertices to their targets before every iteration (wrong with DAT: the walk can stop them short).
+  Recipes `train_1m_solver_dat.yaml`, `train_coarse_stiff_1m_solver_dat.yaml`; in 3-minute smokes no episode
+  ended by over-stretch (2.3–2.6 % without DAT). No trained result yet.
 
 Results (1M steps; `out/eval/v3/<run>/eval.md`; ratios to `train-1m` from `eval_network.py --compare`; engine
 9823a53, which differs from the baseline's only in opt-in training paths):

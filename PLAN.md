@@ -29,8 +29,9 @@ Where things stand:
   the stiff swing (energy gain to K = 60); K = 5 (can, slide); tri_ke 1000 (needs a fine level that smooths at κ of
   thousands, or more levels); stiff folds at rest plateau at ~1 vertex weight. Depth 2 stalls at the step-scale
   floor even trained with the barrier: dropped unless that is fixed.
-  Not built, only if a mismatch shows: DAT and the walk in training (~150 lines, est. 20–40 % throughput),
-  plasticity and tets in training. Training data of our own.
+  DAT and the walk are now in training too (`train.dat`, ~0.75–0.88 of steps/s): train the candidate with it
+  (`train_coarse_stiff_1m_solver_dat.yaml`) and see whether stacks and the step-scale behaviour improve.
+  Not built: plasticity and tets in training. Training data of our own.
 - [ ] **Contact gaps** (CODE.md "Collider barrier", "Self-contact"): collider edges/corners between cloth vertices
   (dancers' hands still catch skirts for 0.1–0.6 s; 1 kg plate through the trampoline), concave single-mesh
   colliders, open meshes. Candidates: collider primitives in DAT as `JointBody` has, or a second plane per component.
