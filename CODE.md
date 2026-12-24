@@ -141,8 +141,9 @@ left out) and with `--body N` collider crossings.
 - Base on 1 (breakdancing, basketball, twist, can, crumple, cup, trampoline, jelly, rigid-trampoline; 3 runs each,
   can 7): no crossings left, all complete, largest stretch lower (breakdancing 3.2 vs 3.5–4.0, basketball 2.0–2.1
   vs 2.3) or in the spread (twist 2.88–2.94 vs 2.81–2.87), end speeds in the spread. Pairs rings 1 adds within
-  the contact radius at rest and in the first frame: none in the grid and tet scenes. Step time not measured
-  (GPU 1 busy); wall time on a shared GPU up to 1.3× (breakdancing: 2.4 cm query radius).
+  the contact radius at rest and in the first frame: none in the grid and tet scenes. Step time, rings 1 / rings 2
+  (`out/eval/timing-report.md`): sphere 1.01, trampoline 1.01, jelly 1.015, crumple 1.04, ballet 1.04,
+  two-layers 1.08, breakdancing 1.10, basketball 1.14.
 - `kick` stays on 2: on 1 a few seam edges stretch to 6× and stay at 3.1–3.8 (2: peak 3.6, end 1.8); presumably
   contact one ring across a seam against the stitches.
 - `rest_exclusion_radius` drops every pair close at rest, at any mesh distance: holes where a garment's rest
@@ -596,8 +597,9 @@ Results (1M steps from scratch; `out/eval/arch-report.md`, `arch-report-2.md`, `
 - Fused path (scored in the c1b4b9d worktree, `out/eval/fused2/` there, not in the main checkout): "all" 1.00 / 1.00
   / 0.997 / 1.02 of the PyTorch-path score; cloth + tet (trampoline) ×0.71 / 0.66 / 0.54 / 0.46 of `train-1m`.
 - Equal accuracy: the plain K = 15 error is reached at K ≈ 12.6 ("all"; ke100 11.2, ke300 11.7, ke10 14.8).
-  Estimated, not measured: at equal error 0.91–0.95× the step time ("all"), 1.03–1.10× on soft cloth.
-  **Not measured yet: step times alone on the GPU** (`step_time.py --set solver.iterations=K --b-set weights=…`).
+  Measured alone on a GPU (`out/eval/timing-report.md`): two-level / plain step time 1.03–1.07 (sphere, crumple),
+  1.11–1.12 (trampoline) at K = 8–15. At equal error against plain K = 15: 0.93–0.96× the step time ("all"),
+  0.85–0.88× (ke100), 0.88–0.91× (ke300), 1.04–1.10× (ke10: slower on soft cloth).
 - Dropped on the coarse level: per-vertex gate, pooled |feature| inputs, zeroing near collider contact, acting on
   the first iterations only. One node per part: half the gain. 8 h nodes matched 4 h in fine-tunes
   (`train_coarse8_stiff_1m_solver.yaml` asks from scratch).
@@ -621,7 +623,8 @@ and candidate at K = 8 / 15, 3 runs each. Reference: candidate K = 60; the stiff
   rests worse (0.12 mm/s, one run jittering, vs 0.025).
 - All runs complete; self-crossings only for the released swing at tri_ke 300 (≤ 3 in ≤ 4 % of frames).
 Verdict: released usable only to tri_ke ~30 where cloth moves freely (over-damped already there at K = 15); the
-candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. Step times of these scenes: pending.
+candidate makes tri_ke 100 good at K = 15 (garment at 8) and 300 usable at 15. `swing-stiff`: released → candidate 0.75 → 0.81 ms at K = 8 (4.1× real time), 1.23 → 1.33 ms at
+K = 15 (2.5×).
 
 ## Measurements (RTX 6000 Ada ≈ 4090-class; 3080 assumed ≈ half; dt = 1/300 unless noted)
 
@@ -662,7 +665,8 @@ invocation.
 At the scenes' own K: ballet 1.43 ms (K = 5), rumba 1.07 (5), jump 0.87 (5), two-layers 1.39 (5), franka 0.82 (5),
 basketball 7.33 (20), kick 19.4 (40), teapot-random 1.28 (30), beam-mass-ratio 0.59 (12, extrapolated; its row
 above needs `--set solver.initialization=adaptive` to re-measure). Since this table: `filter_rings: 1` in the base config
-(sphere no cost; ballet 2–3 % slower whole run; the rest not measured, "Self-contact"). The two-level network: not measured.
+(+0–4 % on plain-solver scenes, +8–14 % on two-layers / breakdancing / basketball, "Self-contact"); the two-level
+network +3–7 % (+11–12 % with tets, "Two-level network"); `solver.scale_raise` 6 against 0: +0–1.2 %.
 
 K = 8 (a9aaa29): sphere 1.32 ms, crumple 0.93, trampoline 0.93, rigid-trampoline 2.14. Per iteration: sphere 107 µs,
 trampoline 97, crumple 80, rigid-trampoline ~70; the rest of a step (walk, detections, collider query, host) is
