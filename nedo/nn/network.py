@@ -7,6 +7,8 @@ from torch import nn
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
+RAISE_GATE = 0.9  # `secant_raise` acts where the scale controller asks for at least this much of its +1
+RAISE_LEVEL = 1.0  # and leaves no axis it acts on more than this many e-folds below the highest of them
 
 
 def soft_clip(value: torch.Tensor) -> torch.Tensor:
@@ -39,6 +41,30 @@ def node_features(
     tiny = torch.finfo(history.last_update.dtype).tiny
     update_scale = history.log_scale.exp().clamp_min(tiny)
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
+
+
+def secant_raise(log_scale, controller, raw_gradient, history, mask, cap):
+    """The log step scale (batch, 1, 3) after the controller's answer, with its raise opened up; inference only
+    (`solver.scale_raise` = `cap`, in e-folds per iteration). The controller can raise the log scale by at most 1
+    per iteration, so after rest a new load costs an iteration per e-fold the scale has sunk. The last move u
+    (the network's update as the solver accepted it) took the energy's slope along itself from s = g_last . u to
+    g . u, both known here; for a quadratic the minimum along u is at s / (s - g . u) times the move, i.e. the
+    scale was that factor too small. On the axes where the controller asks for at least RAISE_GATE and the log of
+    that factor (at most `cap`) is more than it asks for, the raise is that log, from no lower than RAISE_LEVEL
+    below the highest of those axes: what an axis sank to at rest says nothing about the new load, and one left
+    at the floor otherwise stays e-folds behind the others (the controller sees pooled features, not which axis
+    lags). The controller's vote is what keeps rest alone: there the slopes are float noise and it does not ask
+    for its +1. Across a step boundary the two gradients belong to different steps; the new step's is then far
+    larger (no raise) or, at rest, as much noise as within a step."""
+    move = history.last_update.masked_fill(mask, 0)
+    last = history.last_gradient.masked_fill(mask, 0)
+    slope = (last * move).sum(dim=(1, 2), keepdim=True)
+    change = ((raw_gradient - last) * move).sum(dim=(1, 2), keepdim=True)
+    measured = (slope < 0) & (change > 0)
+    secant = torch.where(measured, -slope / change, 1.0).log().clamp_max(cap).to(log_scale.dtype)
+    raised = (controller >= RAISE_GATE) & (secant > controller)
+    top = history.log_scale.masked_fill(~raised, -torch.inf).amax(dim=-1, keepdim=True)
+    return torch.where(raised, history.log_scale.clamp_min(top - RAISE_LEVEL) + secant, log_scale)
 
 
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
@@ -226,8 +252,9 @@ class LearnedOptimizer(nn.Module):
 
     def forward(
         self, *, gradient: torch.Tensor, history: History,
-        pinned: torch.Tensor, graph: MeshGraph,
+        pinned: torch.Tensor, graph: MeshGraph, scale_raise: float = 0.0,
     ) -> tuple[torch.Tensor, History]:
+        """`scale_raise` > 0: `secant_raise` (inference)."""
         batch, vertices, _ = gradient.shape
         features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
         hidden, direction = self.encode(  # one mesh
@@ -236,7 +263,10 @@ class LearnedOptimizer(nn.Module):
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
-        log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        log_scale = history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)
+        if scale_raise:
+            log_scale = secant_raise(log_scale, controller, raw_gradient, history, pinned[None, :, None], scale_raise)
+        log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
 
