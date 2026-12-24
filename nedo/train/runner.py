@@ -1,3 +1,4 @@
+import copy
 from dataclasses import asdict
 import json
 import math
@@ -30,23 +31,23 @@ def load_grown(network, checkpoint) -> list:
     """Load a checkpoint's weights into `network`, which may have parameters the checkpoint lacks (a network grown
     by a new option, e.g. a coarse level); they are returned. The grown network must start as the function of the
     checkpoint's own network, bit for bit on a random input (a new part ends in a layer of zeros; all-zero inner
-    layers would never train)."""
+    layers would never train). Compared on the CPU: on the GPU a coarse level's sums over its nodes' vertices
+    differ between two runs."""
     loaded = network.load_state_dict(checkpoint["network"], strict=False)
     if loaded.unexpected_keys:
         raise ValueError(f"checkpoint parameters the network does not have: {loaded.unexpected_keys}")
     if not loaded.missing_keys:
         return []
-    device = next(network.parameters()).device
-    reference = LearnedOptimizer(**checkpoint["config"]["network"]).to(device)
+    reference = LearnedOptimizer(**checkpoint["config"]["network"])
     reference.load_state_dict(checkpoint["network"])
     vertices, random = 256, torch.Generator().manual_seed(0)
-    ring = torch.arange(vertices, device=device)
+    ring = torch.arange(vertices)
     edges = torch.stack((torch.cat((ring, ring.roll(1), ring)), torch.cat((ring.roll(1), ring, ring))))
-    noise = [torch.randn(1, vertices, 3, generator=random).to(device) for _ in range(3)]
+    noise = [torch.randn(1, vertices, 3, generator=random) for _ in range(3)]
     inputs = {"gradient": noise[0], "pinned": ring < 2, "graph": MeshGraph.build(edges, vertices, network.coarse),
               "history": History(noise[1], 1e-4 * noise[2], noise[0].new_full((1, 1, 3), -9.0))}
     with torch.no_grad():
-        (update, history), (expected, expected_history) = network(**inputs), reference(**inputs)
+        (update, history), (expected, expected_history) = copy.deepcopy(network).cpu()(**inputs), reference(**inputs)
     if not (torch.equal(update, expected) and torch.equal(history.log_scale, expected_history.log_scale)):
         raise ValueError(f"with its new parameters the network is not the checkpoint's function: {loaded.missing_keys}")
     return [p for name, p in network.named_parameters() if name in loaded.missing_keys]
@@ -65,8 +66,10 @@ def build_optimizers(network, config, new=()):
     matrix = []
     other = []
     heads = [network.direction_head, network.scale_head]
-    if network.coarse:
-        heads.append(network.coarse_level.direction_head)
+    level = network
+    while hasattr(level, "coarse_level"):  # every coarse level's
+        level = level.coarse_level
+        heads.append(level.direction_head)
     output_ids = {id(p) for head in heads for p in head[-1].parameters()}
     new_ids = {id(p) for p in new}
     for parameter in network.parameters():

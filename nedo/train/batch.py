@@ -13,7 +13,7 @@ from ..collision.body import (BARRIER_GAP, PAIR_MARGIN, BodyShape, allocate_cont
 from ..collision.dat import DAT
 from ..energy.kernels import EnergyTrajectory, trajectory_energy, trajectory_gradient, trajectory_total_energy
 from ..energy.physical import EnergyTerms, set_trajectory_state
-from ..nn.network import MeshGraph, forward_packed, packed_node_features
+from ..nn.network import MeshGraph, coarse_spacings, forward_packed, packed_node_features
 from ..solver.solver import StepResult
 from ..state import BodyContact, ContactPairs, ContactSnapshot, History
 from ..warp_utils import KernelLauncher, exclusive_stream, from_torch, no_gc, warp_stream
@@ -727,14 +727,15 @@ def _pack(segments, raw_neighbors, raw_rows, lengths, edges, vertex_offsets, edg
 
 class _StaticGraphBucket:
     """Bucketed static-shape compiled forward + backward CUDA Graphs for packed LearnedOptimizer.
-    `coarse`: the network has a coarse level; the bucket then has room for n_cap / 4 coarse nodes."""
+    `coarse`: the network's number of coarse levels; the bucket then has room for n_cap / 4 nodes of the first,
+    n_cap / 16 of the second, ..., each with 8 edges per node."""
 
     def __init__(self, compiled, static_grads, batch_size: int, n_cap: int, e_cap: int,
-                 device: torch.device, capture_stream, coarse: bool):
+                 device: torch.device, capture_stream, coarse: int):
         self.batch_size = batch_size
         self.n_cap = n_cap
         self.e_cap = e_cap
-        self.c_cap = n_cap // 4 if coarse else 0
+        self.c_caps = [n_cap // 4 ** level for level in range(1, coarse + 1)]
 
         self.gradient = torch.zeros(n_cap, 3, device=device)
         self.last_gradient = torch.zeros(n_cap, 3, device=device)
@@ -743,26 +744,26 @@ class _StaticGraphBucket:
         self.pinned = torch.ones(n_cap, dtype=torch.bool, device=device)
         # Per-step integers, one host->device copy; rows: vertex counts, edge counts, vertex offsets, edge offsets of
         # the episodes, each followed by the padding's (vertices and edges past the batch form one more segment);
-        # then the same four for the coarse graphs.
-        self._lens_host = torch.zeros((8, batch_size + 1), dtype=torch.int64, pin_memory=True)
+        # then the same four for the graphs of every coarse level.
+        self._lens_host = torch.zeros((4 + 4 * coarse, batch_size + 1), dtype=torch.int64, pin_memory=True)
         self._lens_np = self._lens_host.numpy()
-        self._lens = torch.zeros((8, batch_size + 1), dtype=torch.int64, device=device)
+        self._lens = torch.zeros((4 + 4 * coarse, batch_size + 1), dtype=torch.int64, device=device)
         self.lengths = self._lens[0]
         # The episodes' graphs (neighbors, row starts) back to back; `_pack_graph` offsets them in the graph.
+        # Per coarse level the same, and the coarse node of every node of the level below.
         self.raw_neighbors = torch.zeros(e_cap, dtype=torch.int64, device=device)
         self.raw_rows = torch.zeros(n_cap, dtype=torch.int64, device=device)
-        self.raw_cluster = torch.zeros(n_cap, dtype=torch.int64, device=device)
-        self.raw_coarse_neighbors = torch.zeros(8 * self.c_cap, dtype=torch.int64, device=device)
-        self.raw_coarse_rows = torch.zeros(self.c_cap, dtype=torch.int64, device=device)
+        self.raw_cluster = [torch.zeros(cap, dtype=torch.int64, device=device) for cap in (n_cap, *self.c_caps[:-1])]
+        self.raw_coarse_neighbors = [torch.zeros(8 * cap, dtype=torch.int64, device=device) for cap in self.c_caps]
+        self.raw_coarse_rows = [torch.zeros(cap, dtype=torch.int64, device=device) for cap in self.c_caps]
         self.upstream_grad = torch.zeros(n_cap, 3, device=device)
         self._segments = torch.arange(batch_size + 1, device=device, dtype=torch.int64)
         self._pad_v = torch.arange(n_cap + 1, device=device, dtype=torch.int64)
         self._pad_e = torch.arange(e_cap, device=device, dtype=torch.int64)
-        self.cluster = self.coarse_neighbors = self.coarse_row_ptr = None
 
         # Valid non-empty dummy inputs for warmup/capture: one vertex (and coarse node) per episode, all edges in
         # the padding.
-        for level, (nodes, edges) in enumerate(((n_cap, e_cap), (self.c_cap, 8 * self.c_cap))):
+        for level, (nodes, edges) in enumerate(((n_cap, e_cap), *((cap, 8 * cap) for cap in self.c_caps))):
             self._lens[4 * level, :batch_size] = 1
             self._lens[4 * level, batch_size] = nodes - batch_size
             self._lens[4 * level + 1, batch_size] = edges
@@ -784,7 +785,7 @@ class _StaticGraphBucket:
                 self._pack_graph()
                 u, ls, rg = compiled(self.gradient, self.last_gradient, self.last_update, self.log_scale,
                                      self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr,
-                                     self.cluster, self.coarse_neighbors, self.coarse_row_ptr)
+                                     *self.levels)
                 u.backward(self.upstream_grad)
             del u, ls, rg
 
@@ -795,8 +796,7 @@ class _StaticGraphBucket:
                 self._pack_graph()
                 self.updates, self.next_log_scale, self.raw_gradient = compiled(
                     self.gradient, self.last_gradient, self.last_update, self.log_scale,
-                    self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr,
-                    self.cluster, self.coarse_neighbors, self.coarse_row_ptr)
+                    self.pinned, self.lengths, self.node_ids, self.neighbors, self.row_ptr, *self.levels)
                 self.scales_valid = _valid_scales(self.next_log_scale[:batch_size])
             with no_gc(), torch.cuda.graph(self.bwd_graph, pool=graph_pool, stream=capture_stream):
                 torch._foreach_zero_(static_grads)
@@ -823,36 +823,43 @@ class _StaticGraphBucket:
         info[3] = (0, *itertools.accumulate(edges))
         torch.cat([graph.neighbors for graph in graphs], out=self.raw_neighbors[:e_off])
         torch.cat([graph.row_ptr[:-1] for graph in graphs], out=self.raw_rows[:n_verts])
-        if self.c_cap:
+        below = n_verts
+        for level, cap in enumerate(self.c_caps):
             nodes = [len(graph.coarse.row_ptr) - 1 for graph in graphs]
             edges = [len(graph.coarse.neighbors) for graph in graphs]
             c_off, e_off = sum(nodes), sum(edges)
-            if c_off >= self.c_cap or e_off > 8 * self.c_cap:
-                raise ValueError(f"{c_off} coarse nodes with {e_off} edges do not fit a bucket of {self.n_cap} vertices")
-            info[4] = (*nodes, self.c_cap - c_off)
-            info[5] = (*edges, 8 * self.c_cap - e_off)
-            info[6] = (0, *itertools.accumulate(nodes))
-            info[7] = (0, *itertools.accumulate(edges))
-            torch.cat([graph.cluster for graph in graphs], out=self.raw_cluster[:n_verts])
-            torch.cat([graph.coarse.neighbors for graph in graphs], out=self.raw_coarse_neighbors[:e_off])
-            torch.cat([graph.coarse.row_ptr[:-1] for graph in graphs], out=self.raw_coarse_rows[:c_off])
+            if c_off >= cap or e_off > 8 * cap:
+                raise ValueError(f"{c_off} nodes with {e_off} edges of coarse level {level + 1} do not fit a bucket "
+                                 f"of {self.n_cap} vertices")
+            info[4 * level + 4] = (*nodes, cap - c_off)
+            info[4 * level + 5] = (*edges, 8 * cap - e_off)
+            info[4 * level + 6] = (0, *itertools.accumulate(nodes))
+            info[4 * level + 7] = (0, *itertools.accumulate(edges))
+            torch.cat([graph.cluster for graph in graphs], out=self.raw_cluster[level][:below])
+            graphs = [graph.coarse for graph in graphs]
+            torch.cat([graph.neighbors for graph in graphs], out=self.raw_coarse_neighbors[level][:e_off])
+            torch.cat([graph.row_ptr[:-1] for graph in graphs], out=self.raw_coarse_rows[level][:c_off])
+            below = c_off
         self._lens.copy_(self._lens_host, non_blocking=True)
         return self.lengths[:batch_size]
 
     def _pack_graph(self):
         """Captured in the forward graph: node ids and the batch's graph (see `_pack`), from `_lens` and the raw
-        graphs; with a coarse level also the coarse graph and every vertex's coarse node (the padding vertices
-        spread evenly over the padding's coarse nodes)."""
+        graphs; per coarse level also (in `levels`, three each) the coarse node of every node of the level below
+        (the padding's spread evenly over the padding's coarse nodes) and the coarse graph."""
         b = self.batch_size
         self.node_ids, self.neighbors, self.row_ptr = _pack(
             self._segments, self.raw_neighbors, self.raw_rows, *self._lens[:4], self._pad_v, self._pad_e)
-        if self.c_cap:
-            _, self.coarse_neighbors, self.coarse_row_ptr = _pack(
-                self._segments, self.raw_coarse_neighbors, self.raw_coarse_rows, *self._lens[4:],
-                self._pad_v[:self.c_cap + 1], self._pad_e[:8 * self.c_cap])
-            padding = self._pad_v[:-1] - self._lens[2, b]
-            padded = self._lens[6, b] + (padding * self._lens[4, b]) // self._lens[0, b]
-            self.cluster = torch.where(self.node_ids < b, self.raw_cluster + self._lens[6][self.node_ids], padded)
+        self.levels, node_ids = (), self.node_ids
+        for level, cap in enumerate(self.c_caps):
+            below, lens = self._lens[4 * level:4 * level + 4], self._lens[4 * level + 4:4 * level + 8]
+            coarse_ids, neighbors, row_ptr = _pack(
+                self._segments, self.raw_coarse_neighbors[level], self.raw_coarse_rows[level], *lens,
+                self._pad_v[:cap + 1], self._pad_e[:8 * cap])
+            padding = self._pad_v[:len(node_ids)] - below[2, b]
+            padded = lens[2, b] + (padding * lens[0, b]) // below[0, b]
+            cluster = torch.where(node_ids < b, self.raw_cluster[level] + lens[2][node_ids], padded)
+            self.levels, node_ids = (*self.levels, cluster, neighbors, row_ptr), coarse_ids
 
     def backward(self, proposal_grad: torch.Tensor, n_verts: int, *, has_pins: bool):
         self.upstream_grad[:n_verts].copy_(proposal_grad)
@@ -904,20 +911,22 @@ class TrainingBatch:
             network = self.network
 
             def _combined(gradient, last_gradient, last_update, log_scale, pinned, lengths, node_ids,
-                          neighbors, row_ptr, cluster, coarse_neighbors, coarse_row_ptr):
+                          neighbors, row_ptr, *levels):
+                """`levels`: per coarse level (cluster of the level below's nodes, neighbors, row_ptr)."""
                 history = History(last_gradient, last_update, log_scale)
                 features, raw_grad = packed_node_features(
                     gradient=gradient, history=history, pinned=pinned, lengths=lengths, node_ids=node_ids)
-                graph = MeshGraph(neighbors, row_ptr)
-                if cluster is not None:
-                    graph = MeshGraph(neighbors, row_ptr, cluster, MeshGraph(coarse_neighbors, coarse_row_ptr))
+                graph = cluster = None
+                for level in range(len(levels) - 3, -1, -3):  # from the coarsest down
+                    graph, cluster = MeshGraph(levels[level + 1], levels[level + 2], cluster, graph), levels[level]
+                graph = MeshGraph(neighbors, row_ptr, cluster, graph)
                 updates, next_log_scale = forward_packed(network, features, graph, log_scale, lengths, node_ids)
                 return updates, next_log_scale, raw_grad
 
             self._compiled_combined = torch.compile(_combined, mode="default", dynamic=True)
         bucket = _StaticGraphBucket(
             self._compiled_combined, self._ensure_static_grads(), batch_size, n_cap, e_cap,
-            device, self._capture_stream, bool(self.network.coarse))
+            device, self._capture_stream, len(coarse_spacings(self.network.coarse)))
         self._buckets[key] = bucket
         return bucket
 

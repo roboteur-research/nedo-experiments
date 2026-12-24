@@ -25,7 +25,7 @@ import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 from ..state import History
-from .network import RAISE_GATE, RAISE_LIVE
+from .network import RAISE_GATE, RAISE_LIVE, coarse_spacings
 
 WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
@@ -464,14 +464,14 @@ class FusedOptimizer:
 
     @staticmethod
     def supports(network) -> bool:
-        return network.width == WIDTH and network.depth == 1
+        return network.width == WIDTH and network.depth == 1 and len(coarse_spacings(network.coarse)) < 2
 
     def __init__(self, network, graphs, bounds, scale_raise=0.0):
         """`scale_raise`: `solver.scale_raise` (see `network.secant_raise`); 0 = the network as trained."""
         device = graphs[0].row_ptr.device
         self.scale_raise = float(scale_raise)
         if not self.supports(network):
-            raise ValueError("fused inference requires width=96 and depth=1")
+            raise ValueError("fused inference requires width=96, depth=1 and at most one coarse level")
         vertices = bounds[-1][1]
         largest = max(end - start for start, end in bounds)
         block, warps = (32, 2) if largest < 12000 else (64, 4)
