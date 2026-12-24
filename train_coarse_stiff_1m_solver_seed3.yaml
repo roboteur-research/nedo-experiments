@@ -1,0 +1,3 @@
+# train_coarse_stiff_1m_solver.yaml, seed 3 of 4: how often a two-level network trained on the solver we run stalls.
+base_config: train_coarse_stiff_1m_solver.yaml
+seed: 319
