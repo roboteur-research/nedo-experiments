@@ -1,0 +1,13 @@
+# train_coarse_stiff_1m_solver.yaml with the soft recipe's density sampling (0.1-1.0, uniform, instead of 0.05-1.0
+# log-uniform): the stiff recipe costs soft cloth (ke10 x0.93 of plain at K = 15 where the soft recipe has x0.82)
+# and it is not known whether the stiffness range or the many very light cloths cause that (low density acts like
+# high stiffness). If this keeps the stiff-cloth gain and gets soft cloth back, one network serves both.
+base_config: train_coarse_stiff_1m_solver.yaml
+
+train:
+  material_ranges:
+    density: [0.1, 1.0]
+    tri_ke: [5.0, 300.0]
+    edge_ke: [1.0e-6, 5.0e-3]
+    friction: [0.1, 1.5]
+  material_log: [tri_ke, edge_ke]
